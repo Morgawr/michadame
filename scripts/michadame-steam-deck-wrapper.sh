@@ -7,6 +7,7 @@
     REAL="${SELF}.real"
     STEAM_ROOT=@STEAM_ROOT@
     TARGET_APPID=@APPID@
+    TARGET_GAMEID=@GAMEID@
     MICHADAME_PID=@PID@
     MICHADAME_SESSION=@SESSION@
     LAUNCHER_SCRIPT=@LAUNCHER@
@@ -42,7 +43,7 @@
             Install=1) exec "$REAL" "$@" ;;
         esac
     done
-    if [ "$explicit_appid" = 0 ] && { [ "${SteamAppId:-}" = "$TARGET_APPID" ] || [ "${SteamGameId:-}" = "$TARGET_APPID" ]; }; then
+    if [ "$explicit_appid" = 0 ] && { [ "${SteamAppId:-}" = "$TARGET_APPID" ] || [ "${SteamGameId:-}" = "$TARGET_APPID" ] || [ "${SteamGameId:-}" = "$TARGET_GAMEID" ]; }; then
         is_target=1
     fi
     if [ "$is_target" = 0 ]; then
