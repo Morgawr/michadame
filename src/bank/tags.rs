@@ -22,60 +22,85 @@ pub fn canonicalize_tag(input: &str, known: &[String]) -> Option<String> {
     )
 }
 
+/// Normalized, lowercased tag query ready to score against candidate tags.
+#[derive(Clone, Debug)]
+pub struct TagQuery {
+    text: String,
+    chars: Vec<char>,
+}
+
+impl TagQuery {
+    /// Builds a normalized query from raw user input.
+    pub fn new(raw: &str) -> Self {
+        let text = raw.trim().to_lowercase();
+        let chars = text.chars().collect();
+        Self { text, chars }
+    }
+
+    /// Scores how well `candidate` matches this query (higher is better), or `None` if it does
+    /// not match. Exact > prefix > word-prefix > substring > in-order subsequence.
+    pub fn score(&self, candidate: &str) -> Option<i32> {
+        if self.chars.is_empty() {
+            return Some(0);
+        }
+        let candidate_lower = candidate.to_lowercase();
+        let candidate_chars: Vec<char> = candidate_lower.chars().collect();
+        let len_penalty = candidate_chars
+            .len()
+            .saturating_sub(self.chars.len())
+            .min(100) as i32;
+
+        if candidate_lower == self.text {
+            return Some(10_000);
+        }
+        if candidate_lower.starts_with(&self.text) {
+            return Some(8_000 - len_penalty);
+        }
+        if let Some(score) = self.score_substring(&candidate_lower, len_penalty) {
+            return Some(score);
+        }
+        self.score_subsequence(&candidate_chars, len_penalty)
+    }
+
+    fn score_substring(&self, candidate_lower: &str, len_penalty: i32) -> Option<i32> {
+        let byte_pos = candidate_lower.find(&self.text)?;
+        let prefix = &candidate_lower[..byte_pos];
+        let pos = prefix.chars().count();
+        let at_word_start = prefix
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        let base = if at_word_start { 6_000 } else { 4_000 };
+        Some(base - (pos.min(100) as i32) * 10 - len_penalty)
+    }
+
+    fn score_subsequence(&self, candidate_chars: &[char], len_penalty: i32) -> Option<i32> {
+        let (matched, gaps, _) = candidate_chars.iter().enumerate().fold(
+            (0usize, 0i32, None::<usize>),
+            |(qi, gaps, last), (ci, &ch)| {
+                if qi < self.chars.len() && ch == self.chars[qi] {
+                    let gap = last.map_or(0, |prev| (ci - prev - 1) as i32);
+                    (qi + 1, gaps + gap, Some(ci))
+                } else {
+                    (qi, gaps, last)
+                }
+            },
+        );
+        (matched == self.chars.len()).then(|| 2_000 - gaps.min(1_000) - len_penalty)
+    }
+}
+
 /// True if `tag` belongs to the filter `query`: a case-insensitive substring match, so
 /// "Final Fantasy" matches "Final Fantasy 7" and "Final Fantasy 8". An empty query
 /// matches everything (including untagged words).
-#[allow(dead_code)]
-pub fn tag_matches_filter(tag: Option<&str>, query: &str) -> bool {
+#[cfg(test)]
+fn tag_matches_filter(tag: Option<&str>, query: &str) -> bool {
     let query = query.trim();
     if query.is_empty() {
         return true;
     }
-    tag.map_or(false, |t| t.to_lowercase().contains(&query.to_lowercase()))
-}
-
-/// Scores how well `candidate` matches `query` (higher is better), or `None` if it does
-/// not match. Exact > prefix > word-prefix > substring > in-order subsequence.
-pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
-    let q: Vec<char> = query.trim().to_lowercase().chars().collect();
-    if q.is_empty() {
-        return Some(0);
-    }
-    let c_str = candidate.to_lowercase();
-    let c: Vec<char> = c_str.chars().collect();
-    let q_str: String = q.iter().collect();
-    let len_penalty = c.len().saturating_sub(q.len()).min(100) as i32;
-
-    if c_str == q_str {
-        return Some(10_000);
-    }
-    if c_str.starts_with(&q_str) {
-        return Some(8_000 - len_penalty);
-    }
-    if let Some(byte_pos) = c_str.find(&q_str) {
-        let pos = c_str[..byte_pos].chars().count();
-        let at_word_start = c_str[..byte_pos]
-            .chars()
-            .last()
-            .map_or(true, |ch| !ch.is_alphanumeric());
-        let base = if at_word_start { 6_000 } else { 4_000 };
-        return Some(base - (pos.min(100) as i32) * 10 - len_penalty);
-    }
-
-    // In-order subsequence, penalizing gaps between matched characters.
-    let mut qi = 0;
-    let mut gaps = 0i32;
-    let mut last: Option<usize> = None;
-    for (ci, ch) in c.iter().enumerate() {
-        if qi < q.len() && *ch == q[qi] {
-            if let Some(l) = last {
-                gaps += (ci - l - 1) as i32;
-            }
-            last = Some(ci);
-            qi += 1;
-        }
-    }
-    (qi == q.len()).then(|| 2_000 - gaps.min(1_000) - len_penalty)
+    let query_lower = query.to_lowercase();
+    tag.is_some_and(|t| t.to_lowercase().contains(&query_lower))
 }
 
 /// Returns up to `limit` known tags matching `query`, best first. `known` is expected to be
@@ -83,11 +108,12 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 /// used tags are returned. A tag identical to the query is not suggested.
 pub fn suggest(query: &str, known: &[String], limit: usize) -> Vec<String> {
     let trimmed = query.trim();
+    let parsed_query = TagQuery::new(trimmed);
     let mut scored: Vec<(i32, usize, &String)> = known
         .iter()
         .enumerate()
         .filter(|(_, k)| k.as_str() != trimmed)
-        .filter_map(|(i, k)| fuzzy_score(trimmed, k).map(|s| (s, i, k)))
+        .filter_map(|(i, k)| parsed_query.score(k).map(|s| (s, i, k)))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     scored
@@ -150,13 +176,13 @@ mod tests {
 
     #[test]
     fn fuzzy_score_ranks_prefix_over_substring_over_subsequence() {
-        let prefix = fuzzy_score("fin", "Final Fantasy 7").unwrap();
-        let word = fuzzy_score("fan", "Final Fantasy 7").unwrap();
-        let sub = fuzzy_score("ant", "Final Fantasy 7").unwrap();
-        let seq = fuzzy_score("ff7", "Final Fantasy 7").unwrap();
+        let prefix = TagQuery::new("fin").score("Final Fantasy 7").unwrap();
+        let word = TagQuery::new("fan").score("Final Fantasy 7").unwrap();
+        let sub = TagQuery::new("ant").score("Final Fantasy 7").unwrap();
+        let seq = TagQuery::new("ff7").score("Final Fantasy 7").unwrap();
         assert!(prefix > word && word > sub && sub > seq);
-        assert_eq!(fuzzy_score("xyz", "Final Fantasy 7"), None);
-        assert_eq!(fuzzy_score("7ff", "Final Fantasy 7"), None);
+        assert_eq!(TagQuery::new("xyz").score("Final Fantasy 7"), None);
+        assert_eq!(TagQuery::new("7ff").score("Final Fantasy 7"), None);
     }
 
     #[test]

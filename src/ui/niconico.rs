@@ -14,6 +14,16 @@ use std::time::Instant;
 
 const HAD_PRIMITIVES_KEY: &str = "niconico_had_primitives";
 const GALLEY_CACHE_KEY: &str = "niconico_galley_cache";
+const OUTLINE_OFFSETS: [(f32, f32); 8] = [
+    (-1.0, -1.0),
+    (0.0, -1.0),
+    (1.0, -1.0),
+    (-1.0, 0.0),
+    (1.0, 0.0),
+    (-1.0, 1.0),
+    (0.0, 1.0),
+    (1.0, 1.0),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GalleyCacheKey {
@@ -30,6 +40,220 @@ struct GalleyCacheKey {
 struct NiconicoGalleyCache {
     generation: u64,
     entries: HashMap<GalleyCacheKey, (Option<Arc<egui::Galley>>, u64)>,
+}
+
+struct CommentLayoutStyle {
+    font: egui::FontId,
+    size: f32,
+    outline: f32,
+    font_size_bits: u32,
+    ppp_bits: u32,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CommentFrame {
+    area: Rect,
+    now: Instant,
+}
+
+struct PiecePlacement {
+    x: f32,
+    y: f32,
+    row_height: f32,
+    outline: f32,
+}
+
+struct CommentLayoutPass {
+    style: CommentLayoutStyle,
+    galley_cache: NiconicoGalleyCache,
+    wanted_emotes: Vec<String>,
+}
+
+impl CommentLayoutPass {
+    fn begin(ctx: &egui::Context, size: f32) -> Self {
+        let cache_id = galley_cache_id();
+        let mut galley_cache = ctx.data_mut(|d| {
+            std::mem::take(d.get_temp_mut_or_default::<NiconicoGalleyCache>(cache_id))
+        });
+        galley_cache.generation = galley_cache.generation.wrapping_add(1);
+        let style = CommentLayoutStyle {
+            font: egui::FontId::proportional(size),
+            size,
+            outline: (size * 0.06).clamp(1.0, 4.0),
+            font_size_bits: size.to_bits(),
+            ppp_bits: ctx.pixels_per_point().to_bits(),
+            generation: galley_cache.generation,
+        };
+        Self {
+            style,
+            galley_cache,
+            wanted_emotes: Vec::new(),
+        }
+    }
+
+    fn finish(mut self, ctx: &egui::Context, tw: &mut TwitchState) {
+        let generation = self.style.generation;
+        self.galley_cache
+            .entries
+            .retain(|_, (_, seen_gen)| *seen_gen == generation);
+        ctx.data_mut(|d| d.insert_temp(galley_cache_id(), self.galley_cache));
+        for id in self.wanted_emotes {
+            tw.emotes.request(&id, ctx);
+        }
+    }
+
+    fn cache_key(
+        &self,
+        comment: &Comment,
+        frag_idx: usize,
+        is_emote_fallback: bool,
+    ) -> GalleyCacheKey {
+        GalleyCacheKey {
+            fragments_ptr: comment.fragments.as_ptr() as usize,
+            spawned: comment.spawned,
+            y_bits: comment.y_norm.to_bits(),
+            frag_idx,
+            is_emote_fallback,
+            font_size_bits: self.style.font_size_bits,
+            ppp_bits: self.style.ppp_bits,
+        }
+    }
+
+    fn get_or_layout_text(
+        &mut self,
+        ctx: &egui::Context,
+        key: GalleyCacheKey,
+        text: &str,
+    ) -> Option<Arc<egui::Galley>> {
+        if let Some((opt_galley, seen_gen)) = self.galley_cache.entries.get_mut(&key) {
+            *seen_gen = self.style.generation;
+            return opt_galley.clone();
+        }
+        // Newlines would break the single-line flight path.
+        let sanitized = if text.contains(['\n', '\r']) {
+            Cow::Owned(text.replace(['\n', '\r'], " "))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let built = (!sanitized.is_empty()).then(|| {
+            ctx.fonts(|f| {
+                f.layout_no_wrap(
+                    sanitized.into_owned(),
+                    self.style.font.clone(),
+                    Color32::WHITE,
+                )
+            })
+        });
+        self.galley_cache
+            .entries
+            .insert(key, (built.clone(), self.style.generation));
+        built
+    }
+
+    fn get_or_layout_fallback(
+        &mut self,
+        ctx: &egui::Context,
+        key: GalleyCacheKey,
+        name: &str,
+    ) -> Arc<egui::Galley> {
+        if let Some((Some(galley), seen_gen)) = self.galley_cache.entries.get_mut(&key) {
+            *seen_gen = self.style.generation;
+            return Arc::clone(galley);
+        }
+        let built = ctx
+            .fonts(|f| f.layout_no_wrap(name.to_string(), self.style.font.clone(), Color32::WHITE));
+        self.galley_cache
+            .entries
+            .insert(key, (Some(Arc::clone(&built)), self.style.generation));
+        built
+    }
+
+    fn layout_emote_piece(
+        &mut self,
+        ctx: &egui::Context,
+        tw: &TwitchState,
+        comment: &Comment,
+        frag_idx: usize,
+    ) -> Option<Piece> {
+        let Fragment::Emote { id, name } = &comment.fragments[frag_idx] else {
+            return None;
+        };
+        if let Some(tex) = tw.emotes.texture(id) {
+            let tex_size = tex.size_vec2();
+            let h = self.style.size * 1.2;
+            let w = if tex_size.y > 0.0 {
+                h * tex_size.x / tex_size.y
+            } else {
+                h
+            };
+            return Some(Piece::Image {
+                texture: tex.id(),
+                size: egui::vec2(w, h),
+            });
+        }
+        self.wanted_emotes.push(id.clone());
+        let key = self.cache_key(comment, frag_idx, true);
+        let white = self.get_or_layout_fallback(ctx, key, name);
+        Some(Piece::Text { white })
+    }
+
+    fn layout_pieces(
+        &mut self,
+        ctx: &egui::Context,
+        tw: &TwitchState,
+        comment: &Comment,
+    ) -> Vec<Piece> {
+        comment
+            .fragments
+            .iter()
+            .enumerate()
+            .filter_map(|(frag_idx, fragment)| match fragment {
+                Fragment::Text(text) => {
+                    let key = self.cache_key(comment, frag_idx, false);
+                    self.get_or_layout_text(ctx, key, text)
+                        .map(|white| Piece::Text { white })
+                }
+                Fragment::Emote { .. } => self.layout_emote_piece(ctx, tw, comment, frag_idx),
+            })
+            .collect()
+    }
+
+    fn build_comment_shapes(
+        &mut self,
+        ctx: &egui::Context,
+        tw: &TwitchState,
+        frame: CommentFrame,
+        comment: &Comment,
+    ) -> Vec<Shape> {
+        let progress = comment.progress(frame.now);
+        if !(0.0..1.0).contains(&progress) {
+            return Vec::new();
+        }
+        let pieces = self.layout_pieces(ctx, tw, comment);
+        let width: f32 = pieces.iter().map(piece_width).sum();
+        let height = pieces
+            .iter()
+            .map(piece_height)
+            .fold(self.style.size, f32::max);
+        let x = comment_x(frame.area, width, progress);
+        if x > frame.area.right() || x + width < frame.area.left() {
+            return Vec::new();
+        }
+        let y = frame.area.top()
+            + comment.y_norm.clamp(0.0, 1.0) * (frame.area.height() - height).max(0.0);
+        let mut placement = PiecePlacement {
+            x,
+            y,
+            row_height: height,
+            outline: self.style.outline,
+        };
+        let mut shapes = Vec::new();
+        for piece in pieces {
+            push_piece_shapes(&mut shapes, piece, &mut placement);
+        }
+        shapes
+    }
 }
 
 #[inline]
@@ -57,6 +281,13 @@ fn evict_all_cached_galleys(ctx: &egui::Context) {
     }
 }
 
+fn clear_gate_state(ctx: &egui::Context, gate_id: egui::Id) {
+    let had_state = ctx.data(|d| d.get_temp::<(usize, bool)>(gate_id).is_some());
+    if had_state {
+        ctx.data_mut(|d| d.remove::<(usize, bool)>(gate_id));
+    }
+}
+
 /// Synchronizes `primitives` into the renderer only when `primitives` is non-empty
 /// or on the transition from non-empty -> empty, avoiding idle `crt_renderer.lock()` contention.
 fn sync_primitives_if_needed<F>(
@@ -70,31 +301,27 @@ where
 {
     let gate_id = had_primitives_id();
     let Some(token) = renderer_token else {
-        let had_state = ctx.data(|d| d.get_temp::<(usize, bool)>(gate_id).is_some());
-        if had_state {
-            ctx.data_mut(|d| d.remove::<(usize, bool)>(gate_id));
-        }
+        clear_gate_state(ctx, gate_id);
         return false;
     };
 
     let prev = ctx.data(|d| d.get_temp::<(usize, bool)>(gate_id));
-    if primitives.is_empty() {
-        if prev != Some((token, true)) {
-            if prev != Some((token, false)) {
-                ctx.data_mut(|d| d.insert_temp(gate_id, (token, false)));
-            }
-            return false;
-        }
-        write_fn(Vec::new());
-        ctx.data_mut(|d| d.insert_temp(gate_id, (token, false)));
-        true
-    } else {
+    if !primitives.is_empty() {
         write_fn(primitives);
         if prev != Some((token, true)) {
             ctx.data_mut(|d| d.insert_temp(gate_id, (token, true)));
         }
-        true
+        return true;
     }
+    if prev == Some((token, true)) {
+        write_fn(Vec::new());
+        ctx.data_mut(|d| d.insert_temp(gate_id, (token, false)));
+        return true;
+    }
+    if prev != Some((token, false)) {
+        ctx.data_mut(|d| d.insert_temp(gate_id, (token, false)));
+    }
+    false
 }
 
 enum Piece {
@@ -154,6 +381,60 @@ pub fn comment_x(area: Rect, text_width: f32, progress: f32) -> f32 {
     area.right() - progress * (area.width() + text_width)
 }
 
+fn push_text_piece(
+    shapes: &mut Vec<Shape>,
+    white: Arc<egui::Galley>,
+    placement: &mut PiecePlacement,
+) {
+    let pos = Pos2::new(
+        placement.x,
+        placement.y + (placement.row_height - white.size().y) * 0.5,
+    );
+    // Black border: offset copies all around, then white on top.
+    shapes.extend(OUTLINE_OFFSETS.iter().map(|&(dx, dy)| {
+        let p = pos + egui::vec2(dx, dy) * placement.outline;
+        Shape::Text(epaint::TextShape {
+            override_text_color: Some(Color32::BLACK),
+            ..epaint::TextShape::new(p, white.clone(), Color32::BLACK)
+        })
+    }));
+    placement.x += white.size().x;
+    shapes.push(Shape::Text(epaint::TextShape::new(
+        pos,
+        white,
+        Color32::WHITE,
+    )));
+}
+
+fn push_image_piece(
+    shapes: &mut Vec<Shape>,
+    texture: egui::TextureId,
+    img: egui::Vec2,
+    placement: &mut PiecePlacement,
+) {
+    let rect = Rect::from_min_size(
+        Pos2::new(
+            placement.x,
+            placement.y + (placement.row_height - img.y) * 0.5,
+        ),
+        img,
+    );
+    shapes.push(Shape::image(
+        texture,
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    ));
+    placement.x += img.x;
+}
+
+fn push_piece_shapes(shapes: &mut Vec<Shape>, piece: Piece, placement: &mut PiecePlacement) {
+    match piece {
+        Piece::Text { white } => push_text_piece(shapes, white, placement),
+        Piece::Image { texture, size } => push_image_piece(shapes, texture, size, placement),
+    }
+}
+
 fn build_shapes(
     tw: &mut TwitchState,
     ctx: &egui::Context,
@@ -165,204 +446,19 @@ fn build_shapes(
         return Vec::new();
     }
     let size = font_size(tw.config.niconico_size_pct, area);
-    let font = egui::FontId::proportional(size);
-    let outline = (size * 0.06).clamp(1.0, 4.0);
-    let mut shapes = Vec::new();
-    let mut wanted_emotes = Vec::new();
-
-    let cache_id = galley_cache_id();
-    let mut galley_cache = ctx
-        .data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<NiconicoGalleyCache>(cache_id)));
-    galley_cache.generation = galley_cache.generation.wrapping_add(1);
-    let generation = galley_cache.generation;
-    let font_size_bits = size.to_bits();
-    let ppp_bits = ctx.pixels_per_point().to_bits();
-
-    for comment in &tw.comments {
-        let progress = comment.progress(now);
-        if !(0.0..1.0).contains(&progress) {
-            continue;
-        }
-        let pieces = layout_pieces(
-            comment,
-            tw,
-            ctx,
-            &font,
-            size,
-            font_size_bits,
-            ppp_bits,
-            generation,
-            &mut galley_cache,
-            &mut wanted_emotes,
-        );
-        let width: f32 = pieces.iter().map(piece_width).sum();
-        let height = pieces.iter().map(piece_height).fold(size, f32::max);
-        let mut x = comment_x(area, width, progress);
-        if x > area.right() || x + width < area.left() {
-            continue;
-        }
-        let y = area.top() + comment.y_norm.clamp(0.0, 1.0) * (area.height() - height).max(0.0);
-
-        for piece in pieces {
-            match piece {
-                Piece::Text { white } => {
-                    let pos = Pos2::new(x, y + (height - white.size().y) * 0.5);
-                    // Black border: offset copies all around, then white on top.
-                    for (dx, dy) in [
-                        (-1.0, -1.0),
-                        (0.0, -1.0),
-                        (1.0, -1.0),
-                        (-1.0, 0.0),
-                        (1.0, 0.0),
-                        (-1.0, 1.0),
-                        (0.0, 1.0),
-                        (1.0, 1.0),
-                    ] {
-                        let p = pos + egui::vec2(dx, dy) * outline;
-                        shapes.push(Shape::Text(epaint::TextShape {
-                            override_text_color: Some(Color32::BLACK),
-                            ..epaint::TextShape::new(p, white.clone(), Color32::BLACK)
-                        }));
-                    }
-                    x += white.size().x;
-                    shapes.push(Shape::Text(epaint::TextShape::new(
-                        pos,
-                        white,
-                        Color32::WHITE,
-                    )));
-                }
-                Piece::Image { texture, size: img } => {
-                    let rect = Rect::from_min_size(Pos2::new(x, y + (height - img.y) * 0.5), img);
-                    shapes.push(Shape::image(
-                        texture,
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    ));
-                    x += img.x;
-                }
-            }
-        }
-    }
-
-    galley_cache
-        .entries
-        .retain(|_, (_, seen_gen)| *seen_gen == generation);
-    ctx.data_mut(|d| d.insert_temp(cache_id, galley_cache));
-
-    for id in wanted_emotes {
-        tw.emotes.request(&id, ctx);
-    }
-    shapes
-        .into_iter()
+    let mut pass = CommentLayoutPass::begin(ctx, size);
+    let frame = CommentFrame { area, now };
+    let shapes: Vec<epaint::ClippedShape> = tw
+        .comments
+        .iter()
+        .flat_map(|comment| pass.build_comment_shapes(ctx, tw, frame, comment))
         .map(|shape| epaint::ClippedShape {
             clip_rect: area,
             shape,
         })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn layout_pieces(
-    comment: &Comment,
-    tw: &TwitchState,
-    ctx: &egui::Context,
-    font: &egui::FontId,
-    size: f32,
-    font_size_bits: u32,
-    ppp_bits: u32,
-    generation: u64,
-    galley_cache: &mut NiconicoGalleyCache,
-    wanted_emotes: &mut Vec<String>,
-) -> Vec<Piece> {
-    let fragments_ptr = comment.fragments.as_ptr() as usize;
-    let y_bits = comment.y_norm.to_bits();
-    let mut pieces = Vec::new();
-    for (frag_idx, fragment) in comment.fragments.iter().enumerate() {
-        match fragment {
-            Fragment::Text(text) => {
-                let key = GalleyCacheKey {
-                    fragments_ptr,
-                    spawned: comment.spawned,
-                    y_bits,
-                    frag_idx,
-                    is_emote_fallback: false,
-                    font_size_bits,
-                    ppp_bits,
-                };
-                let cached = if let Some((opt_galley, seen_gen)) =
-                    galley_cache.entries.get_mut(&key)
-                {
-                    *seen_gen = generation;
-                    opt_galley.clone()
-                } else {
-                    // Newlines would break the single-line flight path.
-                    let sanitized = if text.contains(['\n', '\r']) {
-                        Cow::Owned(text.replace(['\n', '\r'], " "))
-                    } else {
-                        Cow::Borrowed(text.as_str())
-                    };
-                    let built = if sanitized.is_empty() {
-                        None
-                    } else {
-                        Some(ctx.fonts(|f| {
-                            f.layout_no_wrap(sanitized.into_owned(), font.clone(), Color32::WHITE)
-                        }))
-                    };
-                    galley_cache
-                        .entries
-                        .insert(key, (built.clone(), generation));
-                    built
-                };
-                if let Some(white) = cached {
-                    pieces.push(Piece::Text { white });
-                }
-            }
-            Fragment::Emote { id, name } => match tw.emotes.texture(id) {
-                Some(tex) => {
-                    let tex_size = tex.size_vec2();
-                    let h = size * 1.2;
-                    let w = if tex_size.y > 0.0 {
-                        h * tex_size.x / tex_size.y
-                    } else {
-                        h
-                    };
-                    pieces.push(Piece::Image {
-                        texture: tex.id(),
-                        size: egui::vec2(w, h),
-                    });
-                }
-                None => {
-                    wanted_emotes.push(id.clone());
-                    let key = GalleyCacheKey {
-                        fragments_ptr,
-                        spawned: comment.spawned,
-                        y_bits,
-                        frag_idx,
-                        is_emote_fallback: true,
-                        font_size_bits,
-                        ppp_bits,
-                    };
-                    let white = if let Some((Some(galley), seen_gen)) =
-                        galley_cache.entries.get_mut(&key)
-                    {
-                        *seen_gen = generation;
-                        Arc::clone(galley)
-                    } else {
-                        let built = ctx.fonts(|f| {
-                            f.layout_no_wrap(name.clone(), font.clone(), Color32::WHITE)
-                        });
-                        galley_cache
-                            .entries
-                            .insert(key, (Some(Arc::clone(&built)), generation));
-                        built
-                    };
-                    pieces.push(Piece::Text { white });
-                }
-            },
-        }
-    }
-    pieces
+        .collect();
+    pass.finish(ctx, tw);
+    shapes
 }
 
 fn piece_width(piece: &Piece) -> f32 {

@@ -1,4 +1,4 @@
-use crate::video::decoder::normalize_decoded_video_frame;
+use crate::video::decoder::{normalize_decoded_video_frame, VideoFrameNormalizer};
 use crate::video::hwdec::VideoDecoderSession;
 use crate::video::types::RawFrame;
 use anyhow::{Context, Result};
@@ -152,26 +152,28 @@ pub(crate) fn classify_packet_read_error(
     }
 }
 
-pub(crate) fn apply_seek_if_supported<F>(
-    target_us: i64,
-    video_stream_index: i32,
-    video_time_base: ffmpeg_next::Rational,
-    mut seek_fn: F,
-) -> bool
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeekTarget {
+    pub target_us: i64,
+    pub stream_index: i32,
+    pub time_base: ffmpeg_next::Rational,
+}
+
+pub(crate) fn apply_seek_if_supported<F>(target: SeekTarget, mut seek_fn: F) -> bool
 where
     F: FnMut(i32, i64) -> i32,
 {
-    if seek_fn(-1, target_us) >= 0 {
+    if seek_fn(-1, target.target_us) >= 0 {
         return true;
     }
     let target_ts = unsafe {
         ffmpeg_next::sys::av_rescale_q(
-            target_us,
+            target.target_us,
             ffmpeg_next::Rational(1, 1_000_000).into(),
-            video_time_base.into(),
+            target.time_base.into(),
         )
     };
-    seek_fn(video_stream_index, target_ts) >= 0
+    seek_fn(target.stream_index, target_ts) >= 0
 }
 
 /// Formats a time in seconds to "MM:SS" or "HH:MM:SS".
@@ -255,6 +257,16 @@ pub struct VideoFileConfig {
     pub master_volume: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SeekGeneration(pub u64);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AudioDrainQuery {
+    pub generation: SeekGeneration,
+    pub sink_active: bool,
+    pub fallback_clock_us: i64,
+}
+
 pub(crate) struct SharedAudioQueue {
     samples: VecDeque<f32>,
     /// PTS in microseconds of the sample currently at the front of `samples`.
@@ -275,11 +287,11 @@ impl SharedAudioQueue {
         }
     }
 
-    fn clear(&mut self, new_pts_us: i64, new_gen: u64) {
+    fn clear(&mut self, new_pts_us: i64, generation: SeekGeneration) {
         self.samples.clear();
         self.head_pts_us = new_pts_us;
         self.samples_consumed = 0;
-        self.generation = new_gen;
+        self.generation = generation.0;
     }
 
     pub(crate) fn end_pts_us(&self) -> i64 {
@@ -290,21 +302,16 @@ impl SharedAudioQueue {
         self.head_pts_us + elapsed_us
     }
 
-    pub(crate) fn has_unplayed_audio(
-        &mut self,
-        current_gen: u64,
-        sink_active: bool,
-        fallback_clock_us: i64,
-    ) -> bool {
-        if self.generation < current_gen {
+    pub(crate) fn has_unplayed_audio(&mut self, query: AudioDrainQuery) -> bool {
+        if self.generation < query.generation.0 {
             self.samples.clear();
-            self.generation = current_gen;
+            self.generation = query.generation.0;
             return false;
         }
         if self.samples.is_empty() {
             return false;
         }
-        if sink_active || fallback_clock_us < self.end_pts_us() {
+        if query.sink_active || query.fallback_clock_us < self.end_pts_us() {
             true
         } else {
             self.samples.clear();
@@ -313,277 +320,376 @@ impl SharedAudioQueue {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pack_decoded_video_frame(
-    frame: &ffmpeg_next::frame::Video,
-    normalized: &mut ffmpeg_next::frame::Video,
-    scaler: &mut Option<ffmpeg_next::software::scaling::context::Context>,
-    active_scaler_filter: &mut u8,
-    desired_scaler_filter: u8,
-    color_range: &AtomicU8,
-    replay_rate: crate::replay::config::Rate,
-) -> Option<Arc<RawFrame>> {
-    let packed = normalize_decoded_video_frame(
-        frame,
-        normalized,
-        scaler,
-        active_scaler_filter,
-        desired_scaler_filter,
-    )
-    .ok()
-    .flatten();
-
-    packed.map(|(w, h, fmt, data)| {
-        let range_val = color_range.load(Ordering::Relaxed);
-        Arc::new(RawFrame {
-            captured_at: crate::replay::now_us(),
-            rate: replay_rate,
-            width: w,
-            height: h,
-            data,
-            format: fmt,
-            color_range: crate::video::types::ColorRange::from_u8(range_val),
-        })
-    })
+pub(crate) struct VideoDecodeConfig {
+    pub time_base: ffmpeg_next::Rational,
+    pub frame_interval_us: i64,
+    pub color_range: Arc<AtomicU8>,
+    pub replay_rate: crate::replay::config::Rate,
+    pub initial_scaler_filter: u8,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn receive_and_enqueue_video_frames(
-    video_decoder: &mut VideoDecoderSession,
-    scaler: &mut Option<ffmpeg_next::software::scaling::context::Context>,
-    active_scaler_filter: &mut u8,
-    desired_scaler_filter: u8,
-    decoded: &mut ffmpeg_next::frame::Video,
-    normalized: &mut ffmpeg_next::frame::Video,
-    video_time_base: ffmpeg_next::Rational,
-    video_frame_interval_us: i64,
-    video_fallback_pts: &mut i64,
-    pending_video_seek_target_us: &mut Option<i64>,
-    pending_audio_seek_target_us: &mut Option<i64>,
-    last_video_frame: &mut Option<(i64, ffmpeg_next::frame::Video)>,
-    color_range: &AtomicU8,
+type VideoFrameQueue = Arc<Mutex<VecDeque<(i64, Arc<RawFrame>, u64)>>>;
+
+struct VideoFramePacker {
+    normalizer: VideoFrameNormalizer,
+    color_range: Arc<AtomicU8>,
     replay_rate: crate::replay::config::Rate,
-    video_queue: &Mutex<VecDeque<(i64, Arc<RawFrame>, u64)>>,
-    gen: u64,
-    flush_eof: bool,
-) {
-    if flush_eof {
-        let _ = video_decoder.send_eof();
+}
+
+impl VideoFramePacker {
+    fn pack(
+        &mut self,
+        frame: &ffmpeg_next::frame::Video,
+        desired_scaler_filter: u8,
+    ) -> Option<Arc<RawFrame>> {
+        let packed =
+            normalize_decoded_video_frame(frame, &mut self.normalizer, desired_scaler_filter)
+                .ok()
+                .flatten()?;
+        let range_val = self.color_range.load(Ordering::Relaxed);
+        Some(Arc::new(RawFrame {
+            captured_at: crate::replay::now_us(),
+            rate: self.replay_rate,
+            width: packed.width,
+            height: packed.height,
+            data: packed.data,
+            format: packed.format,
+            color_range: crate::video::types::ColorRange::from_u8(range_val),
+        }))
     }
-    while matches!(video_decoder.receive_decoded_frame(decoded), Ok(true)) {
-        let frame_pts = decoded
+}
+
+pub(crate) struct VideoDecodePipeline {
+    decoder: VideoDecoderSession,
+    packer: VideoFramePacker,
+    decoded: ffmpeg_next::frame::Video,
+    time_base: ffmpeg_next::Rational,
+    frame_interval_us: i64,
+    fallback_pts_us: i64,
+    pending_seek_target_us: Option<i64>,
+    last_preroll_frame: Option<(i64, ffmpeg_next::frame::Video)>,
+    video_queue: VideoFrameQueue,
+}
+
+impl VideoDecodePipeline {
+    pub(crate) fn new(
+        decoder: VideoDecoderSession,
+        video_queue: VideoFrameQueue,
+        config: VideoDecodeConfig,
+    ) -> Self {
+        Self {
+            decoder,
+            packer: VideoFramePacker {
+                normalizer: VideoFrameNormalizer::new(config.initial_scaler_filter),
+                color_range: config.color_range,
+                replay_rate: config.replay_rate,
+            },
+            decoded: ffmpeg_next::frame::Video::empty(),
+            time_base: config.time_base,
+            frame_interval_us: config.frame_interval_us,
+            fallback_pts_us: 0,
+            pending_seek_target_us: None,
+            last_preroll_frame: None,
+            video_queue,
+        }
+    }
+
+    pub(crate) fn send_packet(
+        &mut self,
+        packet: &ffmpeg_next::Packet,
+    ) -> Result<(), ffmpeg_next::Error> {
+        self.decoder.send_packet(packet)
+    }
+
+    fn flush_decoder(&mut self) {
+        self.decoder.flush();
+    }
+
+    fn resolve_frame_pts(&mut self) -> i64 {
+        let frame_pts = self
+            .decoded
             .pts()
             .map(|pts| unsafe {
                 ffmpeg_next::sys::av_rescale_q(
                     pts,
-                    video_time_base.into(),
+                    self.time_base.into(),
                     ffmpeg_next::Rational(1, 1_000_000).into(),
                 )
             })
             .unwrap_or_else(|| {
-                *video_fallback_pts += video_frame_interval_us;
-                *video_fallback_pts
+                self.fallback_pts_us += self.frame_interval_us;
+                self.fallback_pts_us
             });
-        *video_fallback_pts = frame_pts;
+        self.fallback_pts_us = frame_pts;
+        frame_pts
+    }
 
-        if let Some(target) = *pending_video_seek_target_us {
-            if frame_pts < target {
-                // Preroll: move frame buffer ref in O(1) without cloning/copying pixel planes
-                if let Some((prev_pts, ref mut prev_frame)) = last_video_frame {
-                    unsafe {
-                        ffmpeg_next::sys::av_frame_unref(prev_frame.as_mut_ptr());
-                        ffmpeg_next::sys::av_frame_move_ref(
-                            prev_frame.as_mut_ptr(),
-                            decoded.as_mut_ptr(),
-                        );
-                    }
-                    *prev_pts = frame_pts;
-                } else {
-                    let mut slot = ffmpeg_next::frame::Video::empty();
-                    unsafe {
-                        ffmpeg_next::sys::av_frame_move_ref(
-                            slot.as_mut_ptr(),
-                            decoded.as_mut_ptr(),
-                        );
-                    }
-                    *last_video_frame = Some((frame_pts, slot));
-                }
-                continue;
-            } else {
-                // Reached seek target!
-                *pending_video_seek_target_us = None;
-                *last_video_frame = None;
+    fn stash_preroll_frame(&mut self, frame_pts: i64) {
+        // Preroll: move frame buffer ref in O(1) without cloning/copying pixel planes
+        if let Some((ref mut prev_pts, ref mut prev_frame)) = self.last_preroll_frame {
+            unsafe {
+                ffmpeg_next::sys::av_frame_unref(prev_frame.as_mut_ptr());
+                ffmpeg_next::sys::av_frame_move_ref(
+                    prev_frame.as_mut_ptr(),
+                    self.decoded.as_mut_ptr(),
+                );
             }
+            *prev_pts = frame_pts;
+            return;
         }
+        let mut slot = ffmpeg_next::frame::Video::empty();
+        unsafe {
+            ffmpeg_next::sys::av_frame_move_ref(slot.as_mut_ptr(), self.decoded.as_mut_ptr());
+        }
+        self.last_preroll_frame = Some((frame_pts, slot));
+    }
 
-        if let Some(raw_frame) = pack_decoded_video_frame(
-            decoded,
-            normalized,
-            scaler,
-            active_scaler_filter,
-            desired_scaler_filter,
-            color_range,
-            replay_rate,
+    fn should_skip_for_seek_preroll(&mut self, frame_pts: i64) -> bool {
+        let Some(target) = self.pending_seek_target_us else {
+            return false;
+        };
+        if frame_pts < target {
+            self.stash_preroll_frame(frame_pts);
+            return true;
+        }
+        self.pending_seek_target_us = None;
+        self.last_preroll_frame = None;
+        false
+    }
+
+    fn enqueue_packed_frame(&self, pts: i64, raw_frame: Arc<RawFrame>, gen: SeekGeneration) {
+        if let Ok(mut vq) = self.video_queue.lock() {
+            vq.push_back((pts, raw_frame, gen.0));
+        }
+    }
+
+    pub(crate) fn receive_and_enqueue(&mut self, desired_scaler_filter: u8, gen: SeekGeneration) {
+        while matches!(
+            self.decoder.receive_decoded_frame(&mut self.decoded),
+            Ok(true)
         ) {
-            if let Ok(mut vq) = video_queue.lock() {
-                vq.push_back((frame_pts, raw_frame, gen));
+            let frame_pts = self.resolve_frame_pts();
+            if self.should_skip_for_seek_preroll(frame_pts) {
+                continue;
+            }
+            if let Some(raw_frame) = self.packer.pack(&self.decoded, desired_scaler_filter) {
+                self.enqueue_packed_frame(frame_pts, raw_frame, gen);
             }
         }
     }
 
-    if flush_eof {
-        if let Some((pts, frame)) = last_video_frame.take() {
-            *pending_video_seek_target_us = None;
-            *pending_audio_seek_target_us = None;
-            if let Some(raw_frame) = pack_decoded_video_frame(
-                &frame,
-                normalized,
-                scaler,
-                active_scaler_filter,
-                desired_scaler_filter,
-                color_range,
-                replay_rate,
-            ) {
-                if let Ok(mut vq) = video_queue.lock() {
-                    vq.push_back((pts, raw_frame, gen));
-                }
-            }
+    /// Drains delayed frames on EOF and flushes any held preroll frame.
+    /// Returns `true` if a held preroll frame was flushed.
+    pub(crate) fn drain_eof(&mut self, desired_scaler_filter: u8, gen: SeekGeneration) -> bool {
+        let _ = self.decoder.send_eof();
+        self.receive_and_enqueue(desired_scaler_filter, gen);
+        let Some((pts, frame)) = self.last_preroll_frame.take() else {
+            return false;
+        };
+        self.pending_seek_target_us = None;
+        if let Some(raw_frame) = self.packer.pack(&frame, desired_scaler_filter) {
+            self.enqueue_packed_frame(pts, raw_frame, gen);
         }
+        true
     }
 }
 
-fn enqueue_resampled_audio(
-    resampled_frame: &ffmpeg_next::frame::Audio,
-    pts_us: Option<i64>,
-    audio_fallback_pts: &mut i64,
-    pending_audio_seek_target_us: &mut Option<i64>,
-    audio_queue: &Mutex<SharedAudioQueue>,
-    gen: u64,
-) {
-    let samples_count = resampled_frame.samples();
-    if samples_count == 0 {
-        return;
-    }
-    let slice = resampled_frame.plane::<f32>(0);
-    let pts_us = pts_us.unwrap_or(*audio_fallback_pts);
-    let duration_us = (samples_count as f64 / AUDIO_OUTPUT_RATE as f64 * 1_000_000.0) as i64;
-    let frame_end_us = pts_us + duration_us;
-    *audio_fallback_pts = frame_end_us;
+struct AudioFrameSpan {
+    pts_us: i64,
+    end_us: i64,
+}
 
-    if let Some(target) = *pending_audio_seek_target_us {
-        if frame_end_us <= target {
-            // Entire audio frame is before target; discard
+struct AudioEnqueueState {
+    fallback_pts_us: i64,
+    pending_seek_target_us: Option<i64>,
+    audio_queue: Arc<Mutex<SharedAudioQueue>>,
+}
+
+impl AudioEnqueueState {
+    fn push_samples_to_queue(&self, samples: &[f32], head_pts_us: i64, gen: SeekGeneration) {
+        if samples.is_empty() {
             return;
         }
-        if pts_us < target {
-            // Audio frame spans across target; trim leading samples
-            let skip_us = target - pts_us;
+        let Ok(mut q) = self.audio_queue.lock() else {
+            return;
+        };
+        if q.generation != gen.0 {
+            return;
+        }
+        if q.samples.is_empty() {
+            q.head_pts_us = head_pts_us;
+            q.samples_consumed = 0;
+        }
+        q.samples.extend(samples);
+    }
+
+    fn trim_audio_for_seek<'a>(
+        &mut self,
+        slice: &'a [f32],
+        span: AudioFrameSpan,
+    ) -> Option<(&'a [f32], i64)> {
+        let Some(target) = self.pending_seek_target_us else {
+            return Some((slice, span.pts_us));
+        };
+        if span.end_us <= target {
+            return None;
+        }
+        self.pending_seek_target_us = None;
+        if span.pts_us < target {
+            let skip_us = target - span.pts_us;
             let skip_frames =
                 (skip_us as f64 / 1_000_000.0 * AUDIO_OUTPUT_RATE as f64).round() as usize;
             let skip_samples = (skip_frames * AUDIO_OUTPUT_CHANNELS as usize).min(slice.len());
-            let trimmed_slice = &slice[skip_samples..];
-            if !trimmed_slice.is_empty() {
-                if let Ok(mut q) = audio_queue.lock() {
-                    if q.generation == gen {
-                        if q.samples.is_empty() {
-                            q.head_pts_us = target;
-                            q.samples_consumed = 0;
-                        }
-                        q.samples.extend(trimmed_slice);
-                    }
-                }
-            }
-            *pending_audio_seek_target_us = None;
-            return;
+            return Some((&slice[skip_samples..], target));
         }
-        *pending_audio_seek_target_us = None;
+        Some((slice, span.pts_us))
     }
 
-    if let Ok(mut q) = audio_queue.lock() {
-        if q.generation == gen {
-            if q.samples.is_empty() {
-                q.head_pts_us = pts_us;
-                q.samples_consumed = 0;
-            }
-            q.samples.extend(slice);
+    fn enqueue_resampled(
+        &mut self,
+        resampled_frame: &ffmpeg_next::frame::Audio,
+        pts_us: Option<i64>,
+        gen: SeekGeneration,
+    ) {
+        let samples_count = resampled_frame.samples();
+        if samples_count == 0 {
+            return;
+        }
+        let slice = resampled_frame.plane::<f32>(0);
+        let pts_us = pts_us.unwrap_or(self.fallback_pts_us);
+        let duration_us = (samples_count as f64 / AUDIO_OUTPUT_RATE as f64 * 1_000_000.0) as i64;
+        let end_us = pts_us + duration_us;
+        self.fallback_pts_us = end_us;
+
+        if let Some((samples, head_pts_us)) =
+            self.trim_audio_for_seek(slice, AudioFrameSpan { pts_us, end_us })
+        {
+            self.push_samples_to_queue(samples, head_pts_us, gen);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn receive_and_enqueue_audio_frames(
-    dec: &mut ffmpeg_next::decoder::Audio,
-    rsm: &mut ffmpeg_next::software::resampling::context::Context,
-    audio_frame: &mut ffmpeg_next::frame::Audio,
-    resampled_frame: &mut ffmpeg_next::frame::Audio,
-    resampled_capacity: &mut usize,
-    audio_time_base: ffmpeg_next::Rational,
-    resampler_needs_reset: &mut bool,
-    audio_fallback_pts: &mut i64,
-    pending_audio_seek_target_us: &mut Option<i64>,
-    audio_queue: &Mutex<SharedAudioQueue>,
-    gen: u64,
-    flush_eof: bool,
-) {
-    if flush_eof {
-        let _ = dec.send_eof();
+struct AudioDecodePipeline {
+    stream_index: usize,
+    decoder: ffmpeg_next::decoder::Audio,
+    resampler: ffmpeg_next::software::resampling::context::Context,
+    decoded: ffmpeg_next::frame::Audio,
+    resampled: ffmpeg_next::frame::Audio,
+    resampled_capacity: usize,
+    time_base: ffmpeg_next::Rational,
+    resampler_needs_reset: bool,
+    enqueue: AudioEnqueueState,
+}
+
+impl AudioDecodePipeline {
+    fn open_from_input(
+        ictx: &ffmpeg_next::format::context::Input,
+        audio_queue: Arc<Mutex<SharedAudioQueue>>,
+    ) -> Option<Self> {
+        let stream = ictx.streams().best(ffmpeg_next::media::Type::Audio)?;
+        let stream_index = stream.index();
+        let time_base = stream.time_base();
+        let decoder =
+            match ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())
+                .and_then(|c| c.decoder().audio())
+            {
+                Ok(decoder) => decoder,
+                Err(e) => {
+                    tracing::warn!("Failed to open audio stream: {}", e);
+                    return None;
+                }
+            };
+        let ch_layout = if decoder.channel_layout().is_empty() {
+            ffmpeg_next::ChannelLayout::default(decoder.channels().max(1) as i32)
+        } else {
+            decoder.channel_layout()
+        };
+        let resampler = create_audio_resampler(decoder.format(), ch_layout, decoder.rate())?;
+        Some(Self {
+            stream_index,
+            decoder,
+            resampler,
+            decoded: ffmpeg_next::frame::Audio::empty(),
+            resampled: ffmpeg_next::frame::Audio::empty(),
+            resampled_capacity: 0,
+            time_base,
+            resampler_needs_reset: false,
+            enqueue: AudioEnqueueState {
+                fallback_pts_us: 0,
+                pending_seek_target_us: None,
+                audio_queue,
+            },
+        })
     }
-    while dec.receive_frame(audio_frame).is_ok() {
-        if *resampler_needs_reset {
-            *resampler_needs_reset = false;
-            let layout = if audio_frame.channel_layout().is_empty() {
-                ffmpeg_next::ChannelLayout::default(audio_frame.channels().max(1) as i32)
-            } else {
-                audio_frame.channel_layout()
-            };
-            let rate = if audio_frame.rate() > 0 {
-                audio_frame.rate()
-            } else {
-                rsm.input().rate
-            };
-            if let Some(fresh) = create_audio_resampler(audio_frame.format(), layout, rate) {
-                *rsm = fresh;
-            }
+
+    fn flush_decoder(&mut self) {
+        self.decoder.flush();
+        self.resampler_needs_reset = true;
+    }
+
+    fn reset_resampler_if_needed(&mut self) {
+        if !self.resampler_needs_reset {
+            return;
         }
-        if resample_audio_frame_into(rsm, audio_frame, resampled_frame, resampled_capacity) {
-            let pts_us = audio_frame.pts().map(|pts| unsafe {
+        self.resampler_needs_reset = false;
+        let layout = if self.decoded.channel_layout().is_empty() {
+            ffmpeg_next::ChannelLayout::default(self.decoded.channels().max(1) as i32)
+        } else {
+            self.decoded.channel_layout()
+        };
+        let rate = if self.decoded.rate() > 0 {
+            self.decoded.rate()
+        } else {
+            self.resampler.input().rate
+        };
+        if let Some(fresh) = create_audio_resampler(self.decoded.format(), layout, rate) {
+            self.resampler = fresh;
+        }
+    }
+
+    fn receive_and_enqueue(&mut self, gen: SeekGeneration) {
+        while self.decoder.receive_frame(&mut self.decoded).is_ok() {
+            self.reset_resampler_if_needed();
+            let resampled_ok = resample_audio_frame_into(
+                &mut self.resampler,
+                &self.decoded,
+                &mut self.resampled,
+                &mut self.resampled_capacity,
+            );
+            if !resampled_ok {
+                continue;
+            }
+            let pts_us = self.decoded.pts().map(|pts| unsafe {
                 ffmpeg_next::sys::av_rescale_q(
                     pts,
-                    audio_time_base.into(),
+                    self.time_base.into(),
                     ffmpeg_next::Rational(1, 1_000_000).into(),
                 )
             });
-            enqueue_resampled_audio(
-                resampled_frame,
-                pts_us,
-                audio_fallback_pts,
-                pending_audio_seek_target_us,
-                audio_queue,
-                gen,
-            );
+            self.enqueue.enqueue_resampled(&self.resampled, pts_us, gen);
         }
     }
-    if flush_eof {
-        while let Some(flushed_frame) = flush_audio_resampler(rsm) {
-            enqueue_resampled_audio(
-                &flushed_frame,
-                None,
-                audio_fallback_pts,
-                pending_audio_seek_target_us,
-                audio_queue,
-                gen,
-            );
+
+    fn drain_eof(&mut self, gen: SeekGeneration) {
+        let _ = self.decoder.send_eof();
+        self.receive_and_enqueue(gen);
+        while let Some(flushed_frame) = flush_audio_resampler(&mut self.resampler) {
+            self.enqueue.enqueue_resampled(&flushed_frame, None, gen);
         }
     }
 }
 
-struct VideoFileAudioSource {
+struct AudioSourceShared {
     queue: Arc<Mutex<SharedAudioQueue>>,
     current_pts_shared: Arc<AtomicI64>,
     seek_generation: Arc<AtomicU64>,
     peak_amplitude: Arc<AtomicU64>,
     audio_latency_ms: Arc<AtomicU64>,
     replay_audio: Arc<crate::replay::AudioTap>,
+}
+
+struct VideoFileAudioSource {
+    shared: AudioSourceShared,
     local_batch: Vec<f32>,
     read_buf: VecDeque<f32>,
     local_gen: u64,
@@ -595,21 +701,9 @@ struct VideoFileAudioSource {
 }
 
 impl VideoFileAudioSource {
-    fn new(
-        queue: Arc<Mutex<SharedAudioQueue>>,
-        current_pts_shared: Arc<AtomicI64>,
-        seek_generation: Arc<AtomicU64>,
-        peak_amplitude: Arc<AtomicU64>,
-        audio_latency_ms: Arc<AtomicU64>,
-        replay_audio: Arc<crate::replay::AudioTap>,
-    ) -> Self {
+    fn new(shared: AudioSourceShared) -> Self {
         Self {
-            queue,
-            current_pts_shared,
-            seek_generation,
-            peak_amplitude,
-            audio_latency_ms,
-            replay_audio,
+            shared,
             local_batch: Vec::with_capacity(512),
             read_buf: VecDeque::with_capacity(
                 AUDIO_REFILL_MAX_FRAMES * AUDIO_OUTPUT_CHANNELS as usize,
@@ -622,16 +716,11 @@ impl VideoFileAudioSource {
             buf_is_real_audio: false,
         }
     }
-}
 
-impl Iterator for VideoFileAudioSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut report_batch = false;
+    fn sync_generation_if_due(&mut self) {
         if self.read_buf.is_empty() || self.gen_check_countdown == 0 {
             self.gen_check_countdown = AUDIO_GEN_CHECK_INTERVAL_SAMPLES;
-            let current_gen = self.seek_generation.load(Ordering::Acquire);
+            let current_gen = self.shared.seek_generation.load(Ordering::Acquire);
             if self.local_gen != current_gen {
                 self.read_buf.clear();
                 self.buf_samples_popped = 0;
@@ -640,92 +729,104 @@ impl Iterator for VideoFileAudioSource {
             }
         }
         self.gen_check_countdown = self.gen_check_countdown.saturating_sub(1);
+    }
 
-        if self.read_buf.is_empty() {
-            let channels = AUDIO_OUTPUT_CHANNELS as usize;
-            self.buf_samples_popped = 0;
-            self.buf_is_real_audio = false;
-
-            if let Ok(mut q) = self.queue.try_lock() {
-                if q.generation < self.local_gen {
-                    q.samples.clear();
-                    q.generation = self.local_gen;
-                } else if q.generation > self.local_gen {
-                    self.local_gen = q.generation;
-                }
-
-                if q.generation == self.local_gen {
-                    let count =
-                        (q.samples.len() / channels).min(AUDIO_REFILL_MAX_FRAMES) * channels;
-                    if count > 0 {
-                        self.buf_head_pts_us = q.head_pts_us;
-                        self.buf_base_consumed_samples = q.samples_consumed;
-                        self.read_buf.extend(q.samples.drain(..count));
-                        q.samples_consumed += count as u64;
-                        self.buf_is_real_audio = true;
-                    }
-                }
-            }
-
-            if self.read_buf.is_empty() {
-                for _ in 0..channels {
-                    self.read_buf.push_back(0.0);
-                }
-            }
+    fn drain_queue_into_read_buf(&mut self, q: &mut SharedAudioQueue) {
+        if q.generation < self.local_gen {
+            q.samples.clear();
+            q.generation = self.local_gen;
+        } else if q.generation > self.local_gen {
+            self.local_gen = q.generation;
         }
+
+        let channels = AUDIO_OUTPUT_CHANNELS as usize;
+        let count = (q.samples.len() / channels).min(AUDIO_REFILL_MAX_FRAMES) * channels;
+        if q.generation == self.local_gen && count > 0 {
+            self.buf_head_pts_us = q.head_pts_us;
+            self.buf_base_consumed_samples = q.samples_consumed;
+            self.read_buf.extend(q.samples.drain(..count));
+            q.samples_consumed += count as u64;
+            self.buf_is_real_audio = true;
+        }
+    }
+
+    fn ensure_read_buf_populated(&mut self) {
+        if !self.read_buf.is_empty() {
+            return;
+        }
+        self.buf_samples_popped = 0;
+        self.buf_is_real_audio = false;
+        let queue = Arc::clone(&self.shared.queue);
+        if let Ok(mut q) = queue.try_lock() {
+            self.drain_queue_into_read_buf(&mut q);
+        }
+        if self.read_buf.is_empty() {
+            self.read_buf
+                .extend(std::iter::repeat_n(0.0f32, AUDIO_OUTPUT_CHANNELS as usize));
+        }
+    }
+
+    fn update_playback_pts(&mut self) {
+        if !self.buf_is_real_audio {
+            return;
+        }
+        self.buf_samples_popped += 1;
+        if !self
+            .buf_samples_popped
+            .is_multiple_of(AUDIO_PTS_UPDATE_SAMPLES)
+            && !self.read_buf.is_empty()
+        {
+            return;
+        }
+        let played_samples = self.buf_base_consumed_samples + self.buf_samples_popped;
+        let played_frames = played_samples / AUDIO_OUTPUT_CHANNELS as u64;
+        let elapsed_us = (played_frames as f64 / AUDIO_OUTPUT_RATE as f64 * 1_000_000.0) as i64;
+        let current_pts = self.buf_head_pts_us + elapsed_us;
+        self.shared
+            .current_pts_shared
+            .store(current_pts, Ordering::Relaxed);
+    }
+
+    fn flush_meter_and_replay_batch(&mut self) {
+        let max_abs = self
+            .local_batch
+            .iter()
+            .fold(0.0f32, |acc, &sample| acc.max(sample.abs()));
+        let peak_bits = (max_abs * 1000.0) as u64;
+        self.shared
+            .peak_amplitude
+            .fetch_max(peak_bits, Ordering::Relaxed);
+        self.shared.audio_latency_ms.store(25, Ordering::Relaxed);
+
+        let audio_fmt = crate::replay::AudioFormat {
+            rate: AUDIO_OUTPUT_RATE,
+            channels: AUDIO_OUTPUT_CHANNELS,
+        };
+        self.shared
+            .replay_audio
+            .observe_reactive(&self.local_batch, audio_fmt);
+        if self.shared.replay_audio.is_enabled() {
+            self.shared
+                .replay_audio
+                .submit(&self.local_batch, audio_fmt, crate::replay::now_us());
+        }
+        self.local_batch.clear();
+    }
+}
+
+impl Iterator for VideoFileAudioSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.sync_generation_if_due();
+        self.ensure_read_buf_populated();
 
         let sample = self.read_buf.pop_front().unwrap_or(0.0);
-        if self.buf_is_real_audio
-            && (self.buf_samples_popped.wrapping_add(1) % AUDIO_PTS_UPDATE_SAMPLES == 0
-                || self.read_buf.is_empty())
-        {
-            self.buf_samples_popped += 1;
-            let played_samples = self.buf_base_consumed_samples + self.buf_samples_popped;
-            let played_frames = played_samples / AUDIO_OUTPUT_CHANNELS as u64;
-            let elapsed_us = (played_frames as f64 / AUDIO_OUTPUT_RATE as f64 * 1_000_000.0) as i64;
-            let current_pts = self.buf_head_pts_us + elapsed_us;
-            self.current_pts_shared
-                .store(current_pts, Ordering::Relaxed);
-        } else if self.buf_is_real_audio {
-            self.buf_samples_popped += 1;
-        }
-
+        self.update_playback_pts();
         self.local_batch.push(sample);
-
-        // Batch report to audio meter and replay tap
         if self.local_batch.len() >= 512 {
-            report_batch = true;
+            self.flush_meter_and_replay_batch();
         }
-
-        if report_batch {
-            let mut max_abs = 0.0f32;
-            for &s in &self.local_batch {
-                let abs = s.abs();
-                if abs > max_abs {
-                    max_abs = abs;
-                }
-            }
-            let peak_bits = (max_abs * 1000.0) as u64;
-            self.peak_amplitude.fetch_max(peak_bits, Ordering::Relaxed);
-            self.audio_latency_ms.store(25, Ordering::Relaxed);
-
-            self.replay_audio.observe_reactive(
-                &self.local_batch,
-                AUDIO_OUTPUT_RATE,
-                AUDIO_OUTPUT_CHANNELS,
-            );
-
-            if self.replay_audio.is_enabled() {
-                self.replay_audio.submit(
-                    &self.local_batch,
-                    AUDIO_OUTPUT_RATE,
-                    AUDIO_OUTPUT_CHANNELS,
-                    crate::replay::now_us(),
-                );
-            }
-            self.local_batch.clear();
-        }
-
         Some(sample)
     }
 }
@@ -788,17 +889,45 @@ impl MonotonicClock {
     }
 }
 
-/// Metadata extracted from a video file without starting full playback.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct VideoFileInfo {
-    pub width: u32,
-    pub height: u32,
-    pub duration_secs: f64,
-    pub framerate: f64,
+struct StreamDurationInfo {
+    container_duration: i64,
+    stream_duration: i64,
+    time_base: ffmpeg_next::Rational,
 }
 
-/// Probes a video file container and decoder parameters to determine native dimensions and duration.
+fn compute_duration_secs(info: StreamDurationInfo) -> f64 {
+    let duration_us = if info.container_duration > 0 {
+        info.container_duration
+    } else if info.stream_duration > 0 {
+        unsafe {
+            ffmpeg_next::sys::av_rescale_q(
+                info.stream_duration,
+                info.time_base.into(),
+                ffmpeg_next::Rational(1, 1_000_000).into(),
+            )
+        }
+    } else {
+        0
+    };
+    duration_us as f64 / 1_000_000.0
+}
+
+fn stream_framerate(stream: &ffmpeg_next::Stream<'_>) -> f64 {
+    let raw_rate = stream.avg_frame_rate();
+    if raw_rate.numerator() > 0 && raw_rate.denominator() > 0 {
+        raw_rate.numerator() as f64 / raw_rate.denominator() as f64
+    } else {
+        30.0
+    }
+}
+
+/// Metadata extracted from a video file without starting full playback.
+#[derive(Debug, Clone)]
+pub struct VideoFileInfo {
+    pub duration_secs: f64,
+}
+
+/// Probes a video file container and decoder parameters to determine duration and decodability.
 pub fn probe_video_file(path: &Path) -> Result<VideoFileInfo> {
     ffmpeg_next::init().context("Failed to initialize FFmpeg")?;
     let ictx = ffmpeg_next::format::input(path)
@@ -807,582 +936,418 @@ pub fn probe_video_file(path: &Path) -> Result<VideoFileInfo> {
         .streams()
         .best(ffmpeg_next::media::Type::Video)
         .context("Could not find video stream in file")?;
-    let video_time_base = video_stream.time_base();
-    let video_duration = video_stream.duration();
-    let raw_rate = video_stream.avg_frame_rate();
-    let framerate = if raw_rate.numerator() > 0 && raw_rate.denominator() > 0 {
-        raw_rate.numerator() as f64 / raw_rate.denominator() as f64
-    } else {
-        30.0
-    };
-
-    let container_duration = ictx.duration();
-    let file_duration_us = if container_duration > 0 {
-        container_duration
-    } else if video_duration > 0 {
-        unsafe {
-            ffmpeg_next::sys::av_rescale_q(
-                video_duration,
-                video_time_base.into(),
-                ffmpeg_next::Rational(1, 1_000_000).into(),
-            )
-        }
-    } else {
-        0
-    };
-    let duration_secs = file_duration_us as f64 / 1_000_000.0;
-
-    let video_decoder =
+    let duration_secs = compute_duration_secs(StreamDurationInfo {
+        container_duration: ictx.duration(),
+        stream_duration: video_stream.duration(),
+        time_base: video_stream.time_base(),
+    });
+    let _video_decoder =
         ffmpeg_next::codec::context::Context::from_parameters(video_stream.parameters())?
             .decoder()
             .video()
             .context("Failed to create video decoder")?;
-    let width = video_decoder.width();
-    let height = video_decoder.height();
+    Ok(VideoFileInfo { duration_secs })
+}
 
-    Ok(VideoFileInfo {
-        width,
-        height,
-        duration_secs,
-        framerate,
+/// IPC channels and shared playback state handles passed to the video file player thread.
+pub struct VideoFilePlaybackHandles {
+    pub frame_sender: crossbeam_channel::Sender<Arc<RawFrame>>,
+    pub status_sender: crossbeam_channel::Sender<PlayerEvent>,
+    pub command_receiver: crossbeam_channel::Receiver<PlayerCommand>,
+    pub position_us: Arc<AtomicI64>,
+    pub is_paused_shared: Arc<AtomicBool>,
+    pub is_eof_shared: Arc<AtomicBool>,
+}
+
+struct AudioOutputHandle {
+    _guard: crate::devices::audio::SharedPlaybackGuard,
+    sink: Sink,
+}
+
+fn initialize_audio_output(
+    shared: AudioSourceShared,
+    master_volume: f32,
+) -> Option<AudioOutputHandle> {
+    let (guard, stream_handle) = match crate::devices::audio::initialize_rodio_playback() {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::warn!("Failed to initialize audio playback: {}", e);
+            return None;
+        }
+    };
+    let sink = match Sink::try_new(&stream_handle) {
+        Ok(sink) => sink,
+        Err(e) => {
+            tracing::warn!("Failed to create audio sink: {}", e);
+            return None;
+        }
+    };
+    sink.append(VideoFileAudioSource::new(shared));
+    sink.set_volume(master_volume);
+    sink.play();
+    Some(AudioOutputHandle {
+        _guard: guard,
+        sink,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn video_file_thread_main(
-    frame_sender: crossbeam_channel::Sender<Arc<RawFrame>>,
-    status_sender: crossbeam_channel::Sender<PlayerEvent>,
-    command_receiver: crossbeam_channel::Receiver<PlayerCommand>,
-    position_us: Arc<AtomicI64>,
-    is_paused_shared: Arc<AtomicBool>,
-    is_eof_shared: Arc<AtomicBool>,
-    config: VideoFileConfig,
-) -> Result<()> {
-    video_file_thread_main_with_hwdec(
-        frame_sender,
-        status_sender,
-        command_receiver,
-        position_us,
-        is_paused_shared,
-        is_eof_shared,
-        config,
-        default_video_hwdec(),
-    )
+struct OpenedMedia {
+    ictx: ffmpeg_next::format::context::Input,
+    video_stream_index: usize,
+    video_time_base: ffmpeg_next::Rational,
+    framerate: f64,
+    replay_rate: crate::replay::config::Rate,
+    duration_secs: f64,
+    width: u32,
+    height: u32,
+    video_decoder: VideoDecoderSession,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn video_file_thread_main_with_hwdec(
-    frame_sender: crossbeam_channel::Sender<Arc<RawFrame>>,
-    status_sender: crossbeam_channel::Sender<PlayerEvent>,
-    command_receiver: crossbeam_channel::Receiver<PlayerCommand>,
-    position_us: Arc<AtomicI64>,
-    is_paused_shared: Arc<AtomicBool>,
-    is_eof_shared: Arc<AtomicBool>,
-    config: VideoFileConfig,
-    allow_hwdec: bool,
-) -> Result<()> {
-    ffmpeg_next::init().context("Failed to initialize FFmpeg")?;
-
-    let VideoFileConfig {
-        file_path,
-        scaler_filter,
-        color_range,
-        stop_requested,
-        request_repaint,
-        peak_amplitude,
-        audio_latency_ms,
-        replay_audio,
-        master_volume,
-    } = config;
-
-    let mut ictx = ffmpeg_next::format::input(&file_path)
+fn open_media_for_playback(file_path: &Path, allow_hwdec: bool) -> Result<OpenedMedia> {
+    let ictx = ffmpeg_next::format::input(file_path)
         .with_context(|| format!("Failed to open video file at {:?}", file_path))?;
-
     let video_stream = ictx
         .streams()
         .best(ffmpeg_next::media::Type::Video)
         .context("Could not find video stream in file")?;
     let video_stream_index = video_stream.index();
     let video_time_base = video_stream.time_base();
-    let video_duration = video_stream.duration();
-    let raw_rate = video_stream.avg_frame_rate();
-    let framerate = if raw_rate.numerator() > 0 && raw_rate.denominator() > 0 {
-        raw_rate.numerator() as f64 / raw_rate.denominator() as f64
-    } else {
-        30.0
-    };
-    let replay_rate = crate::replay::config::Rate::new((framerate.round() as u32).max(1), 1);
-
-    // Compute duration in microseconds
-    let container_duration = ictx.duration();
-    let file_duration_us = if container_duration > 0 {
-        container_duration
-    } else if video_duration > 0 {
-        unsafe {
-            ffmpeg_next::sys::av_rescale_q(
-                video_duration,
-                video_time_base.into(),
-                ffmpeg_next::Rational(1, 1_000_000).into(),
-            )
-        }
-    } else {
-        0
-    };
-    let duration_secs = file_duration_us as f64 / 1_000_000.0;
-
-    let mut video_decoder = VideoDecoderSession::open(video_stream.parameters(), allow_hwdec)
+    let framerate = stream_framerate(&video_stream);
+    let replay_rate = crate::replay::config::Rate::from_fps((framerate.round() as u32).max(1));
+    let duration_secs = compute_duration_secs(StreamDurationInfo {
+        container_duration: ictx.duration(),
+        stream_duration: video_stream.duration(),
+        time_base: video_time_base,
+    });
+    let video_decoder = VideoDecoderSession::open(video_stream.parameters(), allow_hwdec)
         .context("Failed to create video decoder")?;
-
     let width = video_decoder.width();
     let height = video_decoder.height();
 
-    // Check for audio stream
-    let audio_info = ictx
-        .streams()
-        .best(ffmpeg_next::media::Type::Audio)
-        .map(|s| (s.index(), s.time_base(), s.parameters()));
+    Ok(OpenedMedia {
+        ictx,
+        video_stream_index,
+        video_time_base,
+        framerate,
+        replay_rate,
+        duration_secs,
+        width,
+        height,
+        video_decoder,
+    })
+}
 
-    let (mut audio_decoder, audio_stream_index, audio_time_base, mut resampler) =
-        if let Some((idx, time_base, params)) = audio_info {
-            match ffmpeg_next::codec::context::Context::from_parameters(params)
-                .and_then(|c| c.decoder().audio())
-            {
-                Ok(decoder) => {
-                    let ch_layout = if decoder.channel_layout().is_empty() {
-                        ffmpeg_next::ChannelLayout::default(decoder.channels().max(1) as i32)
-                    } else {
-                        decoder.channel_layout()
-                    };
-                    let resampler =
-                        create_audio_resampler(decoder.format(), ch_layout, decoder.rate());
-                    (Some(decoder), Some(idx), Some(time_base), resampler)
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to open audio stream: {}", e);
-                    (None, None, None, None)
-                }
+enum DemuxControl {
+    Continue,
+    Stop,
+}
+
+struct DemuxerLoop {
+    ictx: ffmpeg_next::format::context::Input,
+    video_stream_index: usize,
+    video: VideoDecodePipeline,
+    audio: Option<AudioDecodePipeline>,
+    audio_queue: Arc<Mutex<SharedAudioQueue>>,
+    audio_clock_pts_us: Arc<AtomicI64>,
+    is_demux_eof: Arc<AtomicBool>,
+    demux_stop_flag: Arc<AtomicBool>,
+    seek_generation: Arc<AtomicU64>,
+    scaler_filter: Arc<AtomicU8>,
+    is_paused_shared: Arc<AtomicBool>,
+    demux_cmd_rx: crossbeam_channel::Receiver<DemuxCommand>,
+    demux_eof: bool,
+    consecutive_read_errors: u32,
+}
+
+impl DemuxerLoop {
+    fn run(mut self) {
+        while !self.demux_stop_flag.load(Ordering::Relaxed) {
+            if matches!(self.drain_commands(), DemuxControl::Stop) {
+                return;
             }
-        } else {
-            (None, None, None, None)
-        };
-
-    let has_audio = audio_decoder.is_some() && resampler.is_some();
-    let audio_queue = Arc::new(Mutex::new(SharedAudioQueue::new()));
-    let audio_clock_pts_us = Arc::new(AtomicI64::new(0));
-    let seek_generation = Arc::new(AtomicU64::new(0));
-
-    // Initialize Rodio playback for audio if audio exists
-    let mut _audio_guard = None;
-    let mut audio_sink = None;
-    if has_audio {
-        match crate::devices::audio::initialize_rodio_playback() {
-            Ok((guard, stream_handle)) => match Sink::try_new(&stream_handle) {
-                Ok(sink) => {
-                    let audio_source = VideoFileAudioSource::new(
-                        audio_queue.clone(),
-                        audio_clock_pts_us.clone(),
-                        seek_generation.clone(),
-                        peak_amplitude.clone(),
-                        audio_latency_ms.clone(),
-                        replay_audio.clone(),
-                    );
-                    sink.append(audio_source);
-                    sink.set_volume(master_volume);
-                    sink.play();
-                    audio_sink = Some(sink);
-                    _audio_guard = Some(guard);
-                }
-                Err(e) => tracing::warn!("Failed to create audio sink: {}", e),
-            },
-            Err(e) => tracing::warn!("Failed to initialize audio playback: {}", e),
+            if self.demux_stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if self.should_throttle() || self.demux_eof {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            self.read_and_dispatch_packet();
         }
     }
 
-    let _ = status_sender.send(PlayerEvent::Started {
-        width,
-        height,
-        duration_secs,
-        framerate,
-    });
-    request_repaint();
-
-    let (demux_cmd_tx, demux_cmd_rx) = crossbeam_channel::unbounded::<DemuxCommand>();
-    let video_queue = Arc::new(Mutex::new(
-        VecDeque::<(i64, Arc<RawFrame>, u64)>::with_capacity(32),
-    ));
-    let is_demux_eof = Arc::new(AtomicBool::new(false));
-    let demux_stop_flag = Arc::new(AtomicBool::new(false));
-    let video_frame_interval_us = (1_000_000.0 / framerate.max(1.0)) as i64;
-
-    // Spawn independent background Demuxer thread (Producer)
-    let demux_handle = {
-        let video_queue = Arc::clone(&video_queue);
-        let audio_queue = Arc::clone(&audio_queue);
-        let audio_clock_pts_us = Arc::clone(&audio_clock_pts_us);
-        let is_demux_eof = Arc::clone(&is_demux_eof);
-        let demux_stop_flag = Arc::clone(&demux_stop_flag);
-        let seek_generation = Arc::clone(&seek_generation);
-        let scaler_filter = Arc::clone(&scaler_filter);
-        let color_range = Arc::clone(&color_range);
-        let is_paused_demux = Arc::clone(&is_paused_shared);
-
-        thread::spawn(move || {
-            let mut current_scaler_val = scaler_filter.load(Ordering::Relaxed);
-            let mut scaler: Option<ffmpeg_next::software::scaling::context::Context> = None;
-            let mut demux_eof = false;
-            let mut consecutive_read_errors = 0u32;
-            let mut audio_fallback_pts = 0i64;
-            let mut video_fallback_pts = 0i64;
-            let mut pending_video_seek_target_us: Option<i64> = None;
-            let mut pending_audio_seek_target_us: Option<i64> = None;
-            let mut resampler_needs_reset = false;
-            let mut last_video_frame: Option<(i64, ffmpeg_next::frame::Video)> = None;
-            let mut decoded = ffmpeg_next::frame::Video::empty();
-            let mut normalized = ffmpeg_next::frame::Video::empty();
-            let mut decoded_audio = ffmpeg_next::frame::Audio::empty();
-            let mut resampled_audio = ffmpeg_next::frame::Audio::empty();
-            let mut resampled_audio_cap = 0usize;
-
-            loop {
-                if demux_stop_flag.load(Ordering::Relaxed) {
-                    break;
+    fn coalesce_seek_command(
+        &self,
+        mut target_us: i64,
+        mut ack: crossbeam_channel::Sender<bool>,
+    ) -> Option<(i64, crossbeam_channel::Sender<bool>)> {
+        while let Ok(next) = self.demux_cmd_rx.try_recv() {
+            match next {
+                DemuxCommand::Seek {
+                    target_us: newer_us,
+                    ack: newer_ack,
+                } => {
+                    let _ = ack.send(false);
+                    target_us = newer_us;
+                    ack = newer_ack;
                 }
-
-                // Handle demuxer commands once any in-flight seek preroll frame is produced
-                if pending_video_seek_target_us.is_none() || demux_eof {
-                    while let Ok(cmd) = demux_cmd_rx.try_recv() {
-                        match cmd {
-                            DemuxCommand::Seek {
-                                mut target_us,
-                                mut ack,
-                            } => {
-                                // Coalesce consecutive Seek commands
-                                while let Ok(next) = demux_cmd_rx.try_recv() {
-                                    match next {
-                                        DemuxCommand::Seek {
-                                            target_us: newer_us,
-                                            ack: newer_ack,
-                                        } => {
-                                            let _ = ack.send(false);
-                                            target_us = newer_us;
-                                            ack = newer_ack;
-                                        }
-                                        DemuxCommand::Stop => {
-                                            let _ = ack.send(false);
-                                            return;
-                                        }
-                                    }
-                                }
-
-                                // Fast path 1: target frame is already decoded in video_queue
-                                let already_in_queue =
-                                    video_queue.lock().ok().is_some_and(|mut vq| {
-                                        if let (Some((front_pts, _, _)), Some((back_pts, _, _))) =
-                                            (vq.front(), vq.back())
-                                        {
-                                            if target_us >= *front_pts && target_us <= *back_pts {
-                                                while vq.len() > 1 {
-                                                    if let Some((pts, _, _)) = vq.front() {
-                                                        if *pts + video_frame_interval_us
-                                                            <= target_us
-                                                        {
-                                                            vq.pop_front();
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                    });
-
-                                if already_in_queue {
-                                    let gen = seek_generation.fetch_add(1, Ordering::SeqCst) + 1;
-                                    if let Ok(mut vq) = video_queue.lock() {
-                                        for item in vq.iter_mut() {
-                                            item.2 = gen;
-                                        }
-                                    }
-                                    if let Ok(mut q) = audio_queue.lock() {
-                                        q.clear(target_us, gen);
-                                    }
-                                    audio_clock_pts_us.store(target_us, Ordering::Relaxed);
-                                    pending_video_seek_target_us = None;
-                                    pending_audio_seek_target_us = Some(target_us);
-                                    let _ = ack.send(true);
-                                    continue;
-                                }
-
-                                // Fast path 2: forward seek within 500ms of current decoder position
-                                let can_decode_forward = !demux_eof
-                                    && video_fallback_pts > 0
-                                    && target_us >= video_fallback_pts
-                                    && target_us - video_fallback_pts <= 500_000;
-
-                                if !can_decode_forward {
-                                    // Seek container streams with -1; fallback to video stream index if needed
-                                    let seek_succeeded = apply_seek_if_supported(
-                                        target_us,
-                                        video_stream_index as i32,
-                                        video_time_base,
-                                        |stream_idx, ts| unsafe {
-                                            ffmpeg_next::sys::av_seek_frame(
-                                                ictx.as_mut_ptr(),
-                                                stream_idx,
-                                                ts,
-                                                ffmpeg_next::sys::AVSEEK_FLAG_BACKWARD,
-                                            )
-                                        },
-                                    );
-
-                                    if !seek_succeeded {
-                                        tracing::warn!(
-                                            "Failed to seek video container to {}us; preserving current playback state",
-                                            target_us
-                                        );
-                                        let _ = ack.send(false);
-                                        continue;
-                                    }
-
-                                    video_decoder.flush();
-                                    if let Some(ref mut ad) = audio_decoder {
-                                        ad.flush();
-                                    }
-                                    resampler_needs_reset = true;
-                                }
-
-                                let gen = seek_generation.fetch_add(1, Ordering::SeqCst) + 1;
-
-                                if let Ok(mut q) = audio_queue.lock() {
-                                    q.clear(target_us, gen);
-                                }
-                                audio_clock_pts_us.store(target_us, Ordering::Relaxed);
-                                audio_fallback_pts = target_us;
-                                if !can_decode_forward {
-                                    video_fallback_pts = target_us;
-                                }
-
-                                if let Ok(mut vq) = video_queue.lock() {
-                                    vq.clear();
-                                }
-
-                                pending_video_seek_target_us = Some(target_us);
-                                pending_audio_seek_target_us = Some(target_us);
-                                last_video_frame = None;
-                                consecutive_read_errors = 0;
-                                demux_eof = false;
-                                is_demux_eof.store(false, Ordering::Release);
-                                let _ = ack.send(true);
-                            }
-                            DemuxCommand::Stop => {
-                                return;
-                            }
-                        }
-                    }
-                }
-
-                if demux_stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                let desired_scaler_val = scaler_filter.load(Ordering::Relaxed);
-
-                // Throttle check: sleep only when both queues are adequately filled
-                let (v_len, a_len) = {
-                    let v = video_queue.lock().map(|q| q.len()).unwrap_or(0);
-                    let a = audio_queue.lock().map(|q| q.samples.len()).unwrap_or(0);
-                    (v, a)
-                };
-
-                let video_ample = v_len >= 24;
-                let audio_ample = !has_audio || a_len >= AUDIO_OUTPUT_RATE as usize;
-
-                if (video_ample && audio_ample) || v_len >= MAX_VIDEO_BUFFER_FRAMES {
-                    thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-
-                if demux_eof {
-                    thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-
-                let mut packet = ffmpeg_next::Packet::empty();
-                match packet.read(&mut ictx) {
-                    Ok(()) => {
-                        consecutive_read_errors = 0;
-                    }
-                    Err(err) => {
-                        match classify_packet_read_error(&err, &mut consecutive_read_errors) {
-                            PacketReadErrorAction::RetryTransient => {
-                                thread::sleep(Duration::from_millis(2));
-                                continue;
-                            }
-                            PacketReadErrorAction::AbortDemux => {
-                                tracing::warn!(
-                                    "Stopping demux after {} consecutive packet read errors (last: {})",
-                                    consecutive_read_errors,
-                                    err
-                                );
-                                let gen = seek_generation.load(Ordering::SeqCst);
-                                receive_and_enqueue_video_frames(
-                                    &mut video_decoder,
-                                    &mut scaler,
-                                    &mut current_scaler_val,
-                                    desired_scaler_val,
-                                    &mut decoded,
-                                    &mut normalized,
-                                    video_time_base,
-                                    video_frame_interval_us,
-                                    &mut video_fallback_pts,
-                                    &mut pending_video_seek_target_us,
-                                    &mut pending_audio_seek_target_us,
-                                    &mut last_video_frame,
-                                    &color_range,
-                                    replay_rate,
-                                    &video_queue,
-                                    gen,
-                                    true,
-                                );
-                                if let (Some(ref mut dec), Some(ref mut rsm), Some(tb)) =
-                                    (&mut audio_decoder, &mut resampler, audio_time_base)
-                                {
-                                    receive_and_enqueue_audio_frames(
-                                        dec,
-                                        rsm,
-                                        &mut decoded_audio,
-                                        &mut resampled_audio,
-                                        &mut resampled_audio_cap,
-                                        tb,
-                                        &mut resampler_needs_reset,
-                                        &mut audio_fallback_pts,
-                                        &mut pending_audio_seek_target_us,
-                                        &audio_queue,
-                                        gen,
-                                        true,
-                                    );
-                                }
-                                demux_eof = true;
-                                is_demux_eof.store(true, Ordering::Release);
-                                continue;
-                            }
-                            PacketReadErrorAction::DrainAndEof => {
-                                let gen = seek_generation.load(Ordering::SeqCst);
-                                receive_and_enqueue_video_frames(
-                                    &mut video_decoder,
-                                    &mut scaler,
-                                    &mut current_scaler_val,
-                                    desired_scaler_val,
-                                    &mut decoded,
-                                    &mut normalized,
-                                    video_time_base,
-                                    video_frame_interval_us,
-                                    &mut video_fallback_pts,
-                                    &mut pending_video_seek_target_us,
-                                    &mut pending_audio_seek_target_us,
-                                    &mut last_video_frame,
-                                    &color_range,
-                                    replay_rate,
-                                    &video_queue,
-                                    gen,
-                                    true,
-                                );
-                                if let (Some(ref mut dec), Some(ref mut rsm), Some(tb)) =
-                                    (&mut audio_decoder, &mut resampler, audio_time_base)
-                                {
-                                    receive_and_enqueue_audio_frames(
-                                        dec,
-                                        rsm,
-                                        &mut decoded_audio,
-                                        &mut resampled_audio,
-                                        &mut resampled_audio_cap,
-                                        tb,
-                                        &mut resampler_needs_reset,
-                                        &mut audio_fallback_pts,
-                                        &mut pending_audio_seek_target_us,
-                                        &audio_queue,
-                                        gen,
-                                        true,
-                                    );
-                                }
-                                demux_eof = true;
-                                is_demux_eof.store(true, Ordering::Release);
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let stream_idx = packet.stream();
-                let gen = seek_generation.load(Ordering::SeqCst);
-
-                if stream_idx == video_stream_index {
-                    if video_decoder.send_packet(&packet).is_ok() {
-                        receive_and_enqueue_video_frames(
-                            &mut video_decoder,
-                            &mut scaler,
-                            &mut current_scaler_val,
-                            desired_scaler_val,
-                            &mut decoded,
-                            &mut normalized,
-                            video_time_base,
-                            video_frame_interval_us,
-                            &mut video_fallback_pts,
-                            &mut pending_video_seek_target_us,
-                            &mut pending_audio_seek_target_us,
-                            &mut last_video_frame,
-                            &color_range,
-                            replay_rate,
-                            &video_queue,
-                            gen,
-                            false,
-                        );
-                    }
-                } else if Some(stream_idx) == audio_stream_index
-                    && !(pending_video_seek_target_us.is_some()
-                        && is_paused_demux.load(Ordering::Relaxed))
-                {
-                    if let (Some(ref mut dec), Some(ref mut rsm), Some(tb)) =
-                        (&mut audio_decoder, &mut resampler, audio_time_base)
-                    {
-                        if dec.send_packet(&packet).is_ok() {
-                            receive_and_enqueue_audio_frames(
-                                dec,
-                                rsm,
-                                &mut decoded_audio,
-                                &mut resampled_audio,
-                                &mut resampled_audio_cap,
-                                tb,
-                                &mut resampler_needs_reset,
-                                &mut audio_fallback_pts,
-                                &mut pending_audio_seek_target_us,
-                                &audio_queue,
-                                gen,
-                                false,
-                            );
-                        }
-                    }
+                DemuxCommand::Stop => {
+                    let _ = ack.send(false);
+                    return None;
                 }
             }
-        })
-    };
+        }
+        Some((target_us, ack))
+    }
 
-    // Presenter loop (Consumer & Synchronizer)
-    let mut mono_clock = MonotonicClock::new(0);
-    let mut last_audio_clock = 0i64;
-    let mut last_audio_adv_time = Instant::now();
-    let mut first_frame_after_seek = true;
-    let mut seek_frame_deadline = Instant::now() + Duration::from_millis(200);
-    let mut seek_stabilize_until = Instant::now();
+    fn try_seek_in_video_queue(&self, target_us: i64) -> bool {
+        let Ok(mut vq) = self.video.video_queue.lock() else {
+            return false;
+        };
+        let (Some((front_pts, _, _)), Some((back_pts, _, _))) = (vq.front(), vq.back()) else {
+            return false;
+        };
+        if target_us < *front_pts || target_us > *back_pts {
+            return false;
+        }
+        while vq.len() > 1
+            && vq
+                .front()
+                .is_some_and(|(pts, _, _)| *pts + self.video.frame_interval_us <= target_us)
+        {
+            vq.pop_front();
+        }
+        true
+    }
 
-    let request_demux_seek = |target_us: i64| -> bool {
+    fn complete_in_queue_seek(&mut self, target_us: i64) {
+        let gen = SeekGeneration(self.seek_generation.fetch_add(1, Ordering::SeqCst) + 1);
+        if let Ok(mut vq) = self.video.video_queue.lock() {
+            for item in vq.iter_mut() {
+                item.2 = gen.0;
+            }
+        }
+        if let Ok(mut q) = self.audio_queue.lock() {
+            q.clear(target_us, gen);
+        }
+        self.audio_clock_pts_us.store(target_us, Ordering::Relaxed);
+        self.video.pending_seek_target_us = None;
+        if let Some(ref mut audio) = self.audio {
+            audio.enqueue.pending_seek_target_us = Some(target_us);
+        }
+    }
+
+    fn seek_container_and_flush(&mut self, target_us: i64) -> bool {
+        let target = SeekTarget {
+            target_us,
+            stream_index: self.video_stream_index as i32,
+            time_base: self.video.time_base,
+        };
+        let seek_succeeded = apply_seek_if_supported(target, |stream_idx, ts| unsafe {
+            ffmpeg_next::sys::av_seek_frame(
+                self.ictx.as_mut_ptr(),
+                stream_idx,
+                ts,
+                ffmpeg_next::sys::AVSEEK_FLAG_BACKWARD,
+            )
+        });
+        if !seek_succeeded {
+            tracing::warn!(
+                "Failed to seek video container to {}us; preserving current playback state",
+                target_us
+            );
+            return false;
+        }
+        self.video.flush_decoder();
+        if let Some(ref mut audio) = self.audio {
+            audio.flush_decoder();
+        }
+        true
+    }
+
+    fn apply_post_seek_state(&mut self, target_us: i64, keep_video_fallback_pts: bool) {
+        let gen = SeekGeneration(self.seek_generation.fetch_add(1, Ordering::SeqCst) + 1);
+        if let Ok(mut q) = self.audio_queue.lock() {
+            q.clear(target_us, gen);
+        }
+        self.audio_clock_pts_us.store(target_us, Ordering::Relaxed);
+        if let Some(ref mut audio) = self.audio {
+            audio.enqueue.fallback_pts_us = target_us;
+            audio.enqueue.pending_seek_target_us = Some(target_us);
+        }
+        if !keep_video_fallback_pts {
+            self.video.fallback_pts_us = target_us;
+        }
+        if let Ok(mut vq) = self.video.video_queue.lock() {
+            vq.clear();
+        }
+        self.video.pending_seek_target_us = Some(target_us);
+        self.video.last_preroll_frame = None;
+        self.consecutive_read_errors = 0;
+        self.demux_eof = false;
+        self.is_demux_eof.store(false, Ordering::Release);
+    }
+
+    fn execute_seek(&mut self, target_us: i64, ack: crossbeam_channel::Sender<bool>) {
+        // Fast path 1: target frame is already decoded in video_queue
+        if self.try_seek_in_video_queue(target_us) {
+            self.complete_in_queue_seek(target_us);
+            let _ = ack.send(true);
+            return;
+        }
+
+        // Fast path 2: forward seek within 500ms of current decoder position
+        let can_decode_forward = !self.demux_eof
+            && self.video.fallback_pts_us > 0
+            && target_us >= self.video.fallback_pts_us
+            && target_us - self.video.fallback_pts_us <= 500_000;
+
+        if !can_decode_forward && !self.seek_container_and_flush(target_us) {
+            let _ = ack.send(false);
+            return;
+        }
+
+        self.apply_post_seek_state(target_us, can_decode_forward);
+        let _ = ack.send(true);
+    }
+
+    fn drain_commands(&mut self) -> DemuxControl {
+        // Handle demuxer commands once any in-flight seek preroll frame is produced
+        if self.video.pending_seek_target_us.is_some() && !self.demux_eof {
+            return DemuxControl::Continue;
+        }
+        while let Ok(cmd) = self.demux_cmd_rx.try_recv() {
+            match cmd {
+                DemuxCommand::Seek { target_us, ack } => {
+                    let Some((target_us, ack)) = self.coalesce_seek_command(target_us, ack) else {
+                        return DemuxControl::Stop;
+                    };
+                    self.execute_seek(target_us, ack);
+                }
+                DemuxCommand::Stop => return DemuxControl::Stop,
+            }
+        }
+        DemuxControl::Continue
+    }
+
+    fn should_throttle(&self) -> bool {
+        let v_len = self.video.video_queue.lock().map(|q| q.len()).unwrap_or(0);
+        let a_len = self
+            .audio_queue
+            .lock()
+            .map(|q| q.samples.len())
+            .unwrap_or(0);
+        let video_ample = v_len >= 24;
+        let audio_ample = self.audio.is_none() || a_len >= AUDIO_OUTPUT_RATE as usize;
+        (video_ample && audio_ample) || v_len >= MAX_VIDEO_BUFFER_FRAMES
+    }
+
+    fn drain_and_mark_eof(&mut self, desired_scaler_val: u8) {
+        let gen = SeekGeneration(self.seek_generation.load(Ordering::SeqCst));
+        let flushed_preroll = self.video.drain_eof(desired_scaler_val, gen);
+        if let Some(ref mut audio) = self.audio {
+            if flushed_preroll {
+                audio.enqueue.pending_seek_target_us = None;
+            }
+            audio.drain_eof(gen);
+        }
+        self.demux_eof = true;
+        self.is_demux_eof.store(true, Ordering::Release);
+    }
+
+    fn handle_packet_read_error(&mut self, err: &ffmpeg_next::Error, desired_scaler_val: u8) {
+        match classify_packet_read_error(err, &mut self.consecutive_read_errors) {
+            PacketReadErrorAction::RetryTransient => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            PacketReadErrorAction::AbortDemux => {
+                tracing::warn!(
+                    "Stopping demux after {} consecutive packet read errors (last: {})",
+                    self.consecutive_read_errors,
+                    err
+                );
+                self.drain_and_mark_eof(desired_scaler_val);
+            }
+            PacketReadErrorAction::DrainAndEof => {
+                self.drain_and_mark_eof(desired_scaler_val);
+            }
+        }
+    }
+
+    fn dispatch_packet(&mut self, packet: &ffmpeg_next::Packet, desired_scaler_val: u8) {
+        let stream_idx = packet.stream();
+        let gen = SeekGeneration(self.seek_generation.load(Ordering::SeqCst));
+
+        if stream_idx == self.video_stream_index {
+            if self.video.send_packet(packet).is_ok() {
+                self.video.receive_and_enqueue(desired_scaler_val, gen);
+            }
+            return;
+        }
+
+        let skip_paused_seek_audio = self.video.pending_seek_target_us.is_some()
+            && self.is_paused_shared.load(Ordering::Relaxed);
+        if skip_paused_seek_audio {
+            return;
+        }
+        let Some(ref mut audio) = self.audio else {
+            return;
+        };
+        if stream_idx == audio.stream_index && audio.decoder.send_packet(packet).is_ok() {
+            audio.receive_and_enqueue(gen);
+        }
+    }
+
+    fn read_and_dispatch_packet(&mut self) {
+        let desired_scaler_val = self.scaler_filter.load(Ordering::Relaxed);
+        let mut packet = ffmpeg_next::Packet::empty();
+        match packet.read(&mut self.ictx) {
+            Ok(()) => {
+                self.consecutive_read_errors = 0;
+                self.dispatch_packet(&packet, desired_scaler_val);
+            }
+            Err(err) => self.handle_packet_read_error(&err, desired_scaler_val),
+        }
+    }
+}
+
+struct FrameTiming {
+    frame_pts_us: i64,
+    clock_us: i64,
+}
+
+struct MasterClockSnapshot {
+    clock_us: i64,
+    audio_stalled: bool,
+}
+
+struct VideoPlayerLoop {
+    handles: VideoFilePlaybackHandles,
+    stop_requested: Arc<AtomicBool>,
+    request_repaint: Arc<dyn Fn() + Send + Sync>,
+    has_audio: bool,
+    audio_output: Option<AudioOutputHandle>,
+    audio_queue: Arc<Mutex<SharedAudioQueue>>,
+    audio_clock_pts_us: Arc<AtomicI64>,
+    video_queue: VideoFrameQueue,
+    seek_generation: Arc<AtomicU64>,
+    is_demux_eof: Arc<AtomicBool>,
+    demux_stop_flag: Arc<AtomicBool>,
+    demux_cmd_tx: crossbeam_channel::Sender<DemuxCommand>,
+    demux_handle: Option<thread::JoinHandle<()>>,
+    mono_clock: MonotonicClock,
+    last_audio_clock: i64,
+    last_audio_adv_time: Instant,
+    first_frame_after_seek: bool,
+    seek_frame_deadline: Instant,
+    seek_stabilize_until: Instant,
+}
+
+impl VideoPlayerLoop {
+    fn request_demux_seek(&self, target_us: i64) -> bool {
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
-        if demux_cmd_tx
+        if self
+            .demux_cmd_tx
             .send(DemuxCommand::Seek {
                 target_us,
                 ack: ack_tx,
@@ -1392,271 +1357,517 @@ pub fn video_file_thread_main_with_hwdec(
             return false;
         }
         ack_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
-    };
+    }
 
-    while !stop_requested.load(Ordering::Relaxed) {
-        // Wait briefly for an in-flight seek's preview frame to be presented before
-        // starting the next seek so continuous dragging updates the preview in real time.
-        let waiting_for_seek_frame = first_frame_after_seek
-            && !is_demux_eof.load(Ordering::Acquire)
-            && Instant::now() < seek_frame_deadline;
-        let mut next_cmd = if waiting_for_seek_frame {
-            None
+    fn reset_clock_after_seek(&mut self, target_us: i64) {
+        let now = Instant::now();
+        self.first_frame_after_seek = true;
+        self.seek_frame_deadline = now + Duration::from_millis(200);
+        self.mono_clock.seek(target_us);
+        self.handles.position_us.store(target_us, Ordering::Relaxed);
+        self.last_audio_clock = target_us;
+        self.last_audio_adv_time = now;
+        self.seek_stabilize_until = now + Duration::from_millis(300);
+        self.handles.is_eof_shared.store(false, Ordering::Relaxed);
+    }
+
+    fn resume_playback(&mut self) {
+        if self.handles.is_eof_shared.load(Ordering::Relaxed) && self.request_demux_seek(0) {
+            self.reset_clock_after_seek(0);
+        }
+        self.handles
+            .is_paused_shared
+            .store(false, Ordering::Relaxed);
+        if let Some(ref output) = self.audio_output {
+            output.sink.play();
+        }
+        self.mono_clock.resume();
+        self.last_audio_adv_time = Instant::now();
+    }
+
+    fn pause_playback(&mut self) {
+        self.handles.is_paused_shared.store(true, Ordering::Relaxed);
+        if let Some(ref output) = self.audio_output {
+            output.sink.pause();
+        }
+        self.mono_clock.pause();
+    }
+
+    fn handle_seek_command(&mut self, mut target_secs: f64) -> Option<PlayerCommand> {
+        let mut next_cmd = None;
+        while let Ok(peeked) = self.handles.command_receiver.try_recv() {
+            match peeked {
+                PlayerCommand::Seek(newer_secs) => target_secs = newer_secs,
+                other => {
+                    next_cmd = Some(other);
+                    break;
+                }
+            }
+        }
+        let target_us = (target_secs * 1_000_000.0).max(0.0) as i64;
+        if self.request_demux_seek(target_us) {
+            self.reset_clock_after_seek(target_us);
+            (self.request_repaint)();
+        }
+        next_cmd
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.handles.is_paused_shared.load(Ordering::Relaxed) {
+            self.resume_playback();
         } else {
-            command_receiver.try_recv().ok()
-        };
-        while let Some(cmd) = next_cmd.take() {
-            match cmd {
-                PlayerCommand::Play => {
-                    if is_eof_shared.load(Ordering::Relaxed) && request_demux_seek(0) {
-                        first_frame_after_seek = true;
-                        seek_frame_deadline = Instant::now() + Duration::from_millis(200);
-                        mono_clock.seek(0);
-                        position_us.store(0, Ordering::Relaxed);
-                        last_audio_clock = 0;
-                        seek_stabilize_until = Instant::now() + Duration::from_millis(300);
-                        is_eof_shared.store(false, Ordering::Relaxed);
-                    }
-                    is_paused_shared.store(false, Ordering::Relaxed);
-                    if let Some(ref sink) = audio_sink {
-                        sink.play();
-                    }
-                    mono_clock.resume();
-                    last_audio_adv_time = Instant::now();
-                    request_repaint();
-                }
-                PlayerCommand::Pause => {
-                    is_paused_shared.store(true, Ordering::Relaxed);
-                    if let Some(ref sink) = audio_sink {
-                        sink.pause();
-                    }
-                    mono_clock.pause();
-                    request_repaint();
-                }
-                PlayerCommand::TogglePause => {
-                    let paused = is_paused_shared.load(Ordering::Relaxed);
-                    if paused {
-                        if is_eof_shared.load(Ordering::Relaxed) && request_demux_seek(0) {
-                            first_frame_after_seek = true;
-                            seek_frame_deadline = Instant::now() + Duration::from_millis(200);
-                            mono_clock.seek(0);
-                            position_us.store(0, Ordering::Relaxed);
-                            last_audio_clock = 0;
-                            seek_stabilize_until = Instant::now() + Duration::from_millis(300);
-                            is_eof_shared.store(false, Ordering::Relaxed);
-                        }
-                        is_paused_shared.store(false, Ordering::Relaxed);
-                        if let Some(ref sink) = audio_sink {
-                            sink.play();
-                        }
-                        mono_clock.resume();
-                        last_audio_adv_time = Instant::now();
-                    } else {
-                        is_paused_shared.store(true, Ordering::Relaxed);
-                        if let Some(ref sink) = audio_sink {
-                            sink.pause();
-                        }
-                        mono_clock.pause();
-                    }
-                    request_repaint();
-                }
-                PlayerCommand::Stop => {
-                    if request_demux_seek(0) {
-                        first_frame_after_seek = true;
-                        seek_frame_deadline = Instant::now() + Duration::from_millis(200);
-                        mono_clock.seek(0);
-                        position_us.store(0, Ordering::Relaxed);
-                        last_audio_clock = 0;
-                        seek_stabilize_until = Instant::now() + Duration::from_millis(300);
-                        is_eof_shared.store(false, Ordering::Relaxed);
-                    }
-                    is_paused_shared.store(true, Ordering::Relaxed);
-                    if let Some(ref sink) = audio_sink {
-                        sink.pause();
-                    }
-                    mono_clock.pause();
-                    request_repaint();
-                }
-                PlayerCommand::SetVolume(vol) => {
-                    if let Some(ref sink) = audio_sink {
-                        sink.set_volume(vol);
-                    }
-                }
-                PlayerCommand::Seek(mut target_secs) => {
-                    // Coalesce consecutive Seek commands
-                    while let Ok(peeked) = command_receiver.try_recv() {
-                        match peeked {
-                            PlayerCommand::Seek(newer_secs) => {
-                                target_secs = newer_secs;
-                            }
-                            other => {
-                                next_cmd = Some(other);
-                                break;
-                            }
-                        }
-                    }
-                    let target_us = (target_secs * 1_000_000.0).max(0.0) as i64;
-                    if request_demux_seek(target_us) {
-                        mono_clock.seek(target_us);
-                        position_us.store(target_us, Ordering::Relaxed);
-                        first_frame_after_seek = true;
-                        seek_frame_deadline = Instant::now() + Duration::from_millis(200);
-                        last_audio_clock = target_us;
-                        last_audio_adv_time = Instant::now();
-                        seek_stabilize_until = Instant::now() + Duration::from_millis(300);
-                        is_eof_shared.store(false, Ordering::Relaxed);
-                        request_repaint();
-                    }
-                    // Exit command loop so we immediately present the seek frame before processing further seeks
-                    if next_cmd.is_none() {
-                        break;
-                    }
-                }
-            }
-            if next_cmd.is_none() {
-                next_cmd = command_receiver.try_recv().ok();
-            }
-        }
-
-        if stop_requested.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Peek next frame PTS & generation
-        let current_gen = seek_generation.load(Ordering::SeqCst);
-        let peek_result = {
-            let mut guard = video_queue.lock().ok();
-            if let Some(ref mut q) = guard {
-                // Drop any frames from prior seek generations
-                while let Some((_, _, frame_gen)) = q.front() {
-                    if *frame_gen < current_gen {
-                        q.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                q.front().map(|(pts, _, _)| *pts)
-            } else {
-                None
-            }
-        };
-
-        // If this is the first frame after a seek, present immediately (even if paused)!
-        if first_frame_after_seek {
-            if peek_result.is_some() {
-                first_frame_after_seek = false;
-                let popped = video_queue.lock().ok().and_then(|mut q| q.pop_front());
-                if let Some((pts, frame, _)) = popped {
-                    if !is_paused_shared.load(Ordering::Relaxed) {
-                        position_us.store(pts, Ordering::Relaxed);
-                    }
-                    mono_clock.seek(pts);
-                    let _ = frame_sender.try_send(frame);
-                    request_repaint();
-                }
-            }
-        }
-
-        let is_paused = is_paused_shared.load(Ordering::Relaxed);
-        if is_paused {
-            if first_frame_after_seek {
-                thread::sleep(Duration::from_millis(1));
-            } else {
-                thread::sleep(Duration::from_millis(4));
-            }
-            continue;
-        }
-
-        // Determine master clock
-        let audio_clock_val = audio_clock_pts_us.load(Ordering::Relaxed);
-        if audio_clock_val != last_audio_clock {
-            last_audio_clock = audio_clock_val;
-            last_audio_adv_time = Instant::now();
-        }
-
-        let audio_stalled = has_audio && last_audio_adv_time.elapsed() > Duration::from_millis(200);
-        let current_clock = if has_audio && !audio_stalled {
-            audio_clock_val
-        } else {
-            mono_clock.now_pts_us()
-        };
-
-        // Check EOF condition
-        let demux_is_eof = is_demux_eof.load(Ordering::Acquire);
-        let queue_is_empty =
-            peek_result.is_none() && video_queue.lock().map(|q| q.is_empty()).unwrap_or(true);
-        if demux_is_eof && queue_is_empty {
-            let sink_active = audio_sink.is_some() && !audio_stalled;
-            let audio_remaining = has_audio
-                && audio_queue
-                    .lock()
-                    .map(|mut q| q.has_unplayed_audio(current_gen, sink_active, current_clock))
-                    .unwrap_or(false);
-            if audio_remaining {
-                position_us.store(current_clock, Ordering::Relaxed);
-                request_repaint();
-                thread::sleep(Duration::from_millis(2));
-                continue;
-            }
-
-            if !is_eof_shared.load(Ordering::Relaxed) {
-                if has_audio {
-                    if let Ok(q) = audio_queue.lock() {
-                        let end_pts = q.end_pts_us();
-                        if end_pts > position_us.load(Ordering::Relaxed) {
-                            position_us.store(end_pts, Ordering::Relaxed);
-                        }
-                    }
-                }
-                is_eof_shared.store(true, Ordering::Relaxed);
-                is_paused_shared.store(true, Ordering::Relaxed);
-                if let Some(ref sink) = audio_sink {
-                    sink.pause();
-                }
-                mono_clock.pause();
-                let _ = status_sender.send(PlayerEvent::Eof);
-                request_repaint();
-            }
-            thread::sleep(Duration::from_millis(15));
-            continue;
-        }
-
-        let Some(frame_pts) = peek_result else {
-            thread::sleep(Duration::from_millis(2));
-            continue;
-        };
-
-        let diff_us = frame_pts - current_clock;
-        if diff_us > 1_500 {
-            let sleep_us = (diff_us - 1_000).min(5_000);
-            thread::sleep(Duration::from_micros(sleep_us as u64));
-            continue;
-        }
-
-        // Present frame
-        let popped = video_queue.lock().ok().and_then(|mut q| q.pop_front());
-        if let Some((pts, frame, _)) = popped {
-            // Drop severely late frames (>100ms behind clock) if queue has newer frames,
-            // but suppress drops during the first 300ms after a seek while pipeline stabilizes.
-            if Instant::now() > seek_stabilize_until && current_clock - pts > 100_000 {
-                let has_more = video_queue.lock().map(|q| !q.is_empty()).unwrap_or(false);
-                if has_more {
-                    continue;
-                }
-            }
-
-            position_us.store(pts, Ordering::Relaxed);
-            let _ = frame_sender.try_send(frame);
-            request_repaint();
+            self.pause_playback();
         }
     }
 
-    // Cleanup demuxer thread
-    demux_stop_flag.store(true, Ordering::Relaxed);
-    let _ = demux_cmd_tx.send(DemuxCommand::Stop);
-    let _ = demux_handle.join();
+    fn stop_and_rewind(&mut self) {
+        if self.request_demux_seek(0) {
+            self.reset_clock_after_seek(0);
+        }
+        self.pause_playback();
+    }
 
-    let _ = status_sender.send(PlayerEvent::Stopped);
+    fn apply_command(&mut self, cmd: PlayerCommand) -> (Option<PlayerCommand>, bool) {
+        match cmd {
+            PlayerCommand::Play => {
+                self.resume_playback();
+                (self.request_repaint)();
+            }
+            PlayerCommand::Pause => {
+                self.pause_playback();
+                (self.request_repaint)();
+            }
+            PlayerCommand::TogglePause => {
+                self.toggle_pause();
+                (self.request_repaint)();
+            }
+            PlayerCommand::Stop => {
+                self.stop_and_rewind();
+                (self.request_repaint)();
+            }
+            PlayerCommand::SetVolume(vol) => {
+                if let Some(ref output) = self.audio_output {
+                    output.sink.set_volume(vol);
+                }
+            }
+            PlayerCommand::Seek(target_secs) => {
+                let next_cmd = self.handle_seek_command(target_secs);
+                let break_after = next_cmd.is_none();
+                return (next_cmd, break_after);
+            }
+        }
+        (None, false)
+    }
+
+    fn process_commands(&mut self) {
+        // Wait briefly for an in-flight seek's preview frame to be presented before
+        // starting the next seek so continuous dragging updates the preview in real time.
+        let waiting_for_seek_frame = self.first_frame_after_seek
+            && !self.is_demux_eof.load(Ordering::Acquire)
+            && Instant::now() < self.seek_frame_deadline;
+        if waiting_for_seek_frame {
+            return;
+        }
+
+        let mut next_cmd = self.handles.command_receiver.try_recv().ok();
+        while let Some(cmd) = next_cmd.take() {
+            let (queued_cmd, break_after) = self.apply_command(cmd);
+            if break_after {
+                break;
+            }
+            next_cmd = queued_cmd.or_else(|| self.handles.command_receiver.try_recv().ok());
+        }
+    }
+
+    fn peek_next_frame_pts(&self, current_gen: SeekGeneration) -> Option<i64> {
+        let mut guard = self.video_queue.lock().ok()?;
+        while guard
+            .front()
+            .is_some_and(|(_, _, frame_gen)| *frame_gen < current_gen.0)
+        {
+            guard.pop_front();
+        }
+        guard.front().map(|(pts, _, _)| *pts)
+    }
+
+    fn present_first_frame_after_seek(&mut self) {
+        self.first_frame_after_seek = false;
+        let popped = self.video_queue.lock().ok().and_then(|mut q| q.pop_front());
+        let Some((pts, frame, _)) = popped else {
+            return;
+        };
+        if !self.handles.is_paused_shared.load(Ordering::Relaxed) {
+            self.handles.position_us.store(pts, Ordering::Relaxed);
+        }
+        self.mono_clock.seek(pts);
+        let _ = self.handles.frame_sender.try_send(frame);
+        (self.request_repaint)();
+    }
+
+    fn sample_master_clock(&mut self) -> MasterClockSnapshot {
+        let audio_clock_val = self.audio_clock_pts_us.load(Ordering::Relaxed);
+        if audio_clock_val != self.last_audio_clock {
+            self.last_audio_clock = audio_clock_val;
+            self.last_audio_adv_time = Instant::now();
+        }
+        let audio_stalled =
+            self.has_audio && self.last_audio_adv_time.elapsed() > Duration::from_millis(200);
+        let clock_us = if self.has_audio && !audio_stalled {
+            audio_clock_val
+        } else {
+            self.mono_clock.now_pts_us()
+        };
+        MasterClockSnapshot {
+            clock_us,
+            audio_stalled,
+        }
+    }
+
+    fn sync_position_to_audio_end(&self) {
+        if !self.has_audio {
+            return;
+        }
+        let Ok(q) = self.audio_queue.lock() else {
+            return;
+        };
+        let end_pts = q.end_pts_us();
+        if end_pts > self.handles.position_us.load(Ordering::Relaxed) {
+            self.handles.position_us.store(end_pts, Ordering::Relaxed);
+        }
+    }
+
+    fn finalize_eof(&mut self) {
+        if self.handles.is_eof_shared.load(Ordering::Relaxed) {
+            return;
+        }
+        self.sync_position_to_audio_end();
+        self.handles.is_eof_shared.store(true, Ordering::Relaxed);
+        self.pause_playback();
+        let _ = self.handles.status_sender.send(PlayerEvent::Eof);
+        (self.request_repaint)();
+    }
+
+    fn handle_eof_state(
+        &mut self,
+        current_gen: SeekGeneration,
+        clock: MasterClockSnapshot,
+    ) -> bool {
+        let demux_is_eof = self.is_demux_eof.load(Ordering::Acquire);
+        let queue_is_empty = self
+            .video_queue
+            .lock()
+            .map(|q| q.is_empty())
+            .unwrap_or(true);
+        if !demux_is_eof || !queue_is_empty {
+            return false;
+        }
+
+        let query = AudioDrainQuery {
+            generation: current_gen,
+            sink_active: self.audio_output.is_some() && !clock.audio_stalled,
+            fallback_clock_us: clock.clock_us,
+        };
+        let audio_remaining = self.has_audio
+            && self
+                .audio_queue
+                .lock()
+                .map(|mut q| q.has_unplayed_audio(query))
+                .unwrap_or(false);
+        if audio_remaining {
+            self.handles
+                .position_us
+                .store(clock.clock_us, Ordering::Relaxed);
+            (self.request_repaint)();
+            thread::sleep(Duration::from_millis(2));
+            return true;
+        }
+
+        self.finalize_eof();
+        thread::sleep(Duration::from_millis(15));
+        true
+    }
+
+    fn present_scheduled_frame(&mut self, timing: FrameTiming) {
+        let diff_us = timing.frame_pts_us - timing.clock_us;
+        if diff_us > 1_500 {
+            let sleep_us = (diff_us - 1_000).min(5_000);
+            thread::sleep(Duration::from_micros(sleep_us as u64));
+            return;
+        }
+
+        let popped = self.video_queue.lock().ok().and_then(|mut q| q.pop_front());
+        let Some((pts, frame, _)) = popped else {
+            return;
+        };
+
+        // Drop severely late frames (>100ms behind clock) if queue has newer frames,
+        // but suppress drops during the first 300ms after a seek while pipeline stabilizes.
+        let is_severely_late =
+            Instant::now() > self.seek_stabilize_until && timing.clock_us - pts > 100_000;
+        let has_more = self
+            .video_queue
+            .lock()
+            .map(|q| !q.is_empty())
+            .unwrap_or(false);
+        if is_severely_late && has_more {
+            return;
+        }
+
+        self.handles.position_us.store(pts, Ordering::Relaxed);
+        let _ = self.handles.frame_sender.try_send(frame);
+        (self.request_repaint)();
+    }
+
+    fn step(&mut self) {
+        self.process_commands();
+        if self.stop_requested.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let current_gen = SeekGeneration(self.seek_generation.load(Ordering::SeqCst));
+        let peek_result = self.peek_next_frame_pts(current_gen);
+        // If this is the first frame after a seek, present immediately (even if paused)!
+        if self.first_frame_after_seek && peek_result.is_some() {
+            self.present_first_frame_after_seek();
+        }
+
+        if self.handles.is_paused_shared.load(Ordering::Relaxed) {
+            let sleep_ms = if self.first_frame_after_seek { 1 } else { 4 };
+            thread::sleep(Duration::from_millis(sleep_ms));
+            return;
+        }
+
+        let clock = self.sample_master_clock();
+        let clock_us = clock.clock_us;
+        if peek_result.is_none() && self.handle_eof_state(current_gen, clock) {
+            return;
+        }
+
+        let Some(frame_pts_us) = peek_result else {
+            thread::sleep(Duration::from_millis(2));
+            return;
+        };
+        self.present_scheduled_frame(FrameTiming {
+            frame_pts_us,
+            clock_us,
+        });
+    }
+
+    fn run(mut self) {
+        while !self.stop_requested.load(Ordering::Relaxed) {
+            self.step();
+        }
+        self.demux_stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.demux_cmd_tx.send(DemuxCommand::Stop);
+        if let Some(handle) = self.demux_handle.take() {
+            let _ = handle.join();
+        }
+        let _ = self.handles.status_sender.send(PlayerEvent::Stopped);
+    }
+}
+
+pub fn video_file_thread_main(
+    handles: VideoFilePlaybackHandles,
+    config: VideoFileConfig,
+) -> Result<()> {
+    video_file_thread_main_with_hwdec(handles, config, default_video_hwdec())
+}
+
+struct SharedPlaybackSync {
+    audio_queue: Arc<Mutex<SharedAudioQueue>>,
+    audio_clock_pts_us: Arc<AtomicI64>,
+    video_queue: VideoFrameQueue,
+    seek_generation: Arc<AtomicU64>,
+    is_demux_eof: Arc<AtomicBool>,
+    demux_stop_flag: Arc<AtomicBool>,
+}
+
+impl SharedPlaybackSync {
+    fn new() -> Self {
+        Self {
+            audio_queue: Arc::new(Mutex::new(SharedAudioQueue::new())),
+            audio_clock_pts_us: Arc::new(AtomicI64::new(0)),
+            video_queue: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
+            seek_generation: Arc::new(AtomicU64::new(0)),
+            is_demux_eof: Arc::new(AtomicBool::new(false)),
+            demux_stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+fn build_audio_output(
+    has_audio: bool,
+    sync: &SharedPlaybackSync,
+    config: &VideoFileConfig,
+) -> Option<AudioOutputHandle> {
+    if !has_audio {
+        return None;
+    }
+    initialize_audio_output(
+        AudioSourceShared {
+            queue: Arc::clone(&sync.audio_queue),
+            current_pts_shared: Arc::clone(&sync.audio_clock_pts_us),
+            seek_generation: Arc::clone(&sync.seek_generation),
+            peak_amplitude: Arc::clone(&config.peak_amplitude),
+            audio_latency_ms: Arc::clone(&config.audio_latency_ms),
+            replay_audio: Arc::clone(&config.replay_audio),
+        },
+        config.master_volume,
+    )
+}
+
+fn build_demuxer_loop(
+    media: OpenedMedia,
+    audio_pipeline: Option<AudioDecodePipeline>,
+    sync: SharedPlaybackSync,
+    params: DemuxSpawnParams,
+) -> DemuxerLoop {
+    let video = VideoDecodePipeline::new(
+        media.video_decoder,
+        sync.video_queue,
+        VideoDecodeConfig {
+            time_base: media.video_time_base,
+            frame_interval_us: (1_000_000.0 / media.framerate.max(1.0)) as i64,
+            color_range: params.color_range,
+            replay_rate: media.replay_rate,
+            initial_scaler_filter: params.scaler_filter.load(Ordering::Relaxed),
+        },
+    );
+    DemuxerLoop {
+        ictx: media.ictx,
+        video_stream_index: media.video_stream_index,
+        video,
+        audio: audio_pipeline,
+        audio_queue: sync.audio_queue,
+        audio_clock_pts_us: sync.audio_clock_pts_us,
+        is_demux_eof: sync.is_demux_eof,
+        demux_stop_flag: sync.demux_stop_flag,
+        seek_generation: sync.seek_generation,
+        scaler_filter: params.scaler_filter,
+        is_paused_shared: params.is_paused_shared,
+        demux_cmd_rx: params.demux_cmd_rx,
+        demux_eof: false,
+        consecutive_read_errors: 0,
+    }
+}
+
+fn spawn_demuxer_thread(
+    media: OpenedMedia,
+    audio_pipeline: Option<AudioDecodePipeline>,
+    sync: &SharedPlaybackSync,
+    params: DemuxSpawnParams,
+) -> thread::JoinHandle<()> {
+    let sync_clones = SharedPlaybackSync {
+        video_queue: Arc::clone(&sync.video_queue),
+        audio_queue: Arc::clone(&sync.audio_queue),
+        audio_clock_pts_us: Arc::clone(&sync.audio_clock_pts_us),
+        is_demux_eof: Arc::clone(&sync.is_demux_eof),
+        demux_stop_flag: Arc::clone(&sync.demux_stop_flag),
+        seek_generation: Arc::clone(&sync.seek_generation),
+    };
+    thread::spawn(move || build_demuxer_loop(media, audio_pipeline, sync_clones, params).run())
+}
+
+struct DemuxSpawnParams {
+    color_range: Arc<AtomicU8>,
+    scaler_filter: Arc<AtomicU8>,
+    is_paused_shared: Arc<AtomicBool>,
+    demux_cmd_rx: crossbeam_channel::Receiver<DemuxCommand>,
+}
+
+struct PlayerRuntimeParts {
+    stop_requested: Arc<AtomicBool>,
+    request_repaint: Arc<dyn Fn() + Send + Sync>,
+    has_audio: bool,
+    audio_output: Option<AudioOutputHandle>,
+    demux_cmd_tx: crossbeam_channel::Sender<DemuxCommand>,
+    demux_handle: thread::JoinHandle<()>,
+}
+
+impl VideoPlayerLoop {
+    fn new(
+        handles: VideoFilePlaybackHandles,
+        sync: SharedPlaybackSync,
+        parts: PlayerRuntimeParts,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            handles,
+            stop_requested: parts.stop_requested,
+            request_repaint: parts.request_repaint,
+            has_audio: parts.has_audio,
+            audio_output: parts.audio_output,
+            audio_queue: sync.audio_queue,
+            audio_clock_pts_us: sync.audio_clock_pts_us,
+            video_queue: sync.video_queue,
+            seek_generation: sync.seek_generation,
+            is_demux_eof: sync.is_demux_eof,
+            demux_stop_flag: sync.demux_stop_flag,
+            demux_cmd_tx: parts.demux_cmd_tx,
+            demux_handle: Some(parts.demux_handle),
+            mono_clock: MonotonicClock::new(0),
+            last_audio_clock: 0,
+            last_audio_adv_time: now,
+            first_frame_after_seek: true,
+            seek_frame_deadline: now + Duration::from_millis(200),
+            seek_stabilize_until: now,
+        }
+    }
+}
+
+fn spawn_player_session(
+    media: OpenedMedia,
+    handles: VideoFilePlaybackHandles,
+    config: VideoFileConfig,
+) -> VideoPlayerLoop {
+    let sync = SharedPlaybackSync::new();
+    let audio_pipeline =
+        AudioDecodePipeline::open_from_input(&media.ictx, Arc::clone(&sync.audio_queue));
+    let has_audio = audio_pipeline.is_some();
+    let audio_output = build_audio_output(has_audio, &sync, &config);
+    let (demux_cmd_tx, demux_cmd_rx) = crossbeam_channel::unbounded::<DemuxCommand>();
+    let demux_handle = spawn_demuxer_thread(
+        media,
+        audio_pipeline,
+        &sync,
+        DemuxSpawnParams {
+            color_range: config.color_range,
+            scaler_filter: config.scaler_filter,
+            is_paused_shared: Arc::clone(&handles.is_paused_shared),
+            demux_cmd_rx,
+        },
+    );
+    VideoPlayerLoop::new(
+        handles,
+        sync,
+        PlayerRuntimeParts {
+            stop_requested: config.stop_requested,
+            request_repaint: config.request_repaint,
+            has_audio,
+            audio_output,
+            demux_cmd_tx,
+            demux_handle,
+        },
+    )
+}
+
+pub fn video_file_thread_main_with_hwdec(
+    handles: VideoFilePlaybackHandles,
+    config: VideoFileConfig,
+    allow_hwdec: bool,
+) -> Result<()> {
+    ffmpeg_next::init().context("Failed to initialize FFmpeg")?;
+    let media = open_media_for_playback(&config.file_path, allow_hwdec)?;
+    let _ = handles.status_sender.send(PlayerEvent::Started {
+        width: media.width,
+        height: media.height,
+        duration_secs: media.duration_secs,
+        framerate: media.framerate,
+    });
+    (config.request_repaint)();
+
+    let player_loop = spawn_player_session(media, handles, config);
+    player_loop.run();
     Ok(())
 }
 
@@ -1787,17 +1998,17 @@ mod tests {
         let audio_latency_ms = Arc::new(AtomicU64::new(0));
         let replay_audio = Arc::new(crate::replay::AudioTap::default());
 
-        let mut source = VideoFileAudioSource::new(
-            Arc::clone(&queue),
-            Arc::clone(&pts_shared),
+        let mut source = VideoFileAudioSource::new(AudioSourceShared {
+            queue: Arc::clone(&queue),
+            current_pts_shared: Arc::clone(&pts_shared),
             seek_generation,
             peak_amplitude,
             audio_latency_ms,
             replay_audio,
-        );
+        });
 
         // Initialize queue to 10.0s at generation 0 (as on a seek)
-        queue.lock().unwrap().clear(10_000_000, 0);
+        queue.lock().unwrap().clear(10_000_000, SeekGeneration(0));
 
         // Pull 100 samples while queue is empty (underrun silence)
         for _ in 0..100 {
@@ -1838,19 +2049,19 @@ mod tests {
         let audio_latency_ms = Arc::new(AtomicU64::new(0));
         let replay_audio = Arc::new(crate::replay::AudioTap::default());
 
-        let mut source = VideoFileAudioSource::new(
-            Arc::clone(&queue),
-            Arc::clone(&pts_shared),
-            Arc::clone(&seek_generation),
+        let mut source = VideoFileAudioSource::new(AudioSourceShared {
+            queue: Arc::clone(&queue),
+            current_pts_shared: Arc::clone(&pts_shared),
+            seek_generation: Arc::clone(&seek_generation),
             peak_amplitude,
             audio_latency_ms,
             replay_audio,
-        );
+        });
 
         // Queue contains samples from generation 0
         {
             let mut q = queue.lock().unwrap();
-            q.clear(5_000_000, 0);
+            q.clear(5_000_000, SeekGeneration(0));
             q.samples.extend((0..480).map(|_| 0.5f32));
         }
 
@@ -1957,41 +2168,23 @@ mod tests {
         }
 
         let params = ffmpeg_next::codec::Parameters::from(encoder);
-        let mut decoder = VideoDecoderSession::open(params, false).unwrap();
-        let mut scaler = None;
-        let mut active_scaler_filter = 1u8;
-
-        let mut decoded = ffmpeg_next::frame::Video::empty();
-        let mut normalized = ffmpeg_next::frame::Video::empty();
-        let mut video_fallback_pts = 0i64;
-        let mut pending_video_seek = None;
-        let mut pending_audio_seek = None;
-        let mut last_video_frame = None;
-        let color_range = AtomicU8::new(0);
-        let replay_rate = crate::replay::config::Rate::new(30, 1);
-        let video_queue = Mutex::new(VecDeque::new());
+        let decoder = VideoDecoderSession::open(params, false).unwrap();
+        let video_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let mut pipeline = VideoDecodePipeline::new(
+            decoder,
+            Arc::clone(&video_queue),
+            VideoDecodeConfig {
+                time_base,
+                frame_interval_us: 33_333,
+                color_range: Arc::new(AtomicU8::new(0)),
+                replay_rate: crate::replay::config::Rate::from_fps(30),
+                initial_scaler_filter: 1,
+            },
+        );
 
         for packet in &packets {
-            decoder.send_packet(packet).unwrap();
-            receive_and_enqueue_video_frames(
-                &mut decoder,
-                &mut scaler,
-                &mut active_scaler_filter,
-                1,
-                &mut decoded,
-                &mut normalized,
-                time_base,
-                33_333,
-                &mut video_fallback_pts,
-                &mut pending_video_seek,
-                &mut pending_audio_seek,
-                &mut last_video_frame,
-                &color_range,
-                replay_rate,
-                &video_queue,
-                0,
-                false,
-            );
+            pipeline.send_packet(packet).unwrap();
+            pipeline.receive_and_enqueue(1, SeekGeneration(0));
         }
 
         let count_before_eof = video_queue.lock().unwrap().len();
@@ -2001,25 +2194,7 @@ mod tests {
             count_before_eof
         );
 
-        receive_and_enqueue_video_frames(
-            &mut decoder,
-            &mut scaler,
-            &mut active_scaler_filter,
-            1,
-            &mut decoded,
-            &mut normalized,
-            time_base,
-            33_333,
-            &mut video_fallback_pts,
-            &mut pending_video_seek,
-            &mut pending_audio_seek,
-            &mut last_video_frame,
-            &color_range,
-            replay_rate,
-            &video_queue,
-            0,
-            true,
-        );
+        pipeline.drain_eof(1, SeekGeneration(0));
 
         assert_eq!(
             video_queue.lock().unwrap().len(),
@@ -2060,72 +2235,74 @@ mod tests {
     #[test]
     fn test_longer_audio_tail_delays_eof_until_drained() {
         let mut q = SharedAudioQueue::new();
-        q.clear(0, 1);
+        q.clear(0, SeekGeneration(1));
         // Push 1.0s of stereo 48kHz audio (48_000 frames * 2 channels = 96_000 samples)
         q.samples.resize(96_000, 0.25);
         assert_eq!(q.end_pts_us(), 1_000_000);
 
         // Video ended at 800ms; with active audio sink, audio is still unplayed while samples remain
-        assert!(q.has_unplayed_audio(1, true, 800_000));
+        assert!(q.has_unplayed_audio(AudioDrainQuery {
+            generation: SeekGeneration(1),
+            sink_active: true,
+            fallback_clock_us: 800_000,
+        }));
 
         // Even without an active sink (headless fallback), audio remains unplayed while clock < 1.0s
-        assert!(q.has_unplayed_audio(1, false, 850_000));
+        assert!(q.has_unplayed_audio(AudioDrainQuery {
+            generation: SeekGeneration(1),
+            sink_active: false,
+            fallback_clock_us: 850_000,
+        }));
         assert!(!q.samples.is_empty());
 
         // Once fallback clock reaches 1.0s (or sink drains all samples), EOF can proceed
-        assert!(!q.has_unplayed_audio(1, false, 1_000_000));
+        assert!(!q.has_unplayed_audio(AudioDrainQuery {
+            generation: SeekGeneration(1),
+            sink_active: false,
+            fallback_clock_us: 1_000_000,
+        }));
         assert!(q.samples.is_empty());
     }
 
     #[test]
     fn test_apply_seek_if_supported_checks_fallback_and_reports_failure() {
         let tb = ffmpeg_next::Rational(1, 1000);
+        let target = SeekTarget {
+            target_us: 5_000_000,
+            stream_index: 2,
+            time_base: tb,
+        };
         // Both seeks fail -> returns false so caller preserves queues/clocks
-        assert!(!apply_seek_if_supported(
-            5_000_000,
-            2,
-            tb,
-            |stream_idx, ts| {
-                if stream_idx == -1 {
-                    assert_eq!(ts, 5_000_000);
-                    -1
-                } else {
-                    assert_eq!(stream_idx, 2);
-                    assert_eq!(ts, 5_000);
-                    -22
-                }
+        assert!(!apply_seek_if_supported(target, |stream_idx, ts| {
+            if stream_idx == -1 {
+                assert_eq!(ts, 5_000_000);
+                -1
+            } else {
+                assert_eq!(stream_idx, 2);
+                assert_eq!(ts, 5_000);
+                -22
             }
-        ));
+        }));
 
         // Default seek fails, stream seek succeeds -> returns true
-        assert!(apply_seek_if_supported(
-            5_000_000,
-            2,
-            tb,
-            |stream_idx, _| {
-                if stream_idx == -1 {
-                    -1
-                } else {
-                    0
-                }
+        assert!(apply_seek_if_supported(target, |stream_idx, _| {
+            if stream_idx == -1 {
+                -1
+            } else {
+                0
             }
-        ));
+        }));
 
         // Default seek succeeds -> stream seek not even needed
         let mut fallback_called = false;
-        assert!(apply_seek_if_supported(
-            5_000_000,
-            2,
-            tb,
-            |stream_idx, _| {
-                if stream_idx == -1 {
-                    0
-                } else {
-                    fallback_called = true;
-                    -1
-                }
+        assert!(apply_seek_if_supported(target, |stream_idx, _| {
+            if stream_idx == -1 {
+                0
+            } else {
+                fallback_called = true;
+                -1
             }
-        ));
+        }));
         assert!(!fallback_called);
     }
 

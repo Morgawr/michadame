@@ -113,14 +113,38 @@ impl OcrBox {
     }
 }
 
+/// Pixel dimensions (`width x height`) of a captured or scaled OCR image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ImageSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImageSize {
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+/// Source and destination pixel dimensions for single-pass image conversion and scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaleDimensions {
+    pub src: ImageSize,
+    pub dst: ImageSize,
+}
+
+/// Configuration and counter inputs for computing harmonic scan drop-off delay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropoffDelayInput {
+    pub scan_interval_secs: f32,
+    pub max_dropoff_secs: f32,
+    pub consecutive_same_scans: u32,
+}
+
 /// Cached pre-fitted glyph layout for a single character cell inside an OCR box.
 #[derive(Clone)]
 pub struct CachedOcrGlyph {
-    #[allow(dead_code)]
-    pub fitted_font_size: f32,
     pub galley: Arc<eframe::egui::Galley>,
-    #[allow(dead_code)]
-    pub ink_offset: eframe::egui::Vec2,
     pub origin: eframe::egui::Pos2,
     pub clip_rect: eframe::egui::Rect,
 }
@@ -213,24 +237,22 @@ impl OcrDispatchHandle {
         self.free_rgba_rx.as_ref()?.try_recv().ok()
     }
 
-    pub fn dispatch(&self, raw_rgba: Vec<u8>, width: u32, height: u32) -> Option<u64> {
+    pub fn dispatch(&self, raw_rgba: Vec<u8>, size: ImageSize) -> Option<u64> {
         let req_tx = self.sender.as_ref()?;
         let request_id = self.next_request_id.fetch_add(1, Ordering::AcqRel);
         let generation = self.session_generation.load(Ordering::Acquire);
         self.active_request_id.store(request_id, Ordering::Release);
         self.is_processing.store(true, Ordering::Release);
-        if req_tx
-            .send(OcrCaptureRequest {
-                raw_rgba,
-                width,
-                height,
-                request_id,
-                generation,
-                backend: self.backend,
-                constant_scan: self.constant_scan,
-            })
-            .is_err()
-        {
+        let req = OcrCaptureRequest {
+            raw_rgba,
+            width: size.width,
+            height: size.height,
+            request_id,
+            generation,
+            backend: self.backend,
+            constant_scan: self.constant_scan,
+        };
+        if req_tx.send(req).is_err() {
             if self
                 .active_request_id
                 .compare_exchange(request_id, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -265,48 +287,11 @@ pub const MAX_JITTER_TOLERANCE: f32 = 0.50;
 /// Default bounding-box jitter tolerance (15% of screen dimension).
 pub const DEFAULT_JITTER_TOLERANCE: f32 = 0.15;
 
+const IGNORABLE_CJK_PUNCTUATION: &str =
+    "、。，．・：；？！「」『』（）〔〕［］｛｝〈〉《》【】…‥―—〜～“”‘’";
+
 fn is_ignorable_ocr_punctuation(c: char) -> bool {
-    c.is_whitespace()
-        || c.is_ascii_punctuation()
-        || matches!(
-            c,
-            '、' | '。'
-                | '，'
-                | '．'
-                | '・'
-                | '：'
-                | '；'
-                | '？'
-                | '！'
-                | '「'
-                | '」'
-                | '『'
-                | '』'
-                | '（'
-                | '）'
-                | '〔'
-                | '〕'
-                | '［'
-                | '］'
-                | '｛'
-                | '｝'
-                | '〈'
-                | '〉'
-                | '《'
-                | '》'
-                | '【'
-                | '】'
-                | '…'
-                | '‥'
-                | '―'
-                | '—'
-                | '〜'
-                | '～'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
-        )
+    c.is_whitespace() || c.is_ascii_punctuation() || IGNORABLE_CJK_PUNCTUATION.contains(c)
 }
 
 fn normalize_box_text_for_comparison(text: &str) -> String {
@@ -363,6 +348,239 @@ pub fn are_ocr_boxes_equivalent(prev: &[OcrBox], next: &[OcrBox], jitter_toleran
     true
 }
 
+/// Internal OCR worker, generation, and overlay-cache state kept out of external surfaces.
+pub struct OcrInternalState {
+    /// Whether at least one constant scan has completed in the current session/backoff cycle.
+    pub has_previous_constant_scan: bool,
+    /// Channel sender for Screen AI sync/update worker events.
+    pub screen_ai_event_tx: crossbeam_channel::Sender<crate::ocr::screen_ai::ScreenAiEvent>,
+    /// Monotonically increasing OCR session generation incremented on clear, backend switch, or source change.
+    pub session_generation: Arc<AtomicU64>,
+    /// Monotonically increasing request ID generator for correlating in-flight OCR captures.
+    pub next_request_id: Arc<AtomicU64>,
+    /// Timestamp when the box was copied, to expire visual highlight.
+    pub copy_feedback_time: Option<Instant>,
+    /// Channel sender for dispatching raw frame captures to the persistent OCR background worker.
+    pub ocr_request_sender: Option<crossbeam_channel::Sender<OcrCaptureRequest>>,
+    /// Channel receiver for recycling multi-megabyte RGBA capture buffers from the background worker.
+    pub free_rgba_rx: Option<crossbeam_channel::Receiver<Vec<u8>>>,
+    /// Sender for OCR worker results.
+    pub ocr_sender: Option<crossbeam_channel::Sender<OcrWorkerResult>>,
+    /// Whether `crt_renderer.popup_primitives` currently holds non-empty primitives from a previous frame.
+    pub had_popup_primitives: bool,
+    /// Monotonically increasing revision counter incremented whenever `boxes` or overlay caches change.
+    pub boxes_revision: u64,
+    /// Last hovered character cell for short-circuiting stationary OCR dictionary hover scans.
+    pub last_hovered_char: Option<HoveredOcrCharKey>,
+    /// Per-box cached fitted CJK character galleys and per-character clip rects.
+    pub box_glyph_cache: std::collections::HashMap<OcrBoxLayoutKey, Vec<CachedOcrGlyph>>,
+}
+
+struct OcrStateBootstrap {
+    screen_ai_dir: PathBuf,
+    installed_metadata: Option<crate::ocr::screen_ai::ScreenAiMetadata>,
+    update_available: bool,
+    screen_ai_event_rx: crossbeam_channel::Receiver<crate::ocr::screen_ai::ScreenAiEvent>,
+    result_receiver: crossbeam_channel::Receiver<OcrWorkerResult>,
+    internal: OcrInternalState,
+}
+
+impl OcrStateBootstrap {
+    fn new() -> Self {
+        let (tx, result_receiver) = crossbeam_channel::unbounded();
+        let (sa_tx, screen_ai_event_rx) = crossbeam_channel::unbounded();
+        let screen_ai_dir = crate::ocr::screen_ai::resolve_screen_ai_directory();
+        let installed_metadata = crate::ocr::screen_ai::load_installed_metadata(&screen_ai_dir);
+        let update_available = installed_metadata.is_none();
+        let internal = OcrInternalState {
+            has_previous_constant_scan: false,
+            screen_ai_event_tx: sa_tx,
+            session_generation: Arc::new(AtomicU64::new(1)),
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            copy_feedback_time: None,
+            ocr_request_sender: None,
+            free_rgba_rx: None,
+            ocr_sender: Some(tx),
+            had_popup_primitives: false,
+            boxes_revision: 1,
+            last_hovered_char: None,
+            box_glyph_cache: std::collections::HashMap::new(),
+        };
+        Self {
+            screen_ai_dir,
+            installed_metadata,
+            update_available,
+            screen_ai_event_rx,
+            result_receiver,
+            internal,
+        }
+    }
+}
+
+struct OcrWorkerBuffers {
+    rgb: Vec<u8>,
+    jpeg: Vec<u8>,
+    bgra: Vec<u8>,
+}
+
+struct OcrWorkerContext {
+    req_rx: crossbeam_channel::Receiver<OcrCaptureRequest>,
+    free_tx: crossbeam_channel::Sender<Vec<u8>>,
+    res_tx: crossbeam_channel::Sender<OcrWorkerResult>,
+    is_processing: Arc<AtomicBool>,
+    session_generation: Arc<AtomicU64>,
+    backend_shared: Arc<AtomicU8>,
+    screen_ai_dir: PathBuf,
+    is_syncing_screen_ai: Arc<AtomicBool>,
+    screen_ai_event_tx: crossbeam_channel::Sender<crate::ocr::screen_ai::ScreenAiEvent>,
+    egui_ctx: Option<eframe::egui::Context>,
+}
+
+impl OcrWorkerContext {
+    fn run(self) {
+        let agent = crate::ocr::lens::create_lens_agent();
+        self.warmup(&agent);
+        let mut buffers = OcrWorkerBuffers {
+            rgb: Vec::new(),
+            jpeg: Vec::new(),
+            bgra: Vec::new(),
+        };
+        let timeout = std::time::Duration::from_secs(45);
+        loop {
+            match self.req_rx.recv_timeout(timeout) {
+                Ok(req) => self.process_request(req, &agent, &mut buffers),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    self.handle_idle_timeout(&agent);
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn warmup(&self, agent: &ureq::Agent) {
+        let initial_backend = OcrBackend::from_u8(self.backend_shared.load(Ordering::Acquire));
+        match initial_backend {
+            OcrBackend::GoogleLens => crate::ocr::lens::ping_warmup(agent),
+            OcrBackend::LocalScreenAi => {
+                if crate::ocr::screen_ai::is_screen_ai_ready(&self.screen_ai_dir) {
+                    let _ = crate::ocr::screen_ai::warmup_screen_ai(&self.screen_ai_dir);
+                }
+            }
+        }
+    }
+
+    fn handle_idle_timeout(&self, agent: &ureq::Agent) {
+        if OcrBackend::from_u8(self.backend_shared.load(Ordering::Acquire))
+            == OcrBackend::GoogleLens
+        {
+            crate::ocr::lens::ping_warmup(agent);
+        }
+    }
+
+    fn process_request(
+        &self,
+        req: OcrCaptureRequest,
+        agent: &ureq::Agent,
+        buffers: &mut OcrWorkerBuffers,
+    ) {
+        if req.generation != self.session_generation.load(Ordering::Acquire) {
+            let _ = self.free_tx.try_send(req.raw_rgba);
+            let _ = self.res_tx.send(OcrWorkerResult {
+                request_id: req.request_id,
+                generation: req.generation,
+                backend: req.backend,
+                constant_scan: req.constant_scan,
+                result: Ok(Vec::new()),
+            });
+            return;
+        }
+        self.is_processing.store(true, Ordering::Release);
+        let result = match req.backend {
+            OcrBackend::GoogleLens => self.run_google_lens(&req, agent, buffers),
+            OcrBackend::LocalScreenAi => self.run_local_screen_ai(&req, buffers),
+        };
+        let _ = self.free_tx.try_send(req.raw_rgba);
+        let _ = self.res_tx.send(OcrWorkerResult {
+            request_id: req.request_id,
+            generation: req.generation,
+            backend: req.backend,
+            constant_scan: req.constant_scan,
+            result,
+        });
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    fn run_google_lens(
+        &self,
+        req: &OcrCaptureRequest,
+        agent: &ureq::Agent,
+        buffers: &mut OcrWorkerBuffers,
+    ) -> Result<Vec<ParsedLine>, String> {
+        let src = ImageSize {
+            width: req.width,
+            height: req.height,
+        };
+        let dst = crate::ocr::lens::calculate_720p_target_dimensions(src);
+        let dims = ScaleDimensions { src, dst };
+        crate::ocr::lens::convert_and_scale_gl_rgba_to_rgb(&req.raw_rgba, dims, &mut buffers.rgb);
+        crate::ocr::lens::encode_jpeg_for_ocr(&buffers.rgb, dst, &mut buffers.jpeg)?;
+        crate::ocr::lens::execute_lens_ocr_with_agent(agent, buffers.jpeg.clone(), dst)
+    }
+
+    fn run_local_screen_ai(
+        &self,
+        req: &OcrCaptureRequest,
+        buffers: &mut OcrWorkerBuffers,
+    ) -> Result<Vec<ParsedLine>, String> {
+        self.ensure_screen_ai_installed()?;
+        let max_dim = crate::ocr::screen_ai::warmup_screen_ai(&self.screen_ai_dir)
+            .unwrap_or(crate::ocr::screen_ai::DEFAULT_MAX_DIMENSION);
+        let src = ImageSize {
+            width: req.width,
+            height: req.height,
+        };
+        let dst = crate::ocr::screen_ai::calculate_screen_ai_target_dimensions(src, max_dim);
+        let dims = ScaleDimensions { src, dst };
+        crate::ocr::screen_ai::convert_and_scale_gl_rgba_to_bgra(
+            &req.raw_rgba,
+            dims,
+            &mut buffers.bgra,
+        );
+        crate::ocr::screen_ai::execute_screen_ai_ocr_bgra(&self.screen_ai_dir, &buffers.bgra, dst)
+    }
+
+    fn ensure_screen_ai_installed(&self) -> Result<(), String> {
+        while self.is_syncing_screen_ai.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if crate::ocr::screen_ai::is_screen_ai_ready(&self.screen_ai_dir) {
+            return Ok(());
+        }
+        self.is_syncing_screen_ai.store(true, Ordering::Release);
+        let tx_prog = self.screen_ai_event_tx.clone();
+        let ctx_prog = self.egui_ctx.clone();
+        let dl_res = crate::ocr::screen_ai::download_and_install_screen_ai(
+            &self.screen_ai_dir,
+            move |message, progress| {
+                let _ = tx_prog
+                    .send(crate::ocr::screen_ai::ScreenAiEvent::SyncProgress { message, progress });
+                if let Some(ctx) = &ctx_prog {
+                    ctx.request_repaint();
+                }
+            },
+        );
+        self.is_syncing_screen_ai.store(false, Ordering::Release);
+        let _ = self
+            .screen_ai_event_tx
+            .send(crate::ocr::screen_ai::ScreenAiEvent::SyncFinished(
+                dl_res.clone(),
+            ));
+        dl_res.map(|_| ())
+    }
+}
+
 /// State of the OCR system in the application.
 pub struct OcrState {
     /// Geometry used by the most recent clean capture/display pipeline.
@@ -381,8 +599,6 @@ pub struct OcrState {
     pub jitter_tolerance: f32,
     /// Number of consecutive constant scans that returned the same text/boxes (or no text).
     pub consecutive_same_scans: u32,
-    /// Whether at least one constant scan has completed in the current session/backoff cycle.
-    pub has_previous_constant_scan: bool,
     /// Scheduled timestamp for triggering the next constant OCR scan after the previous scan completed.
     pub next_constant_scan_time: Option<Instant>,
     /// Whether the mouse cursor is currently hovering inside any rendered OCR box on the video feed.
@@ -405,8 +621,6 @@ pub struct OcrState {
     pub screen_ai_sync_progress: Arc<Mutex<Option<(String, f32)>>>,
     /// Last model installation failure, retained in settings until a retry.
     pub screen_ai_sync_error: Option<String>,
-    /// Channel sender for Screen AI sync/update worker events.
-    pub screen_ai_event_tx: crossbeam_channel::Sender<crate::ocr::screen_ai::ScreenAiEvent>,
     /// Channel receiver for Screen AI sync/update worker events.
     pub screen_ai_event_rx:
         Option<crossbeam_channel::Receiver<crate::ocr::screen_ai::ScreenAiEvent>>,
@@ -415,10 +629,6 @@ pub struct OcrState {
     pub capture_requested: Arc<AtomicBool>,
     /// Whether an OCR request is currently being processed by the background worker.
     pub is_processing: Arc<AtomicBool>,
-    /// Monotonically increasing OCR session generation incremented on clear, backend switch, or source change.
-    pub session_generation: Arc<AtomicU64>,
-    /// Monotonically increasing request ID generator for correlating in-flight OCR captures.
-    pub next_request_id: Arc<AtomicU64>,
     /// Request ID of the currently in-flight OCR request (`0` when idle).
     pub active_request_id: Arc<AtomicU64>,
     /// List of OCR text boxes detected from the last scan.
@@ -438,53 +648,36 @@ pub struct OcrState {
     pub hide_overlay: bool,
     /// Index of the most recently clicked/copied box, for visual feedback.
     pub last_copied_index: Option<usize>,
-    /// Timestamp when the box was copied, to expire visual highlight.
-    pub copy_feedback_time: Option<Instant>,
     /// Last error message, if any.
     pub last_error: Option<String>,
-    /// Channel sender for dispatching raw frame captures to the persistent OCR background worker.
-    pub ocr_request_sender: Option<crossbeam_channel::Sender<OcrCaptureRequest>>,
-    /// Channel receiver for recycling multi-megabyte RGBA capture buffers from the background worker.
-    pub free_rgba_rx: Option<crossbeam_channel::Receiver<Vec<u8>>>,
-    /// Sender for OCR worker results.
-    pub ocr_sender: Option<crossbeam_channel::Sender<OcrWorkerResult>>,
     /// Channel receiver for completed OCR results from the background worker.
     pub result_receiver: Option<crossbeam_channel::Receiver<OcrWorkerResult>>,
-    /// Whether `crt_renderer.popup_primitives` currently holds non-empty primitives from a previous frame.
-    pub had_popup_primitives: bool,
-    /// Monotonically increasing revision counter incremented whenever `boxes` or overlay caches change.
-    pub boxes_revision: u64,
-    /// Last hovered character cell for short-circuiting stationary OCR dictionary hover scans.
-    pub last_hovered_char: Option<HoveredOcrCharKey>,
-    /// Per-box cached fitted CJK character galleys and per-character clip rects.
-    pub box_glyph_cache: std::collections::HashMap<OcrBoxLayoutKey, Vec<CachedOcrGlyph>>,
+    /// Internal worker channels, generation counters, and overlay layout caches.
+    pub(crate) internal: OcrInternalState,
 }
 
 impl OcrState {
     /// Returns the current OCR session generation.
     #[inline]
     pub fn current_generation(&self) -> u64 {
-        self.session_generation.load(Ordering::Acquire)
+        self.internal.session_generation.load(Ordering::Acquire)
     }
 
     /// Invalidates cached OCR overlay glyph layouts and stationary hover tracking.
     pub fn invalidate_overlay_caches(&mut self) {
-        self.boxes_revision = self.boxes_revision.wrapping_add(1);
-        self.last_hovered_char = None;
-        self.box_glyph_cache.clear();
-    }
-
-    /// Fast readiness check for the local Chrome Screen AI model directory.
-    #[inline]
-    #[allow(dead_code)]
-    pub fn is_screen_ai_ready(&self) -> bool {
-        crate::ocr::screen_ai::is_screen_ai_ready(&self.screen_ai_dir)
+        self.internal.boxes_revision = self.internal.boxes_revision.wrapping_add(1);
+        self.internal.last_hovered_char = None;
+        self.internal.box_glyph_cache.clear();
     }
 
     /// Advances the OCR session generation and invalidates any in-flight request so stale
     /// completions cannot repopulate boxes, errors, or backoff state.
     pub fn bump_generation(&mut self) -> u64 {
-        let next = self.session_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let next = self
+            .internal
+            .session_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
         self.active_request_id.store(0, Ordering::Release);
         self.is_processing.store(false, Ordering::Release);
         self.capture_requested.store(false, Ordering::Release);
@@ -497,13 +690,13 @@ impl OcrState {
         OcrDispatchHandle {
             capture_requested: self.capture_requested.clone(),
             is_processing: self.is_processing.clone(),
-            session_generation: self.session_generation.clone(),
-            next_request_id: self.next_request_id.clone(),
+            session_generation: self.internal.session_generation.clone(),
+            next_request_id: self.internal.next_request_id.clone(),
             active_request_id: self.active_request_id.clone(),
             backend: self.backend,
             constant_scan: self.is_constant_scanning_active(),
-            sender: self.ocr_request_sender.clone(),
-            free_rgba_rx: self.free_rgba_rx.clone(),
+            sender: self.internal.ocr_request_sender.clone(),
+            free_rgba_rx: self.internal.free_rgba_rx.clone(),
         }
     }
 
@@ -531,18 +724,14 @@ impl OcrState {
     /// Computes the scan delay in seconds using a harmonic frequency drop-off curve
     /// (`rate(n) = 1 / (base + 0.2 * n)` -> `delay(n) = base + 0.2 * n`, clamped to `max_dropoff`).
     /// For a `0.3s` base interval, this progresses as `0.3s -> 0.5s -> 0.7s -> ... -> max_dropoff`.
-    pub fn calculate_dropoff_delay_secs(
-        scan_interval_secs: f32,
-        max_dropoff_secs: f32,
-        consecutive_same_scans: u32,
-    ) -> f32 {
-        let safe_interval = if scan_interval_secs.is_finite() {
-            scan_interval_secs
+    pub fn calculate_dropoff_delay_secs(input: DropoffDelayInput) -> f32 {
+        let safe_interval = if input.scan_interval_secs.is_finite() {
+            input.scan_interval_secs
         } else {
             DEFAULT_SCAN_INTERVAL_SECS
         };
-        let safe_dropoff = if max_dropoff_secs.is_finite() {
-            max_dropoff_secs
+        let safe_dropoff = if input.max_dropoff_secs.is_finite() {
+            input.max_dropoff_secs
         } else {
             DEFAULT_MAX_DROPOFF_SECS
         };
@@ -550,7 +739,7 @@ impl OcrState {
         let max_delay = safe_dropoff
             .clamp(MIN_MAX_DROPOFF_SECS, MAX_MAX_DROPOFF_SECS)
             .max(base);
-        let raw = (base + DROPOFF_STEP_SECS * (consecutive_same_scans as f32)).min(max_delay);
+        let raw = (base + DROPOFF_STEP_SECS * (input.consecutive_same_scans as f32)).min(max_delay);
         let rounded = (raw * 1000.0).round() / 1000.0;
         if rounded.is_finite() && rounded >= MIN_SCAN_INTERVAL_SECS {
             rounded
@@ -561,11 +750,11 @@ impl OcrState {
 
     /// Returns the `Duration` to wait before the next constant scan, accounting for drop-off backoff.
     pub fn current_constant_scan_delay(&self) -> std::time::Duration {
-        let secs = Self::calculate_dropoff_delay_secs(
-            self.scan_interval_secs,
-            self.max_dropoff_secs,
-            self.consecutive_same_scans,
-        );
+        let secs = Self::calculate_dropoff_delay_secs(DropoffDelayInput {
+            scan_interval_secs: self.scan_interval_secs,
+            max_dropoff_secs: self.max_dropoff_secs,
+            consecutive_same_scans: self.consecutive_same_scans,
+        });
         std::time::Duration::try_from_secs_f32(secs)
             .unwrap_or_else(|_| std::time::Duration::from_secs_f32(DEFAULT_SCAN_INTERVAL_SECS))
     }
@@ -573,7 +762,7 @@ impl OcrState {
     /// Resets the constant scan drop-off counter and scheduled timer, and invalidates in-flight scans.
     pub fn reset_constant_scan_backoff(&mut self) {
         self.consecutive_same_scans = 0;
-        self.has_previous_constant_scan = false;
+        self.internal.has_previous_constant_scan = false;
         self.next_constant_scan_time = None;
         self.was_constant_scan_paused = false;
         self.bump_generation();
@@ -593,7 +782,7 @@ impl OcrState {
         };
         let new_boxes = crate::ocr::lens::group_lines_into_blocks(&lines, safe_sticky);
         let tol = self.jitter_tolerance;
-        let same_content = self.has_previous_constant_scan
+        let same_content = self.internal.has_previous_constant_scan
             && are_ocr_boxes_equivalent(&self.boxes, &new_boxes, tol);
         if same_content {
             self.consecutive_same_scans = self.consecutive_same_scans.saturating_add(1);
@@ -601,12 +790,12 @@ impl OcrState {
             self.consecutive_same_scans = 0;
         }
         let changed = self.boxes != new_boxes;
-        self.has_previous_constant_scan = true;
+        self.internal.has_previous_constant_scan = true;
         self.raw_lines = lines;
         self.boxes = new_boxes;
         if changed {
             self.last_copied_index = None;
-            self.copy_feedback_time = None;
+            self.internal.copy_feedback_time = None;
             self.invalidate_overlay_caches();
         }
         self.last_error = None;
@@ -639,7 +828,7 @@ impl OcrState {
         crate::ocr::screen_ai::spawn_check_screen_ai_version(
             current_digest,
             self.is_checking_screen_ai_update.clone(),
-            self.screen_ai_event_tx.clone(),
+            self.internal.screen_ai_event_tx.clone(),
         );
     }
 
@@ -652,7 +841,7 @@ impl OcrState {
         crate::ocr::screen_ai::spawn_sync_screen_ai(
             self.screen_ai_dir.clone(),
             self.is_syncing_screen_ai.clone(),
-            self.screen_ai_event_tx.clone(),
+            self.internal.screen_ai_event_tx.clone(),
         );
     }
 
@@ -663,11 +852,9 @@ impl OcrState {
     pub fn start_worker(&mut self, egui_ctx: Option<eframe::egui::Context>) {
         self.backend_shared
             .store(self.backend.as_u8(), Ordering::Release);
-
-        if self.ocr_request_sender.is_some() {
+        if self.internal.ocr_request_sender.is_some() {
             return;
         }
-
         if egui_ctx.is_some() {
             self.trigger_check_screen_ai_version();
             if self.backend == OcrBackend::LocalScreenAi
@@ -676,189 +863,25 @@ impl OcrState {
                 self.trigger_screen_ai_sync();
             }
         }
-
         let (req_tx, req_rx) = crossbeam_channel::unbounded::<OcrCaptureRequest>();
         let (free_tx, free_rx) = crossbeam_channel::bounded::<Vec<u8>>(2);
-        self.ocr_request_sender = Some(req_tx);
-        self.free_rgba_rx = Some(free_rx);
-
-        let res_tx = self.ocr_sender.as_ref().unwrap().clone();
-        let is_processing = self.is_processing.clone();
-        let session_generation = self.session_generation.clone();
-        let backend_shared = self.backend_shared.clone();
-        let screen_ai_dir = self.screen_ai_dir.clone();
-        let is_syncing_screen_ai = self.is_syncing_screen_ai.clone();
-        let screen_ai_event_tx = self.screen_ai_event_tx.clone();
-
+        self.internal.ocr_request_sender = Some(req_tx);
+        self.internal.free_rgba_rx = Some(free_rx);
+        let worker = OcrWorkerContext {
+            req_rx,
+            free_tx,
+            res_tx: self.internal.ocr_sender.as_ref().unwrap().clone(),
+            is_processing: self.is_processing.clone(),
+            session_generation: self.internal.session_generation.clone(),
+            backend_shared: self.backend_shared.clone(),
+            screen_ai_dir: self.screen_ai_dir.clone(),
+            is_syncing_screen_ai: self.is_syncing_screen_ai.clone(),
+            screen_ai_event_tx: self.internal.screen_ai_event_tx.clone(),
+            egui_ctx,
+        };
         let _ = std::thread::Builder::new()
             .name("ocr-worker".into())
-            .spawn(move || {
-                let agent = crate::ocr::lens::create_lens_agent();
-                let initial_backend =
-                    OcrBackend::from_u8(backend_shared.load(Ordering::Acquire));
-                match initial_backend {
-                    OcrBackend::GoogleLens => {
-                        // Initial background warmup to establish TCP+TLS connection early
-                        crate::ocr::lens::ping_warmup(&agent);
-                    }
-                    OcrBackend::LocalScreenAi => {
-                        if crate::ocr::screen_ai::is_screen_ai_ready(&screen_ai_dir) {
-                            let _ = crate::ocr::screen_ai::warmup_screen_ai(&screen_ai_dir);
-                        }
-                    }
-                }
-
-                let mut rgb_buffer = Vec::new();
-                let mut jpeg_buffer = Vec::new();
-                let mut bgra_buffer = Vec::new();
-
-                loop {
-                    // Wait for capture request or send periodic keep-alive probe after 45s
-                    match req_rx.recv_timeout(std::time::Duration::from_secs(45)) {
-                        Ok(req) => {
-                            if req.generation != session_generation.load(Ordering::Acquire) {
-                                let _ = free_tx.try_send(req.raw_rgba);
-                                let _ = res_tx.send(OcrWorkerResult {
-                                    request_id: req.request_id,
-                                    generation: req.generation,
-                                    backend: req.backend,
-                                    constant_scan: req.constant_scan,
-                                    result: Ok(Vec::new()),
-                                });
-                                continue;
-                            }
-                            is_processing.store(true, Ordering::Release);
-                            let active_backend = req.backend;
-
-                            let result = match active_backend {
-                                OcrBackend::GoogleLens => {
-                                    let (target_w, target_h) =
-                                        crate::ocr::lens::calculate_720p_target_dimensions(
-                                            req.width, req.height,
-                                        );
-
-                                    crate::ocr::lens::convert_and_scale_gl_rgba_to_rgb(
-                                        &req.raw_rgba,
-                                        req.width,
-                                        req.height,
-                                        target_w,
-                                        target_h,
-                                        &mut rgb_buffer,
-                                    );
-
-                                    let enc_res = crate::ocr::lens::encode_jpeg_for_ocr(
-                                        &rgb_buffer,
-                                        target_w,
-                                        target_h,
-                                        &mut jpeg_buffer,
-                                    );
-
-                                    match enc_res {
-                                        Ok(()) => crate::ocr::lens::execute_lens_ocr_with_agent(
-                                            &agent,
-                                            jpeg_buffer.clone(),
-                                            target_w,
-                                            target_h,
-                                        ),
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                                OcrBackend::LocalScreenAi => {
-                                    // Wait if a background sync is already in progress
-                                    while is_syncing_screen_ai.load(Ordering::Acquire) {
-                                        std::thread::sleep(std::time::Duration::from_millis(100));
-                                    }
-
-                                    // Auto-download on demand if not yet installed
-                                    let install_res = if !crate::ocr::screen_ai::is_screen_ai_ready(&screen_ai_dir) {
-                                        is_syncing_screen_ai.store(true, Ordering::Release);
-                                        let tx_prog = screen_ai_event_tx.clone();
-                                        let ctx_prog = egui_ctx.clone();
-                                        let dl_res = crate::ocr::screen_ai::download_and_install_screen_ai(
-                                            &screen_ai_dir,
-                                            move |message, progress| {
-                                                let _ = tx_prog.send(
-                                                    crate::ocr::screen_ai::ScreenAiEvent::SyncProgress {
-                                                        message,
-                                                        progress,
-                                                    },
-                                                );
-                                                if let Some(ctx) = &ctx_prog {
-                                                    ctx.request_repaint();
-                                                }
-                                            },
-                                        );
-                                        is_syncing_screen_ai.store(false, Ordering::Release);
-                                        let _ = screen_ai_event_tx.send(
-                                            crate::ocr::screen_ai::ScreenAiEvent::SyncFinished(
-                                                dl_res.clone(),
-                                            ),
-                                        );
-                                        dl_res.map(|_| ())
-                                    } else {
-                                        Ok(())
-                                    };
-
-                                    match install_res {
-                                        Ok(()) => {
-                                            let max_dim = crate::ocr::screen_ai::warmup_screen_ai(
-                                                &screen_ai_dir,
-                                            )
-                                            .unwrap_or(
-                                                crate::ocr::screen_ai::DEFAULT_MAX_DIMENSION,
-                                            );
-                                            let (target_w, target_h) =
-                                                crate::ocr::screen_ai::calculate_screen_ai_target_dimensions(
-                                                    req.width, req.height, max_dim,
-                                                );
-
-                                            crate::ocr::screen_ai::convert_and_scale_gl_rgba_to_bgra(
-                                                &req.raw_rgba,
-                                                req.width,
-                                                req.height,
-                                                target_w,
-                                                target_h,
-                                                &mut bgra_buffer,
-                                            );
-
-                                            crate::ocr::screen_ai::execute_screen_ai_ocr_bgra(
-                                                &screen_ai_dir,
-                                                &bgra_buffer,
-                                                target_w,
-                                                target_h,
-                                            )
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                            };
-
-                            let _ = free_tx.try_send(req.raw_rgba);
-                            let _ = res_tx.send(OcrWorkerResult {
-                                request_id: req.request_id,
-                                generation: req.generation,
-                                backend: req.backend,
-                                constant_scan: req.constant_scan,
-                                result,
-                            });
-                            if let Some(ctx) = &egui_ctx {
-                                ctx.request_repaint();
-                            }
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            // Maintain keepalive on idle connection when using remote Google Lens
-                            if OcrBackend::from_u8(backend_shared.load(Ordering::Acquire))
-                                == OcrBackend::GoogleLens
-                            {
-                                crate::ocr::lens::ping_warmup(&agent);
-                            }
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                            break;
-                        }
-                    }
-                }
-            });
+            .spawn(move || worker.run());
     }
 
     /// Recomputes merged `boxes` from `raw_lines` using the current `sticky_distance`.
@@ -878,7 +901,7 @@ impl OcrState {
         self.boxes.clear();
         self.raw_lines.clear();
         self.last_copied_index = None;
-        self.copy_feedback_time = None;
+        self.internal.copy_feedback_time = None;
         self.last_scan_time = None;
         self.last_pause_tick = None;
         self.is_box_hovered = false;
@@ -914,13 +937,7 @@ impl OcrState {
 
 impl Default for OcrState {
     fn default() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let (sa_tx, sa_rx) = crossbeam_channel::unbounded();
-        let screen_ai_dir = crate::ocr::screen_ai::resolve_screen_ai_directory();
-        let screen_ai_installed_metadata =
-            crate::ocr::screen_ai::load_installed_metadata(&screen_ai_dir);
-        let screen_ai_update_available = screen_ai_installed_metadata.is_none();
-
+        let boot = OcrStateBootstrap::new();
         Self {
             capture_projection: None,
             backend: OcrBackend::default(),
@@ -930,24 +947,20 @@ impl Default for OcrState {
             max_dropoff_secs: DEFAULT_MAX_DROPOFF_SECS,
             jitter_tolerance: DEFAULT_JITTER_TOLERANCE,
             consecutive_same_scans: 0,
-            has_previous_constant_scan: false,
             next_constant_scan_time: None,
             is_box_hovered: false,
             was_constant_scan_paused: false,
-            screen_ai_dir,
-            screen_ai_installed_metadata,
+            screen_ai_dir: boot.screen_ai_dir,
+            screen_ai_installed_metadata: boot.installed_metadata,
             screen_ai_remote_metadata: None,
-            screen_ai_update_available,
+            screen_ai_update_available: boot.update_available,
             is_checking_screen_ai_update: Arc::new(AtomicBool::new(false)),
             is_syncing_screen_ai: Arc::new(AtomicBool::new(false)),
             screen_ai_sync_progress: Arc::new(Mutex::new(None)),
             screen_ai_sync_error: None,
-            screen_ai_event_tx: sa_tx,
-            screen_ai_event_rx: Some(sa_rx),
+            screen_ai_event_rx: Some(boot.screen_ai_event_rx),
             capture_requested: Arc::new(AtomicBool::new(false)),
             is_processing: Arc::new(AtomicBool::new(false)),
-            session_generation: Arc::new(AtomicU64::new(1)),
-            next_request_id: Arc::new(AtomicU64::new(1)),
             active_request_id: Arc::new(AtomicU64::new(0)),
             boxes: Vec::new(),
             raw_lines: Vec::new(),
@@ -957,16 +970,9 @@ impl Default for OcrState {
             last_pause_tick: None,
             hide_overlay: false,
             last_copied_index: None,
-            copy_feedback_time: None,
             last_error: None,
-            ocr_request_sender: None,
-            free_rgba_rx: None,
-            ocr_sender: Some(tx),
-            result_receiver: Some(rx),
-            had_popup_primitives: false,
-            boxes_revision: 1,
-            last_hovered_char: None,
-            box_glyph_cache: std::collections::HashMap::new(),
+            result_receiver: Some(boot.result_receiver),
+            internal: boot.internal,
         }
     }
 }
@@ -1238,8 +1244,10 @@ mod tests {
 
     #[test]
     fn test_ocr_state_is_expired_and_remaining_time() {
-        let mut state = OcrState::default();
-        state.timeout_seconds = 45;
+        let mut state = OcrState {
+            timeout_seconds: 45,
+            ..Default::default()
+        };
 
         // When boxes is empty, never expired
         assert!(!state.is_expired());
@@ -1279,8 +1287,10 @@ mod tests {
 
     #[test]
     fn test_ocr_state_timeout_disabled() {
-        let mut state = OcrState::default();
-        state.timeout_seconds = 0; // Disabled
+        let mut state = OcrState {
+            timeout_seconds: 0, // Disabled
+            ..Default::default()
+        };
         state.boxes.push(OcrBox {
             text: "Permanent".to_string(),
             center_x: 0.5,
@@ -1299,21 +1309,23 @@ mod tests {
     #[test]
     fn test_ocr_worker_lifecycle() {
         let mut state = OcrState::default();
-        assert!(state.ocr_request_sender.is_none());
+        assert!(state.internal.ocr_request_sender.is_none());
 
         // Starting worker initializes channel
         state.start_worker(None);
-        assert!(state.ocr_request_sender.is_some());
+        assert!(state.internal.ocr_request_sender.is_some());
 
         // Calling start_worker again is idempotent
         state.start_worker(None);
-        assert!(state.ocr_request_sender.is_some());
+        assert!(state.internal.ocr_request_sender.is_some());
     }
 
     #[test]
     fn test_constant_scanning_active_only_for_local_backend() {
-        let mut state = OcrState::default();
-        state.constant_scanning = true;
+        let mut state = OcrState {
+            constant_scanning: true,
+            ..Default::default()
+        };
         state.set_backend(OcrBackend::GoogleLens);
         assert!(!state.is_constant_scanning_active());
 
@@ -1326,20 +1338,27 @@ mod tests {
 
     #[test]
     fn test_dropoff_delay_progression_and_clamping() {
+        let delay = |consecutive_same_scans| {
+            OcrState::calculate_dropoff_delay_secs(DropoffDelayInput {
+                scan_interval_secs: 0.3,
+                max_dropoff_secs: 3.0,
+                consecutive_same_scans,
+            })
+        };
         assert!(
-            (OcrState::calculate_dropoff_delay_secs(0.3, 3.0, 0) - 0.3).abs() < 1e-5,
+            (delay(0) - 0.3).abs() < 1e-5,
             "0 consecutive same scans should use base interval 0.3s"
         );
         assert!(
-            (OcrState::calculate_dropoff_delay_secs(0.3, 3.0, 1) - 0.5).abs() < 1e-5,
+            (delay(1) - 0.5).abs() < 1e-5,
             "1 consecutive same scan -> 0.5s"
         );
         assert!(
-            (OcrState::calculate_dropoff_delay_secs(0.3, 3.0, 2) - 0.7).abs() < 1e-5,
+            (delay(2) - 0.7).abs() < 1e-5,
             "2 consecutive same scans -> 0.7s"
         );
         assert!(
-            (OcrState::calculate_dropoff_delay_secs(0.3, 3.0, 100) - 3.0).abs() < 1e-5,
+            (delay(100) - 3.0).abs() < 1e-5,
             "High consecutive count clamps to max_dropoff 3.0s"
         );
     }
@@ -1372,7 +1391,7 @@ mod tests {
             writing_direction: WritingDirection::LeftToRight,
         };
         assert!(are_ocr_boxes_equivalent(
-            &[box_a.clone()],
+            std::slice::from_ref(&box_a),
             &[box_jitter],
             DEFAULT_JITTER_TOLERANCE
         ));
@@ -1382,12 +1401,12 @@ mod tests {
             ..box_a.clone()
         };
         assert!(!are_ocr_boxes_equivalent(
-            &[box_a.clone()],
-            &[box_moved.clone()],
+            std::slice::from_ref(&box_a),
+            std::slice::from_ref(&box_moved),
             DEFAULT_JITTER_TOLERANCE
         ));
         assert!(are_ocr_boxes_equivalent(
-            &[box_a.clone()],
+            std::slice::from_ref(&box_a),
             &[box_moved],
             0.25
         ));
@@ -1414,7 +1433,7 @@ mod tests {
         // 1. First empty scan: establishes baseline (no backoff yet)
         let updated = state.apply_constant_scan_lines(Vec::new());
         assert!(!updated);
-        assert!(state.has_previous_constant_scan);
+        assert!(state.internal.has_previous_constant_scan);
         assert_eq!(state.consecutive_same_scans, 0);
 
         // 2. Second empty scan ("no text" treated same as "same text"): increments backoff
@@ -1507,8 +1526,10 @@ mod tests {
 
     #[test]
     fn test_constant_scanning_disables_box_expiration() {
-        let mut state = OcrState::default();
-        state.timeout_seconds = 10;
+        let mut state = OcrState {
+            timeout_seconds: 10,
+            ..Default::default()
+        };
         state.boxes.push(OcrBox {
             text: "テスト".to_string(),
             center_x: 0.5,
@@ -1533,19 +1554,29 @@ mod tests {
     #[test]
     fn test_f28_nonfinite_timing_and_jitter_do_not_panic() {
         assert_eq!(
-            OcrState::calculate_dropoff_delay_secs(f32::NAN, f32::NAN, 0),
+            OcrState::calculate_dropoff_delay_secs(DropoffDelayInput {
+                scan_interval_secs: f32::NAN,
+                max_dropoff_secs: f32::NAN,
+                consecutive_same_scans: 0,
+            }),
             DEFAULT_SCAN_INTERVAL_SECS
         );
         assert_eq!(
-            OcrState::calculate_dropoff_delay_secs(f32::INFINITY, f32::NEG_INFINITY, 5),
+            OcrState::calculate_dropoff_delay_secs(DropoffDelayInput {
+                scan_interval_secs: f32::INFINITY,
+                max_dropoff_secs: f32::NEG_INFINITY,
+                consecutive_same_scans: 5,
+            }),
             DEFAULT_SCAN_INTERVAL_SECS + DROPOFF_STEP_SECS * 5.0
         );
 
-        let mut state = OcrState::default();
-        state.scan_interval_secs = f32::NAN;
-        state.max_dropoff_secs = f32::NAN;
-        state.jitter_tolerance = f32::NAN;
-        state.sticky_distance = f32::NAN;
+        let state = OcrState {
+            scan_interval_secs: f32::NAN,
+            max_dropoff_secs: f32::NAN,
+            jitter_tolerance: f32::NAN,
+            sticky_distance: f32::NAN,
+            ..Default::default()
+        };
         let delay = state.current_constant_scan_delay();
         assert!((delay.as_secs_f32() - DEFAULT_SCAN_INTERVAL_SECS).abs() < 1e-4);
 
@@ -1565,12 +1596,18 @@ mod tests {
     fn test_f23_generation_and_request_id_reject_stale_completions() {
         let mut state = OcrState::default();
         let (req_tx, req_rx) = crossbeam_channel::unbounded();
-        state.ocr_request_sender = Some(req_tx);
+        state.internal.ocr_request_sender = Some(req_tx);
 
         // Dispatch request 1 in generation 1
         let handle1 = state.dispatch_handle();
         let req1_id = handle1
-            .dispatch(vec![0u8; 16], 2, 2)
+            .dispatch(
+                vec![0u8; 16],
+                ImageSize {
+                    width: 2,
+                    height: 2,
+                },
+            )
             .expect("request 1 should dispatch");
         let captured1 = req_rx.try_recv().expect("captured request 1");
         assert_eq!(captured1.request_id, req1_id);
@@ -1587,7 +1624,13 @@ mod tests {
         assert_eq!(state.current_generation(), 3);
         let handle2 = state.dispatch_handle();
         let req2_id = handle2
-            .dispatch(vec![0u8; 16], 2, 2)
+            .dispatch(
+                vec![0u8; 16],
+                ImageSize {
+                    width: 2,
+                    height: 2,
+                },
+            )
             .expect("request 2 should dispatch");
         let captured2 = req_rx.try_recv().expect("captured request 2");
         assert_eq!(captured2.request_id, req2_id);

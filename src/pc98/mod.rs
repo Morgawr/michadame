@@ -100,7 +100,7 @@ pub enum Pc98Command {
     SetVolume(f32),
     MountFdd { drive: u8, path: Option<PathBuf> },
     TriggerMenu,
-    UpdateOptions(Pc98Config),
+    UpdateOptions(Box<Pc98Config>),
     SaveState { slot: u8 },
     LoadState { slot: u8 },
 }
@@ -163,17 +163,30 @@ impl Default for Pc98InputState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerQuery {
+    pub device: u32,
+    pub index: u32,
+    pub id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyPulse {
+    pub retro_key: u32,
+    pub frames: u8,
+}
+
 impl Pc98InputState {
-    pub fn controller_value(&self, device: u32, index: u32, id: u32) -> i16 {
-        match device & 0xff {
-            input::RETRO_DEVICE_JOYPAD if id == 256 => self.joypad_buttons as i16,
-            input::RETRO_DEVICE_JOYPAD if id < 16 => {
-                i16::from(self.joypad_buttons & (1 << id) != 0)
+    pub fn controller_value(&self, query: ControllerQuery) -> i16 {
+        match query.device & 0xff {
+            input::RETRO_DEVICE_JOYPAD if query.id == 256 => self.joypad_buttons as i16,
+            input::RETRO_DEVICE_JOYPAD if query.id < 16 => {
+                i16::from(self.joypad_buttons & (1 << query.id) != 0)
             }
             input::RETRO_DEVICE_ANALOG => self
                 .analog_axes
-                .get(index as usize)
-                .and_then(|axis| axis.get(id as usize))
+                .get(query.index as usize)
+                .and_then(|axis| axis.get(query.id as usize))
                 .copied()
                 .unwrap_or(0),
             _ => 0,
@@ -194,11 +207,15 @@ impl Pc98InputState {
         self.pulse_keys.clear();
     }
 
-    pub fn pulse_key(&mut self, retro_key: u32, frames: u8) {
-        if let Some(entry) = self.pulse_keys.iter_mut().find(|(k, _)| *k == retro_key) {
-            entry.1 = entry.1.max(frames);
+    pub fn pulse_key(&mut self, pulse: KeyPulse) {
+        if let Some(entry) = self
+            .pulse_keys
+            .iter_mut()
+            .find(|(k, _)| *k == pulse.retro_key)
+        {
+            entry.1 = entry.1.max(pulse.frames);
         } else {
-            self.pulse_keys.push((retro_key, frames));
+            self.pulse_keys.push((pulse.retro_key, pulse.frames));
         }
     }
 }
@@ -274,6 +291,37 @@ impl Default for Pc98State {
     }
 }
 
+struct LibraryScanRequest {
+    generation: u64,
+    games_dir: String,
+    dos_hdd_path: String,
+    tx: crossbeam_channel::Sender<Pc98LibraryScanResult>,
+    notify_ctx: Option<egui::Context>,
+}
+
+fn execute_background_library_scan(req: LibraryScanRequest) {
+    let root_path = PathBuf::from(&req.games_dir);
+    let detected_dos_hdd = if req.dos_hdd_path.trim().is_empty() {
+        library::detect_default_dos_hdd(&root_path).map(|p| p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let effective_dos = detected_dos_hdd
+        .as_deref()
+        .unwrap_or(req.dos_hdd_path.as_str());
+    let games =
+        library::scan_games_directory(&root_path, effective_dos).map_err(|e| format!("{e:#}"));
+    let _ = req.tx.send(Pc98LibraryScanResult {
+        generation: req.generation,
+        games_dir: req.games_dir,
+        detected_dos_hdd,
+        games,
+    });
+    if let Some(ctx) = req.notify_ctx {
+        ctx.request_repaint();
+    }
+}
+
 impl Pc98State {
     pub fn refresh_games_list(&mut self) -> Result<usize, String> {
         self.is_scanning_library = false;
@@ -317,36 +365,20 @@ impl Pc98State {
         }
 
         self.scan_generation = self.scan_generation.wrapping_add(1);
-        let generation = self.scan_generation;
-        let dos_hdd_path = self.config.dos_hdd_path.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.library_scan_rx = Some(rx);
         self.is_scanning_library = true;
 
-        let games_dir_clone = dir_str.clone();
+        let req = LibraryScanRequest {
+            generation: self.scan_generation,
+            games_dir: dir_str,
+            dos_hdd_path: self.config.dos_hdd_path.clone(),
+            tx,
+            notify_ctx,
+        };
         let spawn_res = std::thread::Builder::new()
             .name("pc98-library-scan".to_string())
-            .spawn(move || {
-                let root_path = PathBuf::from(&games_dir_clone);
-                let detected_dos_hdd = if dos_hdd_path.trim().is_empty() {
-                    library::detect_default_dos_hdd(&root_path)
-                        .map(|p| p.to_string_lossy().to_string())
-                } else {
-                    None
-                };
-                let effective_dos = detected_dos_hdd.as_deref().unwrap_or(dos_hdd_path.as_str());
-                let games = library::scan_games_directory(&root_path, effective_dos)
-                    .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(Pc98LibraryScanResult {
-                    generation,
-                    games_dir: games_dir_clone,
-                    detected_dos_hdd,
-                    games,
-                });
-                if let Some(ctx) = notify_ctx {
-                    ctx.request_repaint();
-                }
-            });
+            .spawn(move || execute_background_library_scan(req));
 
         if let Err(e) = spawn_res {
             self.is_scanning_library = false;
@@ -356,32 +388,39 @@ impl Pc98State {
         Ok(())
     }
 
+    fn apply_library_scan_result(
+        &mut self,
+        result: Pc98LibraryScanResult,
+    ) -> Option<Result<usize, String>> {
+        if result.generation != self.scan_generation
+            || self.config.games_dir.trim() != result.games_dir
+        {
+            return None;
+        }
+        self.is_scanning_library = false;
+        if self.config.dos_hdd_path.trim().is_empty() {
+            if let Some(dos) = result.detected_dos_hdd {
+                self.config.dos_hdd_path = dos;
+            }
+        }
+        match result.games {
+            Ok(list) => {
+                let count = list.len();
+                self.games_list = list;
+                self.library_revision = self.library_revision.wrapping_add(1);
+                Some(Ok(count))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     /// Polls any in-flight background library scan and applies the discovered games if ready.
     pub fn poll_library_scan(&mut self) -> Option<Result<usize, String>> {
         let rx = self.library_scan_rx.as_ref()?;
         match rx.try_recv() {
             Ok(result) => {
                 self.library_scan_rx = None;
-                if result.generation != self.scan_generation
-                    || self.config.games_dir.trim() != result.games_dir
-                {
-                    return None;
-                }
-                self.is_scanning_library = false;
-                if self.config.dos_hdd_path.trim().is_empty() {
-                    if let Some(dos) = result.detected_dos_hdd {
-                        self.config.dos_hdd_path = dos;
-                    }
-                }
-                match result.games {
-                    Ok(list) => {
-                        let count = list.len();
-                        self.games_list = list;
-                        self.library_revision = self.library_revision.wrapping_add(1);
-                        Some(Ok(count))
-                    }
-                    Err(e) => Some(Err(e)),
-                }
+                self.apply_library_scan_result(result)
             }
             Err(crossbeam_channel::TryRecvError::Empty) => None,
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -466,34 +505,38 @@ impl Pc98State {
         self.stop_requested.store(true, Ordering::Relaxed);
     }
 
+    fn game_key_inputs_match(&self, inputs: &[String; 6]) -> bool {
+        inputs[0] == self.config.games_dir
+            && inputs[1] == self.config.selected_game
+            && inputs[2] == self.config.fdd1_path
+            && inputs[3] == self.config.hdd1_path
+            && inputs[4] == self.config.cdrom_path
+            && inputs[5] == self.config.fdd2_path
+    }
+
+    fn snapshot_game_key_inputs(&self) -> [String; 6] {
+        [
+            self.config.games_dir.clone(),
+            self.config.selected_game.clone(),
+            self.config.fdd1_path.clone(),
+            self.config.hdd1_path.clone(),
+            self.config.cdrom_path.clone(),
+            self.config.fdd2_path.clone(),
+        ]
+    }
+
     pub fn current_game_key(&self) -> (String, String) {
-        if let Ok(mut guard) = self.cached_game_key.lock() {
-            if let Some((ref inputs, ref cached)) = *guard {
-                if inputs[0] == self.config.games_dir
-                    && inputs[1] == self.config.selected_game
-                    && inputs[2] == self.config.fdd1_path
-                    && inputs[3] == self.config.hdd1_path
-                    && inputs[4] == self.config.cdrom_path
-                    && inputs[5] == self.config.fdd2_path
-                {
-                    return cached.clone();
-                }
+        let Ok(mut guard) = self.cached_game_key.lock() else {
+            return savestate::derive_pc98_game_key(&self.config);
+        };
+        if let Some((ref inputs, ref cached)) = *guard {
+            if self.game_key_inputs_match(inputs) {
+                return cached.clone();
             }
-            let computed = savestate::derive_pc98_game_key(&self.config);
-            *guard = Some((
-                [
-                    self.config.games_dir.clone(),
-                    self.config.selected_game.clone(),
-                    self.config.fdd1_path.clone(),
-                    self.config.hdd1_path.clone(),
-                    self.config.cdrom_path.clone(),
-                    self.config.fdd2_path.clone(),
-                ],
-                computed.clone(),
-            ));
-            return computed;
         }
-        savestate::derive_pc98_game_key(&self.config)
+        let computed = savestate::derive_pc98_game_key(&self.config);
+        *guard = Some((self.snapshot_game_key_inputs(), computed.clone()));
+        computed
     }
 
     pub fn ensure_slots_cache(&mut self) -> (String, String) {

@@ -89,38 +89,19 @@ pub fn spawn_sync(
         .expect("Failed to spawn jitendex sync thread");
 }
 
-fn run_sync_pipeline(
-    download_url: &str,
-    dict_dir: &Path,
-    event_tx: &Sender<DictEvent>,
-) -> Result<DictMetadata, String> {
-    if let Err(e) = std::fs::create_dir_all(dict_dir) {
-        return Err(format!("Failed to create dictionary directory: {e}"));
-    }
+struct DownloadSpec {
+    url: String,
+    dest_path: PathBuf,
+    default_total_bytes: u64,
+    label: &'static str,
+}
 
-    let temp_zip_path = dict_dir.join("jitendex_temp.zip");
-    let target_db_path = dict_dir.join("jitendex.db");
-
-    let _ = event_tx.send(DictEvent::SyncProgress {
-        message: "Connecting to Jitendex release...".into(),
-        progress: 0.02,
-    });
-
-    // 1. Download archive with progress
-    let resp = ureq::get(download_url)
-        .timeout(Duration::from_secs(300))
-        .call()
-        .map_err(|e| format!("Failed to download Jitendex archive: {e}"))?;
-
-    let total_bytes = resp
-        .header("Content-Length")
-        .and_then(|h| h.parse::<u64>().ok())
-        .unwrap_or(38 * 1024 * 1024);
-
-    let mut reader = resp.into_reader();
-    let mut temp_file =
-        File::create(&temp_zip_path).map_err(|e| format!("Failed to create temp zip file: {e}"))?;
-
+fn stream_download_to_file(
+    mut reader: impl Read,
+    mut file: File,
+    total_bytes: u64,
+    on_progress: impl Fn(u64, f32),
+) -> Result<(), String> {
     let mut downloaded: u64 = 0;
     let mut buffer = [0u8; 64 * 1024];
     let mut last_progress_report = 0.0;
@@ -130,10 +111,9 @@ fn run_sync_pipeline(
             .read(&mut buffer)
             .map_err(|e| format!("Network read error: {e}"))?;
         if n == 0 {
-            break;
+            return Ok(());
         }
-        temp_file
-            .write_all(&buffer[..n])
+        file.write_all(&buffer[..n])
             .map_err(|e| format!("Disk write error: {e}"))?;
         downloaded += n as u64;
 
@@ -141,38 +121,72 @@ fn run_sync_pipeline(
         let progress = 0.02 + 0.38 * fraction.min(1.0); // 2% to 40%
         if progress - last_progress_report >= 0.02 {
             last_progress_report = progress;
-            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-            let mb_total = total_bytes as f64 / (1024.0 * 1024.0);
-            let _ = event_tx.send(DictEvent::SyncProgress {
-                message: format!("Downloading Jitendex: {:.1}/{:.1} MB", mb_done, mb_total),
-                progress,
-            });
+            on_progress(downloaded, progress);
         }
     }
-    drop(temp_file);
+}
 
-    let _ = event_tx.send(DictEvent::SyncProgress {
-        message: "Download complete. Extracting and indexing term banks...".into(),
-        progress: 0.40,
-    });
+fn download_archive(spec: &DownloadSpec, on_progress: impl Fn(String, f32)) -> Result<(), String> {
+    let resp = ureq::get(&spec.url)
+        .timeout(Duration::from_secs(300))
+        .call()
+        .map_err(|e| format!("Failed to download {} archive: {e}", spec.label))?;
 
-    // 2. Build SQLite database
-    let tx_clone = event_tx.clone();
-    let meta_result = DictDatabase::build_database_from_zip(
-        &temp_zip_path,
-        &target_db_path,
-        move |msg, fraction| {
-            let progress = 0.40 + 0.58 * fraction; // 40% to 98%
-            let _ = tx_clone.send(DictEvent::SyncProgress {
-                message: msg.to_string(),
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|h| h.parse::<u64>().ok())
+        .unwrap_or(spec.default_total_bytes);
+
+    let temp_file = File::create(&spec.dest_path)
+        .map_err(|e| format!("Failed to create temp zip file: {e}"))?;
+    let label = spec.label;
+    let mb_total = total_bytes as f64 / (1024.0 * 1024.0);
+
+    stream_download_to_file(
+        resp.into_reader(),
+        temp_file,
+        total_bytes,
+        |done, progress| {
+            let mb_done = done as f64 / (1024.0 * 1024.0);
+            on_progress(
+                format!("Downloading {label}: {mb_done:.1}/{mb_total:.1} MB"),
                 progress,
-            });
+            );
         },
+    )
+}
+
+fn run_sync_pipeline(
+    download_url: &str,
+    dict_dir: &Path,
+    event_tx: &Sender<DictEvent>,
+) -> Result<DictMetadata, String> {
+    std::fs::create_dir_all(dict_dir)
+        .map_err(|e| format!("Failed to create dictionary directory: {e}"))?;
+    let temp_zip_path = dict_dir.join("jitendex_temp.zip");
+    let target_db_path = dict_dir.join("jitendex.db");
+    let send = |message: String, progress: f32| {
+        let _ = event_tx.send(DictEvent::SyncProgress { message, progress });
+    };
+
+    send("Connecting to Jitendex release...".into(), 0.02);
+    let spec = DownloadSpec {
+        url: download_url.to_string(),
+        dest_path: temp_zip_path.clone(),
+        default_total_bytes: 38 * 1024 * 1024,
+        label: "Jitendex",
+    };
+    download_archive(&spec, send)?;
+    send(
+        "Download complete. Extracting and indexing term banks...".into(),
+        0.40,
     );
 
-    // Clean up temporary download file
+    let meta_result =
+        DictDatabase::build_database_from_zip(&temp_zip_path, &target_db_path, |msg, fraction| {
+            send(msg.to_string(), 0.40 + 0.58 * fraction)
+        });
     let _ = std::fs::remove_file(&temp_zip_path);
-
     meta_result.map_err(|e| format!("Failed to index dictionary: {e}"))
 }
 
@@ -260,84 +274,32 @@ fn run_freq_sync_pipeline(
     dict_dir: &Path,
     event_tx: &Sender<DictEvent>,
 ) -> Result<DictMetadata, String> {
-    if let Err(e) = std::fs::create_dir_all(dict_dir) {
-        return Err(format!("Failed to create dictionary directory: {e}"));
-    }
-
+    std::fs::create_dir_all(dict_dir)
+        .map_err(|e| format!("Failed to create dictionary directory: {e}"))?;
     let temp_zip_path = dict_dir.join("jiten_freq_temp.zip");
     let target_db_path = dict_dir.join("jiten_freq.db");
+    let send = |message: String, progress: f32| {
+        let _ = event_tx.send(DictEvent::FreqSyncProgress { message, progress });
+    };
 
-    let _ = event_tx.send(DictEvent::FreqSyncProgress {
-        message: "Connecting to Jiten frequency release...".into(),
-        progress: 0.02,
-    });
+    send("Connecting to Jiten frequency release...".into(), 0.02);
+    let spec = DownloadSpec {
+        url: download_url.to_string(),
+        dest_path: temp_zip_path.clone(),
+        default_total_bytes: 8 * 1024 * 1024,
+        label: "Jiten frequency",
+    };
+    download_archive(&spec, send)?;
+    send(
+        "Download complete. Extracting and indexing frequency banks...".into(),
+        0.40,
+    );
 
-    let resp = ureq::get(download_url)
-        .timeout(Duration::from_secs(300))
-        .call()
-        .map_err(|e| format!("Failed to download Jiten frequency archive: {e}"))?;
-
-    let total_bytes = resp
-        .header("Content-Length")
-        .and_then(|h| h.parse::<u64>().ok())
-        .unwrap_or(8 * 1024 * 1024);
-
-    let mut reader = resp.into_reader();
-    let mut temp_file =
-        File::create(&temp_zip_path).map_err(|e| format!("Failed to create temp zip file: {e}"))?;
-
-    let mut downloaded: u64 = 0;
-    let mut buffer = [0u8; 64 * 1024];
-    let mut last_progress_report = 0.0;
-
-    loop {
-        let n = reader
-            .read(&mut buffer)
-            .map_err(|e| format!("Network read error: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        temp_file
-            .write_all(&buffer[..n])
-            .map_err(|e| format!("Disk write error: {e}"))?;
-        downloaded += n as u64;
-
-        let fraction = downloaded as f32 / total_bytes as f32;
-        let progress = 0.02 + 0.38 * fraction.min(1.0); // 2% to 40%
-        if progress - last_progress_report >= 0.02 {
-            last_progress_report = progress;
-            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-            let mb_total = total_bytes as f64 / (1024.0 * 1024.0);
-            let _ = event_tx.send(DictEvent::FreqSyncProgress {
-                message: format!(
-                    "Downloading Jiten frequency: {:.1}/{:.1} MB",
-                    mb_done, mb_total
-                ),
-                progress,
-            });
-        }
-    }
-    drop(temp_file);
-
-    let _ = event_tx.send(DictEvent::FreqSyncProgress {
-        message: "Download complete. Extracting and indexing frequency banks...".into(),
-        progress: 0.40,
-    });
-
-    let tx_clone = event_tx.clone();
     let meta_result = super::frequency::FreqDatabase::build_from_zip(
         &temp_zip_path,
         &target_db_path,
-        move |msg, fraction| {
-            let progress = 0.40 + 0.58 * fraction; // 40% to 98%
-            let _ = tx_clone.send(DictEvent::FreqSyncProgress {
-                message: msg.to_string(),
-                progress,
-            });
-        },
+        |msg, fraction| send(msg.to_string(), 0.40 + 0.58 * fraction),
     );
-
     let _ = std::fs::remove_file(&temp_zip_path);
-
     meta_result.map_err(|e| format!("Failed to index frequency dictionary: {e}"))
 }

@@ -74,7 +74,7 @@ impl Drop for SharedFrameInner {
 pub struct SharedFrameBytes(Arc<SharedFrameInner>);
 
 impl SharedFrameBytes {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn from_vec(data: Vec<u8>) -> Self {
         Self(Arc::new(SharedFrameInner {
             data,
@@ -105,7 +105,7 @@ impl SharedFrameBytes {
         }))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn strong_count(&self) -> usize {
         Arc::strong_count(&self.0)
     }
@@ -161,6 +161,25 @@ pub struct VideoFrame {
     pub at: i64,
     pub generation: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioChunkMeta {
+    format: AudioFormat,
+    at: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AlertMixState {
+    start_playhead: f64,
+    frame_offset: usize,
+    format: AudioFormat,
+}
+
 pub(crate) const AUDIO_SAMPLES: usize = 8192;
 pub(crate) const AUDIO_BLOCKS: usize = 256;
 pub(crate) struct AudioBlock {
@@ -181,52 +200,77 @@ pub(crate) struct AudioRoute {
     pub next_continuous: bool,
     pub format: Option<(u32, u16)>,
 }
-fn mix_alert_in_place(
-    dst: &mut [f32],
-    alert_samples: &[f32],
-    start_playhead: f64,
-    frame_offset: usize,
-    rate: u32,
-    channels: u16,
-) {
+
+#[derive(Default)]
+struct RouteChannel {
+    route: Mutex<Option<AudioRoute>>,
+    discontinuity: AtomicBool,
+}
+
+impl RouteChannel {
+    fn mark_discontinuity(&self) {
+        self.discontinuity.store(true, Ordering::Relaxed);
+    }
+
+    fn set(&self, route: Option<AudioRoute>) {
+        *self.route.lock().unwrap() = route;
+    }
+
+    fn is_connected(&self) -> bool {
+        self.route.lock().unwrap().is_some()
+    }
+
+    fn submit(&self, samples: &[f32], meta: AudioChunkMeta, alert_mix: Option<(&[f32], f64)>) {
+        let Ok(mut guard) = self.route.try_lock() else {
+            self.discontinuity.store(true, Ordering::Relaxed);
+            return;
+        };
+        let Some(route) = guard.as_mut() else {
+            return;
+        };
+        let discontinuous = self.discontinuity.swap(false, Ordering::Relaxed);
+        route.submit_samples(samples, meta, alert_mix, discontinuous);
+    }
+}
+
+fn sample_catmull_rom_stereo(alert_samples: &[f32], pos: f64) -> [f32; 2] {
     let src_frames = alert_samples.len() / 2;
-    let channels_usize = channels as usize;
-    if src_frames == 0 || rate == 0 || channels_usize == 0 {
+    let idx = pos.floor() as usize;
+    let frac = (pos - idx as f64) as f32;
+    let idx0 = idx.saturating_sub(1);
+    let idx1 = idx.min(src_frames - 1);
+    let idx2 = (idx + 1).min(src_frames - 1);
+    let idx3 = (idx + 2).min(src_frames - 1);
+    let mut out = [0.0f32; 2];
+    for (c, slot) in out.iter_mut().enumerate() {
+        let p0 = alert_samples[idx0 * 2 + c];
+        let p1 = alert_samples[idx1 * 2 + c];
+        let p2 = alert_samples[idx2 * 2 + c];
+        let p3 = alert_samples[idx3 * 2 + c];
+        let c0 = p1;
+        let c1 = 0.5 * (p2 - p0);
+        let c2 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+        let c3 = 0.5 * (p3 - p0) + 1.5 * (p1 - p2);
+        *slot = ((c3 * frac + c2) * frac + c1) * frac + c0;
+    }
+    out
+}
+
+fn mix_alert_in_place(dst: &mut [f32], alert_samples: &[f32], state: AlertMixState) {
+    let src_frames = alert_samples.len() / 2;
+    let channels_usize = state.format.channels as usize;
+    if src_frames == 0 || state.format.rate == 0 || channels_usize == 0 {
         return;
     }
     let frames = dst.len() / channels_usize;
-    let step = 48000.0 / rate as f64;
-
+    let step = 48000.0 / state.format.rate as f64;
     for k in 0..frames {
-        let pos = start_playhead + ((frame_offset + k) as f64) * step;
+        let pos = state.start_playhead + ((state.frame_offset + k) as f64) * step;
         if pos >= src_frames as f64 {
             break;
         }
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-
-        let idx0 = idx.saturating_sub(1);
-        let idx1 = idx.min(src_frames - 1);
-        let idx2 = (idx + 1).min(src_frames - 1);
-        let idx3 = (idx + 2).min(src_frames - 1);
-
-        // High-fidelity Catmull-Rom cubic interpolation per channel
-        let mut ch_samples = [0.0f32; 2];
-        for c in 0..2 {
-            let p0 = alert_samples[idx0 * 2 + c];
-            let p1 = alert_samples[idx1 * 2 + c];
-            let p2 = alert_samples[idx2 * 2 + c];
-            let p3 = alert_samples[idx3 * 2 + c];
-
-            let c0 = p1;
-            let c1 = 0.5 * (p2 - p0);
-            let c2 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
-            let c3 = 0.5 * (p3 - p0) + 1.5 * (p1 - p2);
-
-            ch_samples[c] = ((c3 * frac + c2) * frac + c1) * frac + c0;
-        }
-
-        if channels == 1 {
+        let ch_samples = sample_catmull_rom_stereo(alert_samples, pos);
+        if state.format.channels == 1 {
             let mono_mix = (ch_samples[0] + ch_samples[1]) * 0.5;
             dst[k] = (dst[k] + mono_mix).clamp(-1.0, 1.0);
         } else {
@@ -237,87 +281,221 @@ fn mix_alert_in_place(
     }
 }
 
-fn submit_to_route(
-    route_mutex: &Mutex<Option<AudioRoute>>,
-    discontinuity: &AtomicBool,
-    samples: &[f32],
-    rate: u32,
-    channels: u16,
-    at: i64,
-    alert_mix: Option<(&[f32], f64)>,
-) {
-    let Ok(mut route) = route_mutex.try_lock() else {
-        discontinuity.store(true, Ordering::Relaxed);
-        return;
-    };
-    let Some(route) = route.as_mut() else {
-        return;
-    };
-    if route.stop.load(Ordering::Relaxed) || channels == 0 || rate == 0 {
-        return;
+fn copy_and_mix_chunk(dst: &mut [f32], src: &[f32], alert: Option<(&[f32], AlertMixState)>) {
+    dst.copy_from_slice(src);
+    if let Some((alert_samples, state)) = alert {
+        mix_alert_in_place(dst, alert_samples, state);
     }
-    let channels_usize = channels as usize;
-    let frames = (rate as usize / 25)
-        .max(1)
-        .min(AUDIO_SAMPLES / channels_usize);
-    let chunk_len = frames * channels_usize;
-    if chunk_len == 0 {
-        return;
-    }
-    let changed = route
-        .format
-        .is_some_and(|format| format != (rate, channels));
-    route.format = Some((rate, channels));
-    if discontinuity.swap(false, Ordering::Relaxed) || changed {
-        if let Some(block) = route.partial.take() {
-            if route.ready.try_send(block).is_err() {
-                route.dropped.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PartialSliceStep {
+    chunk_len: usize,
+    offset: usize,
+    meta: AudioChunkMeta,
+}
+
+impl AudioRoute {
+    fn handle_format_or_discontinuity(&mut self, format: AudioFormat, discontinuous: bool) {
+        let pair = (format.rate, format.channels);
+        let changed = self.format.is_some_and(|prev| prev != pair);
+        self.format = Some(pair);
+        if !discontinuous && !changed {
+            return;
+        }
+        if let Some(block) = self.partial.take() {
+            if self.ready.try_send(block).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        route.next_continuous = false;
+        self.next_continuous = false;
     }
-    let mut offset = 0;
-    let len = samples.len() / channels_usize * channels_usize;
-    while offset < len {
-        if route.partial.is_none() {
-            let Ok(mut block) = route.free.try_recv() else {
-                route.dropped.fetch_add(1, Ordering::Relaxed);
-                route.next_continuous = false;
-                return;
+
+    fn ensure_partial_block(
+        &mut self,
+        meta: AudioChunkMeta,
+        offset: usize,
+    ) -> Option<&mut AudioBlock> {
+        if self.partial.is_none() {
+            let Ok(mut block) = self.free.try_recv() else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.next_continuous = false;
+                return None;
             };
             block.len = 0;
-            block.rate = rate;
-            block.channels = channels;
-            block.at = at + offset as i64 * 1_000_000 / (rate as i64 * channels as i64);
-            block.continuous = route.next_continuous;
-            route.partial = Some(block);
+            block.rate = meta.format.rate;
+            block.channels = meta.format.channels;
+            let sample_denom = meta.format.rate as i64 * meta.format.channels as i64;
+            block.at = meta.at + offset as i64 * 1_000_000 / sample_denom;
+            block.continuous = self.next_continuous;
+            self.partial = Some(block);
         }
-        let block = route.partial.as_mut().unwrap();
-        let count = (chunk_len - block.len).min(len - offset);
-        let dst_slice = &mut block.samples[block.len..block.len + count];
-        dst_slice.copy_from_slice(&samples[offset..offset + count]);
-        if let Some((alert_samples, start_playhead)) = alert_mix {
-            mix_alert_in_place(
-                dst_slice,
-                alert_samples,
-                start_playhead,
-                offset / channels_usize,
-                rate,
-                channels,
-            );
+        self.partial.as_mut()
+    }
+
+    fn send_full_partial(&mut self) -> bool {
+        let block = self.partial.take().unwrap();
+        self.next_continuous = true;
+        if self.ready.try_send(block).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.next_continuous = false;
+            return false;
         }
-        block.len += count;
-        offset += count;
-        if block.len == chunk_len {
-            let block = route.partial.take().unwrap();
-            route.next_continuous = true;
-            if route.ready.try_send(block).is_err() {
-                route.dropped.fetch_add(1, Ordering::Relaxed);
-                route.next_continuous = false;
+        true
+    }
+
+    fn submit_samples(
+        &mut self,
+        samples: &[f32],
+        meta: AudioChunkMeta,
+        alert_mix: Option<(&[f32], f64)>,
+        discontinuous: bool,
+    ) {
+        if self.stop.load(Ordering::Relaxed) || meta.format.channels == 0 || meta.format.rate == 0 {
+            return;
+        }
+        let ch = meta.format.channels as usize;
+        let chunk_len = (meta.format.rate as usize / 25)
+            .max(1)
+            .min(AUDIO_SAMPLES / ch)
+            * ch;
+        if chunk_len == 0 {
+            return;
+        }
+        self.handle_format_or_discontinuity(meta.format, discontinuous);
+        let len = samples.len() / ch * ch;
+        let mut offset = 0;
+        while offset < len {
+            let step = PartialSliceStep {
+                chunk_len,
+                offset,
+                meta,
+            };
+            let Some(written) = self.write_partial_slice(&samples[offset..len], step, alert_mix)
+            else {
                 return;
-            }
+            };
+            offset += written;
         }
     }
+
+    fn write_partial_slice(
+        &mut self,
+        remaining: &[f32],
+        step: PartialSliceStep,
+        alert_mix: Option<(&[f32], f64)>,
+    ) -> Option<usize> {
+        let block = self.ensure_partial_block(step.meta, step.offset)?;
+        let count = (step.chunk_len - block.len).min(remaining.len());
+        let dst = &mut block.samples[block.len..block.len + count];
+        let ch = step.meta.format.channels as usize;
+        let alert = alert_mix.map(|(samples, start_playhead)| {
+            (
+                samples,
+                AlertMixState {
+                    start_playhead,
+                    frame_offset: step.offset / ch,
+                    format: step.meta.format,
+                },
+            )
+        });
+        copy_and_mix_chunk(dst, &remaining[..count], alert);
+        block.len += count;
+        if block.len == step.chunk_len && !self.send_full_partial() {
+            return None;
+        }
+        Some(count)
+    }
+}
+
+struct ReactiveFilterState {
+    lp180: f32,
+    lp2400: f32,
+}
+
+struct ReactiveEnergy {
+    low: f32,
+    mid: f32,
+    high: f32,
+    left: f32,
+    right: f32,
+}
+
+fn perceptual_energy(v: f32) -> f32 {
+    let clamped = v.max(0.0);
+    if clamped <= 0.0001 {
+        0.0
+    } else {
+        clamped.powf(0.62)
+    }
+}
+
+fn compute_reactive_energy(
+    samples: &[f32],
+    format: AudioFormat,
+    state: &mut ReactiveFilterState,
+) -> Option<ReactiveEnergy> {
+    let ch = format.channels as usize;
+    let frames = samples.len() / ch;
+    if frames == 0 {
+        return None;
+    }
+    let dt = 1.0 / (format.rate.max(8000) as f32);
+    let a180 = dt / (1.0 / (std::f32::consts::TAU * 180.0) + dt);
+    let a2400 = dt / (1.0 / (std::f32::consts::TAU * 2400.0) + dt);
+    let (mut sq, mut peaks) = ([0.0f32; 5], [0.0f32; 3]);
+    for frame in samples.chunks_exact(ch) {
+        let l = frame[0].clamp(-2.0, 2.0);
+        let r = if ch >= 2 {
+            frame[1].clamp(-2.0, 2.0)
+        } else {
+            l
+        };
+        let mono = (l + r) * 0.5;
+        state.lp180 += a180 * (mono - state.lp180);
+        state.lp2400 += a2400 * (mono - state.lp2400);
+        let (low, mid, high) = (state.lp180, state.lp2400 - state.lp180, mono - state.lp2400);
+        sq[0] += low * low;
+        sq[1] += mid * mid;
+        sq[2] += high * high;
+        sq[3] += l * l;
+        sq[4] += r * r;
+        peaks[0] = peaks[0].max(low.abs());
+        peaks[1] = peaks[1].max(mid.abs());
+        peaks[2] = peaks[2].max(high.abs());
+    }
+    Some(scale_reactive_energy(sq, peaks, frames))
+}
+
+fn scale_reactive_energy(sq: [f32; 5], peaks: [f32; 3], frames: usize) -> ReactiveEnergy {
+    let inv_n = 1.0 / (frames as f32);
+    // Modern game audio typically sits around -24 dBFS to -12 dBFS (linear RMS 0.06..0.25).
+    // Combine RMS with peak response and a gentle perceptual curve (x^0.62) so normal
+    // gameplay audio drives the CRT reactive bands cleanly without requiring clipping levels.
+    let low_raw = ((sq[0] * inv_n).sqrt() * 2.40).max(peaks[0] * 1.15);
+    let mid_raw = ((sq[1] * inv_n).sqrt() * 2.85).max(peaks[1] * 1.25);
+    let high_raw = ((sq[2] * inv_n).sqrt() * 3.60).max(peaks[2] * 1.45);
+    ReactiveEnergy {
+        low: perceptual_energy(low_raw) * 1.25,
+        mid: perceptual_energy(mid_raw) * 1.25,
+        high: perceptual_energy(high_raw) * 1.30,
+        left: perceptual_energy((sq[3] * inv_n).sqrt() * 2.2),
+        right: perceptual_energy((sq[4] * inv_n).sqrt() * 2.2),
+    }
+}
+
+fn load_finite_f32(atom: &AtomicU32) -> f32 {
+    let v = f32::from_bits(atom.load(Ordering::Relaxed));
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn blend_reactive_atomic(atom: &AtomicU32, new_v: f32) {
+    let merged = new_v.max(load_finite_f32(atom) * 0.90).clamp(0.0, 4.0);
+    atom.store(merged.to_bits(), Ordering::Relaxed);
 }
 
 struct ActiveAlertAudio {
@@ -328,14 +506,10 @@ struct ActiveAlertAudio {
 /// ALSA capture and microphone capture threads submit audio through this tap.
 pub struct AudioTap {
     enabled: AtomicBool,
-    discontinuity: AtomicBool,
-    mic_discontinuity: AtomicBool,
-    route: Mutex<Option<AudioRoute>>,
-    mic_route: Mutex<Option<AudioRoute>>,
-    broadcast_discontinuity: AtomicBool,
-    broadcast_mic_discontinuity: AtomicBool,
-    broadcast_route: Mutex<Option<AudioRoute>>,
-    broadcast_mic_route: Mutex<Option<AudioRoute>>,
+    route: RouteChannel,
+    mic_route: RouteChannel,
+    broadcast_route: RouteChannel,
+    broadcast_mic_route: RouteChannel,
     broadcast_preroll_active: AtomicBool,
     pub filter: std::sync::RwLock<crate::replay::config::AudioFilterConfig>,
     game_volume: Arc<AtomicU32>,
@@ -357,14 +531,10 @@ impl Default for AudioTap {
     fn default() -> Self {
         Self {
             enabled: AtomicBool::new(false),
-            discontinuity: AtomicBool::new(false),
-            mic_discontinuity: AtomicBool::new(false),
-            route: Mutex::new(None),
-            mic_route: Mutex::new(None),
-            broadcast_discontinuity: AtomicBool::new(false),
-            broadcast_mic_discontinuity: AtomicBool::new(false),
-            broadcast_route: Mutex::new(None),
-            broadcast_mic_route: Mutex::new(None),
+            route: RouteChannel::default(),
+            mic_route: RouteChannel::default(),
+            broadcast_route: RouteChannel::default(),
+            broadcast_mic_route: RouteChannel::default(),
             broadcast_preroll_active: AtomicBool::new(false),
             filter: std::sync::RwLock::new(crate::replay::config::AudioFilterConfig::default()),
             game_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
@@ -395,108 +565,30 @@ impl AudioTap {
         self.reactive_listening.load(Ordering::Relaxed)
     }
     /// Lock-free 3-band + stereo energy observer for Audio-Reactive CRT Interference.
-    pub fn observe_reactive(&self, samples: &[f32], rate: u32, channels: u16) {
+    pub fn observe_reactive(&self, samples: &[f32], format: AudioFormat) {
         if !self.reactive_listening.load(Ordering::Relaxed)
             || samples.is_empty()
-            || rate == 0
-            || channels == 0
+            || format.rate == 0
+            || format.channels == 0
         {
             return;
         }
-        let ch = channels as usize;
-        let frames = samples.len() / ch;
-        if frames == 0 {
+        let mut state = ReactiveFilterState {
+            lp180: load_finite_f32(&self.reactive_lp180_bits),
+            lp2400: load_finite_f32(&self.reactive_lp2400_bits),
+        };
+        let Some(energy) = compute_reactive_energy(samples, format, &mut state) else {
             return;
-        }
-
-        let dt = 1.0 / (rate.max(8000) as f32);
-        let a180 = dt / (1.0 / (std::f32::consts::TAU * 180.0) + dt);
-        let a2400 = dt / (1.0 / (std::f32::consts::TAU * 2400.0) + dt);
-
-        let mut lp180 = f32::from_bits(self.reactive_lp180_bits.load(Ordering::Relaxed));
-        let mut lp2400 = f32::from_bits(self.reactive_lp2400_bits.load(Ordering::Relaxed));
-        if !lp180.is_finite() {
-            lp180 = 0.0;
-        }
-        if !lp2400.is_finite() {
-            lp2400 = 0.0;
-        }
-
-        let mut sum_low_sq = 0.0f32;
-        let mut sum_mid_sq = 0.0f32;
-        let mut sum_high_sq = 0.0f32;
-        let mut sum_l_sq = 0.0f32;
-        let mut sum_r_sq = 0.0f32;
-
-        let mut peak_low = 0.0f32;
-        let mut peak_mid = 0.0f32;
-        let mut peak_high = 0.0f32;
-
-        for frame in samples.chunks_exact(ch) {
-            let l = frame[0].clamp(-2.0, 2.0);
-            let r = if ch >= 2 {
-                frame[1].clamp(-2.0, 2.0)
-            } else {
-                l
-            };
-            let mono = (l + r) * 0.5;
-
-            lp180 += a180 * (mono - lp180);
-            lp2400 += a2400 * (mono - lp2400);
-
-            let low = lp180;
-            let mid = lp2400 - lp180;
-            let high = mono - lp2400;
-
-            sum_low_sq += low * low;
-            sum_mid_sq += mid * mid;
-            sum_high_sq += high * high;
-            sum_l_sq += l * l;
-            sum_r_sq += r * r;
-
-            peak_low = peak_low.max(low.abs());
-            peak_mid = peak_mid.max(mid.abs());
-            peak_high = peak_high.max(high.abs());
-        }
-
+        };
         self.reactive_lp180_bits
-            .store(lp180.to_bits(), Ordering::Relaxed);
+            .store(state.lp180.to_bits(), Ordering::Relaxed);
         self.reactive_lp2400_bits
-            .store(lp2400.to_bits(), Ordering::Relaxed);
-
-        let inv_n = 1.0 / (frames as f32);
-        // Modern game audio typically sits around -24 dBFS to -12 dBFS (linear RMS 0.06..0.25).
-        // Combine RMS with peak response and a gentle perceptual curve (x^0.62) so normal
-        // gameplay audio drives the CRT reactive bands cleanly without requiring clipping levels.
-        let perceptual = |v: f32| -> f32 {
-            let clamped = v.max(0.0);
-            if clamped <= 0.0001 {
-                0.0
-            } else {
-                clamped.powf(0.62)
-            }
-        };
-        let low_raw = ((sum_low_sq * inv_n).sqrt() * 2.40).max(peak_low * 1.15);
-        let mid_raw = ((sum_mid_sq * inv_n).sqrt() * 2.85).max(peak_mid * 1.25);
-        let high_raw = ((sum_high_sq * inv_n).sqrt() * 3.60).max(peak_high * 1.45);
-        let low_val = perceptual(low_raw) * 1.25;
-        let mid_val = perceptual(mid_raw) * 1.25;
-        let high_val = perceptual(high_raw) * 1.30;
-        let left_val = perceptual((sum_l_sq * inv_n).sqrt() * 2.2);
-        let right_val = perceptual((sum_r_sq * inv_n).sqrt() * 2.2);
-
-        let blend_in = |atom: &AtomicU32, new_v: f32| {
-            let prev = f32::from_bits(atom.load(Ordering::Relaxed));
-            let prev_clean = if prev.is_finite() { prev } else { 0.0 };
-            let merged = new_v.max(prev_clean * 0.90).clamp(0.0, 4.0);
-            atom.store(merged.to_bits(), Ordering::Relaxed);
-        };
-
-        blend_in(&self.reactive_low_bits, low_val);
-        blend_in(&self.reactive_mid_bits, mid_val);
-        blend_in(&self.reactive_high_bits, high_val);
-        blend_in(&self.reactive_left_bits, left_val);
-        blend_in(&self.reactive_right_bits, right_val);
+            .store(state.lp2400.to_bits(), Ordering::Relaxed);
+        blend_reactive_atomic(&self.reactive_low_bits, energy.low);
+        blend_reactive_atomic(&self.reactive_mid_bits, energy.mid);
+        blend_reactive_atomic(&self.reactive_high_bits, energy.high);
+        blend_reactive_atomic(&self.reactive_left_bits, energy.left);
+        blend_reactive_atomic(&self.reactive_right_bits, energy.right);
         self.reactive_last_us.store(now_us(), Ordering::Relaxed);
     }
 
@@ -507,12 +599,7 @@ impl AudioTap {
             return (0.0, 0.0, 0.0, 0.0, 0.0);
         }
         let read_and_decay = |atom: &AtomicU32| -> f32 {
-            let v = f32::from_bits(atom.load(Ordering::Relaxed));
-            let clean = if v.is_finite() {
-                v.clamp(0.0, 4.0)
-            } else {
-                0.0
-            };
+            let clean = load_finite_f32(atom).clamp(0.0, 4.0);
             atom.store((clean * 0.88).to_bits(), Ordering::Relaxed);
             clean
         };
@@ -537,14 +624,13 @@ impl AudioTap {
     }
     /// Called on ALSA restart/recovery, independently of whether replay is enabled.
     pub fn mark_discontinuity(&self) {
-        self.discontinuity.store(true, Ordering::Relaxed);
-        self.broadcast_discontinuity.store(true, Ordering::Relaxed);
+        self.route.mark_discontinuity();
+        self.broadcast_route.mark_discontinuity();
     }
     /// Called on microphone restart/recovery.
     pub fn mark_mic_discontinuity(&self) {
-        self.mic_discontinuity.store(true, Ordering::Relaxed);
-        self.broadcast_mic_discontinuity
-            .store(true, Ordering::Relaxed);
+        self.mic_route.mark_discontinuity();
+        self.broadcast_mic_route.mark_discontinuity();
     }
     /// Plays an alert chime into the stream broadcast and replay routes.
     ///
@@ -565,180 +651,138 @@ impl AudioTap {
         }
         let now = now_us();
         let last_submit = self.last_game_submit.load(Ordering::Relaxed);
-
         if last_submit > 0 && (now - last_submit) <= 150_000 {
-            // ALSA capture is actively running; queue samples to be resampled and mixed in submit()
             let mut guard = self.active_alert.lock().unwrap();
             *guard = Some(ActiveAlertAudio {
                 samples,
                 playhead_frames: 0.0,
             });
             self.has_active_alert.store(true, Ordering::Release);
-        } else {
-            {
-                let mut guard = self.active_alert.lock().unwrap();
-                *guard = None;
-                self.has_active_alert.store(false, Ordering::Release);
+            return;
+        }
+        self.clear_active_alert();
+        self.submit_alert_directly(&samples, now);
+    }
+
+    fn clear_active_alert(&self) {
+        *self.active_alert.lock().unwrap() = None;
+        self.has_active_alert.store(false, Ordering::Release);
+    }
+
+    fn submit_alert_directly(&self, samples: &[f32], start_at: i64) {
+        // ALSA capture is idle or not running; submit directly to broadcast and replay routes.
+        const CHUNK_SIZE: usize = 1920 * 2; // 40ms of 48 kHz stereo
+        let format = AudioFormat {
+            rate: 48000,
+            channels: 2,
+        };
+        let mut at = start_at;
+        for chunk in samples.chunks(CHUNK_SIZE) {
+            if !self.broadcast_preroll_active.load(Ordering::Relaxed) {
+                let meta = AudioChunkMeta { format, at };
+                self.route.submit(chunk, meta, None);
+                self.broadcast_route.submit(chunk, meta, None);
             }
-            // ALSA capture is idle or not running; submit directly to broadcast and replay routes
-            let chunk_size = 1920 * 2; // 40ms of 48 kHz stereo
-            let mut offset = 0;
-            let mut at = now;
-            while offset < samples.len() {
-                let end = (offset + chunk_size).min(samples.len());
-                let chunk = &samples[offset..end];
-                if !self.broadcast_preroll_active.load(Ordering::Relaxed) {
-                    submit_to_route(&self.route, &self.discontinuity, chunk, 48000, 2, at, None);
-                    submit_to_route(
-                        &self.broadcast_route,
-                        &self.broadcast_discontinuity,
-                        chunk,
-                        48000,
-                        2,
-                        at,
-                        None,
-                    );
-                }
-                at += (chunk.len() as i64 / 2) * 1_000_000 / 48000;
-                offset = end;
-            }
+            at += (chunk.len() as i64 / 2) * 1_000_000 / 48000;
         }
     }
-    pub fn submit(&self, samples: &[f32], rate: u32, channels: u16, at: i64) {
+
+    fn advance_active_alert(
+        &self,
+        sample_count: usize,
+        format: AudioFormat,
+    ) -> Option<(Arc<[f32]>, f64)> {
+        if !self.has_active_alert.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut alert_guard = self.active_alert.lock().unwrap();
+        let Some(active) = alert_guard.as_mut() else {
+            self.has_active_alert.store(false, Ordering::Release);
+            return None;
+        };
+        let src_frames = active.samples.len() / 2;
+        if src_frames == 0 || format.rate == 0 || format.channels == 0 {
+            *alert_guard = None;
+            self.has_active_alert.store(false, Ordering::Release);
+            return None;
+        }
+        let start_playhead = active.playhead_frames;
+        let frames = sample_count / format.channels as usize;
+        let next_playhead = start_playhead + (frames as f64) * (48000.0 / format.rate as f64);
+        let arc_samples = Arc::clone(&active.samples);
+        if next_playhead >= src_frames as f64 {
+            *alert_guard = None;
+            self.has_active_alert.store(false, Ordering::Release);
+        } else {
+            active.playhead_frames = next_playhead;
+        }
+        Some((arc_samples, start_playhead))
+    }
+
+    pub fn submit(&self, samples: &[f32], format: AudioFormat, at: i64) {
         self.last_game_submit.store(now_us(), Ordering::Relaxed);
         if !self.enabled.load(Ordering::Relaxed)
             || self.broadcast_preroll_active.load(Ordering::Relaxed)
         {
             return;
         }
-
-        let alert_mix: Option<(Arc<[f32]>, f64)> = if self.has_active_alert.load(Ordering::Acquire)
-        {
-            let mut alert_guard = self.active_alert.lock().unwrap();
-            if let Some(active) = alert_guard.as_mut() {
-                let src_frames = active.samples.len() / 2;
-                if src_frames == 0 || rate == 0 || channels == 0 {
-                    *alert_guard = None;
-                    self.has_active_alert.store(false, Ordering::Release);
-                    None
-                } else {
-                    let start_playhead = active.playhead_frames;
-                    let frames = samples.len() / channels as usize;
-                    let step = 48000.0 / rate as f64;
-                    let next_playhead = start_playhead + (frames as f64) * step;
-                    let arc_samples = Arc::clone(&active.samples);
-                    if next_playhead >= src_frames as f64 {
-                        *alert_guard = None;
-                        self.has_active_alert.store(false, Ordering::Release);
-                    } else {
-                        active.playhead_frames = next_playhead;
-                    }
-                    Some((arc_samples, start_playhead))
-                }
-            } else {
-                self.has_active_alert.store(false, Ordering::Release);
-                None
-            }
-        } else {
-            None
-        };
+        let alert_mix = self.advance_active_alert(samples.len(), format);
         let alert_slice = alert_mix.as_ref().map(|(s, p)| (s.as_ref(), *p));
-
-        submit_to_route(
-            &self.route,
-            &self.discontinuity,
-            samples,
-            rate,
-            channels,
-            at,
-            alert_slice,
-        );
-        submit_to_route(
-            &self.broadcast_route,
-            &self.broadcast_discontinuity,
-            samples,
-            rate,
-            channels,
-            at,
-            alert_slice,
-        );
+        let meta = AudioChunkMeta { format, at };
+        self.route.submit(samples, meta, alert_slice);
+        self.broadcast_route.submit(samples, meta, alert_slice);
     }
-    pub fn submit_mic(&self, samples: &[f32], rate: u32, channels: u16, at: i64) {
+
+    pub fn submit_mic(&self, samples: &[f32], format: AudioFormat, at: i64) {
         if !self.enabled.load(Ordering::Relaxed)
             || self.broadcast_preroll_active.load(Ordering::Relaxed)
         {
             return;
         }
-        submit_to_route(
-            &self.mic_route,
-            &self.mic_discontinuity,
-            samples,
-            rate,
-            channels,
-            at,
-            None,
-        );
-        submit_to_route(
-            &self.broadcast_mic_route,
-            &self.broadcast_mic_discontinuity,
-            samples,
-            rate,
-            channels,
-            at,
-            None,
-        );
+        let meta = AudioChunkMeta { format, at };
+        self.mic_route.submit(samples, meta, None);
+        self.broadcast_mic_route.submit(samples, meta, None);
     }
+
     /// Submits decoded pre-roll audio directly into the live broadcast route.
-    pub fn submit_preroll_audio(&self, samples: &[f32], rate: u32, channels: u16, at: i64) {
+    pub fn submit_preroll_audio(&self, samples: &[f32], format: AudioFormat, at: i64) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
-        submit_to_route(
-            &self.broadcast_route,
-            &self.broadcast_discontinuity,
-            samples,
-            rate,
-            channels,
-            at,
-            None,
-        );
+        self.broadcast_route
+            .submit(samples, AudioChunkMeta { format, at }, None);
     }
     pub fn set_broadcast_preroll_active(&self, active: bool) {
         self.broadcast_preroll_active
             .store(active, Ordering::SeqCst);
-        self.discontinuity.store(true, Ordering::Relaxed);
-        self.mic_discontinuity.store(true, Ordering::Relaxed);
-        self.broadcast_discontinuity.store(true, Ordering::Relaxed);
-        self.broadcast_mic_discontinuity
-            .store(true, Ordering::Relaxed);
+        self.route.mark_discontinuity();
+        self.mic_route.mark_discontinuity();
+        self.broadcast_route.mark_discontinuity();
+        self.broadcast_mic_route.mark_discontinuity();
     }
     pub fn is_broadcast_preroll_active(&self) -> bool {
         self.broadcast_preroll_active.load(Ordering::Relaxed)
     }
     fn disable(&self) {
-        *self.route.lock().unwrap() = None;
-        *self.mic_route.lock().unwrap() = None;
+        self.route.set(None);
+        self.mic_route.set(None);
         self.refresh_enabled();
     }
     pub(crate) fn register_broadcast_routes(&self, game: AudioRoute, mic: AudioRoute) {
-        *self.broadcast_route.lock().unwrap() = Some(game);
-        *self.broadcast_mic_route.lock().unwrap() = Some(mic);
+        self.broadcast_route.set(Some(game));
+        self.broadcast_mic_route.set(Some(mic));
         self.refresh_enabled();
     }
     pub fn unregister_broadcast_routes(&self) {
-        *self.broadcast_route.lock().unwrap() = None;
-        *self.broadcast_mic_route.lock().unwrap() = None;
+        self.broadcast_route.set(None);
+        self.broadcast_mic_route.set(None);
         self.refresh_enabled();
     }
     fn refresh_enabled(&self) {
-        let replay_on = self.route.lock().unwrap().is_some();
-        let broadcast_on = self.broadcast_route.lock().unwrap().is_some();
-        let any_on = replay_on || broadcast_on;
+        let any_on = self.route.is_connected() || self.broadcast_route.is_connected();
         self.enabled.store(any_on, Ordering::Release);
         if !any_on {
-            let mut guard = self.active_alert.lock().unwrap();
-            *guard = None;
-            self.has_active_alert.store(false, Ordering::Release);
+            self.clear_active_alert();
         }
     }
 }
@@ -861,6 +905,118 @@ pub struct Replay {
     last_notice: String,
     pub scrub_open_requested: bool,
 }
+fn build_shared_state(
+    clipboard: Arc<clipboard::Clipboard>,
+    game_volume: Arc<AtomicU32>,
+    available: usize,
+) -> Arc<Shared> {
+    Arc::new(Shared {
+        clipboard,
+        generation: AtomicU64::new(0),
+        stop: Arc::new(AtomicBool::new(false)),
+        audio_dropped: Arc::new(AtomicU64::new(0)),
+        video_dropped: Default::default(),
+        gpu_pending: Default::default(),
+        queue_slots: Default::default(),
+        queue_bytes: Default::default(),
+        staging_bytes: AtomicUsize::new(64 * 1024 * 1024),
+        captured_at: Default::default(),
+        processed_at: Default::default(),
+        status: Mutex::new(Status {
+            message: "Waiting for rendered video and audio…".into(),
+            available: Some(available),
+            ..Default::default()
+        }),
+        saving_bytes: Default::default(),
+        game_volume,
+        scrub_snapshot: Mutex::new(None),
+    })
+}
+
+fn allocate_audio_pool(shared: &Shared) -> anyhow::Result<(AudioRoute, worker::AudioChannelPair)> {
+    let (ready_tx, ready_rx) = bounded(AUDIO_BLOCKS);
+    let (free_tx, free_rx) = bounded(AUDIO_BLOCKS);
+    for _ in 0..AUDIO_BLOCKS {
+        free_tx.send(AudioBlock {
+            samples: Box::new([0.; AUDIO_SAMPLES]),
+            len: 0,
+            rate: 48000,
+            channels: 2,
+            at: 0,
+            continuous: false,
+        })?;
+    }
+    let route = AudioRoute {
+        ready: ready_tx,
+        free: free_rx,
+        stop: shared.stop.clone(),
+        dropped: shared.audio_dropped.clone(),
+        partial: None,
+        next_continuous: false,
+        format: None,
+    };
+    let pair = worker::AudioChannelPair {
+        ready: ready_rx,
+        free: free_tx,
+    };
+    Ok((route, pair))
+}
+
+fn spawn_worker_thread(
+    config: ReplayConfig,
+    channels: worker::WorkerChannels,
+    shared: Arc<Shared>,
+) -> anyhow::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("replay-encode".into())
+        .spawn(move || {
+            let worker_queue = channels.video.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker::run(config, channels, &shared)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Recording worker panicked")));
+            if let Err(e) = result {
+                shared.message(format!("Replay stopped: {e:#}"));
+            }
+            {
+                let mut status = shared.status.lock().unwrap();
+                status.seconds = 0.;
+                status.bytes = shared.saving_bytes.load(Ordering::Acquire);
+                status.overhead = 0;
+                status.surface = None;
+            }
+            shared.stop.store(true, Ordering::Release);
+            worker_queue.clear();
+        })
+        .map_err(Into::into)
+}
+
+fn spawn_trimmed_save_thread(
+    directory: String,
+    payload: encoder::ClipPayload,
+    duration: f64,
+    export_shared: Option<Arc<Shared>>,
+) -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .name("replay-trimmed-save".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker::save_file(&directory, payload)
+                    .map(|path| format!("Saved {duration:.1}s: {}", path.display()))
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Replay writer panicked")));
+            if let Some(shared) = export_shared {
+                let mut status = shared.status.lock().unwrap();
+                status.saving = false;
+                status.message = match result {
+                    Ok(message) => message,
+                    Err(e) => format!("Replay save failed: {e:#}"),
+                };
+            }
+        })?;
+    Ok(())
+}
+
 impl Replay {
     pub fn clipboard(&self) -> Arc<clipboard::Clipboard> {
         self.clipboard.clone()
@@ -875,7 +1031,7 @@ impl Replay {
         self.audio.set_game_volume(volume);
     }
 
-    pub fn enable(&mut self) -> anyhow::Result<()> {
+    fn check_enable_preconditions(&mut self) -> anyhow::Result<usize> {
         self.config.validate()?;
         anyhow::ensure!(self.runtime.is_none(), "Replay is already enabled");
         if let Some(old) = &self.retired {
@@ -891,103 +1047,29 @@ impl Replay {
             self.config.budget().saturating_add(config::SAFETY_RESERVE) < available,
             "Replay budget exceeds available RAM after the 512 MiB safety reserve"
         );
-        let shared = Arc::new(Shared {
-            clipboard: self.clipboard.clone(),
-            generation: AtomicU64::new(0),
-            stop: Arc::new(AtomicBool::new(false)),
-            audio_dropped: Arc::new(AtomicU64::new(0)),
-            video_dropped: Default::default(),
-            gpu_pending: Default::default(),
-            queue_slots: Default::default(),
-            queue_bytes: Default::default(),
-            staging_bytes: AtomicUsize::new(64 * 1024 * 1024),
-            captured_at: Default::default(),
-            processed_at: Default::default(),
-            status: Mutex::new(Status {
-                message: "Waiting for rendered video and audio…".into(),
-                available: Some(available),
-                ..Default::default()
-            }),
-            saving_bytes: Default::default(),
-            game_volume: self.audio.game_volume.clone(),
-            scrub_snapshot: Mutex::new(None),
-        });
+        Ok(available)
+    }
+
+    pub fn enable(&mut self) -> anyhow::Result<()> {
+        let available = self.check_enable_preconditions()?;
+        let shared = build_shared_state(
+            self.clipboard.clone(),
+            self.audio.game_volume.clone(),
+            available,
+        );
         let queue = Arc::new(queue::WorkQueue::new());
-        let worker_queue = queue.clone();
-        let (atx, arx) = bounded(AUDIO_BLOCKS);
-        let (free_tx, free_rx) = bounded(AUDIO_BLOCKS);
-        for _ in 0..AUDIO_BLOCKS {
-            free_tx.send(AudioBlock {
-                samples: Box::new([0.; AUDIO_SAMPLES]),
-                len: 0,
-                rate: 48000,
-                channels: 2,
-                at: 0,
-                continuous: false,
-            })?;
-        }
-        let (mic_atx, mic_arx) = bounded(AUDIO_BLOCKS);
-        let (mic_free_tx, mic_free_rx) = bounded(AUDIO_BLOCKS);
-        for _ in 0..AUDIO_BLOCKS {
-            mic_free_tx.send(AudioBlock {
-                samples: Box::new([0.; AUDIO_SAMPLES]),
-                len: 0,
-                rate: 48000,
-                channels: 2,
-                at: 0,
-                continuous: false,
-            })?;
-        }
+        let (game_route, game_audio) = allocate_audio_pool(&shared)?;
+        let (mic_route, mic_audio) = allocate_audio_pool(&shared)?;
         let (save, saves) = bounded(1);
-        let config = self.config.clone();
-        let worker_shared = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("replay-encode".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker::run(
-                        config,
-                        &worker_queue,
-                        arx,
-                        free_tx,
-                        mic_arx,
-                        mic_free_tx,
-                        saves,
-                        &worker_shared,
-                    )
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Recording worker panicked")));
-                if let Err(e) = result {
-                    worker_shared.message(format!("Replay stopped: {e:#}"));
-                }
-                {
-                    let mut status = worker_shared.status.lock().unwrap();
-                    status.seconds = 0.;
-                    status.bytes = worker_shared.saving_bytes.load(Ordering::Acquire);
-                    status.overhead = 0;
-                    status.surface = None;
-                }
-                worker_shared.stop.store(true, Ordering::Release);
-                worker_queue.clear();
-            })?;
-        *self.audio.route.lock().unwrap() = Some(AudioRoute {
-            ready: atx,
-            free: free_rx,
-            stop: shared.stop.clone(),
-            dropped: shared.audio_dropped.clone(),
-            partial: None,
-            next_continuous: false,
-            format: None,
-        });
-        *self.audio.mic_route.lock().unwrap() = Some(AudioRoute {
-            ready: mic_atx,
-            free: mic_free_rx,
-            stop: shared.stop.clone(),
-            dropped: shared.audio_dropped.clone(),
-            partial: None,
-            next_continuous: false,
-            format: None,
-        });
+        let channels = worker::WorkerChannels {
+            video: queue.clone(),
+            game_audio,
+            mic_audio,
+            saves,
+        };
+        let thread = spawn_worker_thread(self.config.clone(), channels, shared.clone())?;
+        self.audio.route.set(Some(game_route));
+        self.audio.mic_route.set(Some(mic_route));
         self.audio.refresh_enabled();
         self.available_before = Some(available);
         self.available_now = Some(available);
@@ -1051,10 +1133,14 @@ impl Replay {
         start_secs: f64,
         end_secs: f64,
     ) -> anyhow::Result<()> {
-        let trimmed =
-            ring::trim_packets(&snapshot.packets, start_secs, end_secs).ok_or_else(|| {
-                anyhow::anyhow!("Not enough decodable video and audio in selected range")
-            })?;
+        let trimmed = ring::trim_packets(
+            &snapshot.packets,
+            ring::TrimRange {
+                start_secs,
+                end_secs,
+            },
+        )
+        .ok_or_else(|| anyhow::anyhow!("Not enough decodable video and audio in selected range"))?;
         let duration =
             (trimmed.iter().map(|p| p.end).max().unwrap() - trimmed[0].start) as f64 / 1e6;
         let directory = if self.config.directory.trim().is_empty() {
@@ -1062,8 +1148,11 @@ impl Replay {
         } else {
             self.config.directory.clone()
         };
-        let video = snapshot.video;
-        let audio = snapshot.audio;
+        let payload = encoder::ClipPayload {
+            video: snapshot.video,
+            audio: snapshot.audio,
+            packets: trimmed,
+        };
         let export_shared = self.runtime.as_ref().map(|r| r.shared.clone());
         if let Some(ref shared) = export_shared {
             let mut status = shared.status.lock().unwrap();
@@ -1071,24 +1160,7 @@ impl Replay {
             status.message = "Saving trimmed replay clip…".into();
             self.last_notice = status.message.clone();
         }
-        std::thread::Builder::new()
-            .name("replay-trimmed-save".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker::save_file(&directory, video, audio, trimmed)
-                        .map(|path| format!("Saved {duration:.1}s: {}", path.display()))
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Replay writer panicked")));
-                if let Some(shared) = export_shared {
-                    let mut status = shared.status.lock().unwrap();
-                    status.saving = false;
-                    status.message = match result {
-                        Ok(message) => message,
-                        Err(e) => format!("Replay save failed: {e:#}"),
-                    };
-                }
-            })?;
-        Ok(())
+        spawn_trimmed_save_thread(directory, payload, duration, export_shared)
     }
     fn request_export(&mut self, seconds: u32, destination: Destination) -> anyhow::Result<()> {
         let runtime = self
@@ -1185,21 +1257,25 @@ impl Replay {
             return;
         }
         if let Some(destination) = clipboard_shortcut(ctx) {
-            let (seconds, prefix) = match destination {
-                Destination::AudioClipboard => (AUDIO_CLIP_SECONDS, "Audio copy failed"),
-                _ => (VIDEO_CLIP_SECONDS, "Replay copy failed"),
-            };
-            if let Err(error) = self.request_export(seconds, destination) {
-                let message = format!("{prefix}: {error}");
-                self.last_status.message = message.clone();
-                if let Some(runtime) = &self.runtime {
-                    runtime.shared.message(message);
-                }
-            }
+            self.trigger_clipboard_shortcut(destination);
         }
-        if ctx.input_mut(|i| i.consume_key(eframe::egui::Modifiers::NONE, eframe::egui::Key::F5)) {
-            if self.status().seconds >= MIN_SCRUB_DURATION_SECS {
-                self.scrub_open_requested = true;
+        let pressed_f5 =
+            ctx.input_mut(|i| i.consume_key(eframe::egui::Modifiers::NONE, eframe::egui::Key::F5));
+        if pressed_f5 && self.status().seconds >= MIN_SCRUB_DURATION_SECS {
+            self.scrub_open_requested = true;
+        }
+    }
+
+    fn trigger_clipboard_shortcut(&mut self, destination: Destination) {
+        let (seconds, prefix) = match destination {
+            Destination::AudioClipboard => (AUDIO_CLIP_SECONDS, "Audio copy failed"),
+            _ => (VIDEO_CLIP_SECONDS, "Replay copy failed"),
+        };
+        if let Err(error) = self.request_export(seconds, destination) {
+            let message = format!("{prefix}: {error}");
+            self.last_status.message = message.clone();
+            if let Some(runtime) = &self.runtime {
+                runtime.shared.message(message);
             }
         }
     }
@@ -1218,10 +1294,30 @@ const VIDEO_CLIP_SECONDS: u32 = 15;
 /// Length of the Ctrl+Shift+C audio-only clip.
 const AUDIO_CLIP_SECONDS: u32 = 7;
 
+fn classify_clipboard_event(event: &eframe::egui::Event, held_shift: bool) -> Option<Destination> {
+    use eframe::egui::{Event, Key};
+    let audio = match event {
+        Event::Copy => held_shift,
+        Event::Key {
+            key: Key::C,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd => modifiers.shift,
+        _ => return None,
+    };
+    Some(if audio {
+        Destination::AudioClipboard
+    } else {
+        Destination::Clipboard
+    })
+}
+
 // egui-winit translates both Ctrl+C and Ctrl+Shift+C to Event::Copy rather than
 // a C key event; the held Shift modifier selects the audio-only export.
 fn clipboard_shortcut(ctx: &eframe::egui::Context) -> Option<Destination> {
-    use eframe::egui::{Event, Key, ViewportId};
+    use eframe::egui::ViewportId;
     if ctx.viewport_id() != ViewportId::ROOT || ctx.wants_keyboard_input() {
         return None;
     }
@@ -1232,26 +1328,7 @@ fn clipboard_shortcut(ctx: &eframe::egui::Context) -> Option<Destination> {
         let held_shift = input.modifiers.shift;
         let mut found = None;
         input.events.retain(|event| {
-            let destination = match event {
-                Event::Copy => Some(held_shift),
-                Event::Key {
-                    key: Key::C,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } if modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd => {
-                    Some(modifiers.shift)
-                }
-                _ => None,
-            }
-            .map(|audio| {
-                if audio {
-                    Destination::AudioClipboard
-                } else {
-                    Destination::Clipboard
-                }
-            });
+            let destination = classify_clipboard_event(event, held_shift);
             if destination.is_some() {
                 found = found.or(destination);
             }
@@ -1337,6 +1414,11 @@ mod tests {
         };
         let _ = ctx.run(input, |ctx| assert!(clipboard_shortcut(ctx).is_none()));
     }
+    const STEREO_48K: AudioFormat = AudioFormat {
+        rate: 48000,
+        channels: 2,
+    };
+
     pub(super) fn test_tap(
         capacity: usize,
     ) -> (
@@ -1360,7 +1442,7 @@ mod tests {
             .unwrap();
         }
         let dropped = Arc::new(AtomicU64::new(0));
-        *tap.route.lock().unwrap() = Some(AudioRoute {
+        tap.route.set(Some(AudioRoute {
             ready: tx,
             free: available,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1368,7 +1450,7 @@ mod tests {
             partial: None,
             next_continuous: false,
             format: None,
-        });
+        }));
         tap.enabled.store(true, Ordering::Relaxed);
         (tap, rx, free, dropped)
     }
@@ -1379,7 +1461,7 @@ mod tests {
         for read in 0..1000 {
             // ALSA can return short reads. A 100ms video encode must not lose
             // audio merely because each 1ms read occupies a separate pool slot.
-            tap.submit(&[0.5; 96], 48000, 2, read * 1000);
+            tap.submit(&[0.5; 96], STEREO_48K, read * 1000);
             if read % 100 == 99 {
                 while let Ok(block) = rx.try_recv() {
                     received += block.len;
@@ -1394,32 +1476,32 @@ mod tests {
     #[test]
     fn real_audio_loss_and_capture_restart_break_continuity() {
         let (tap, rx, free, dropped) = test_tap(1);
-        tap.submit(&[0.5; 3840], 48000, 2, 0);
-        tap.submit(&[0.5; 96], 48000, 2, 40_000); // Pool full: actual 1ms loss.
+        tap.submit(&[0.5; 3840], STEREO_48K, 0);
+        tap.submit(&[0.5; 96], STEREO_48K, 40_000); // Pool full: actual 1ms loss.
         let first = rx.try_recv().unwrap();
         assert!(!first.continuous);
         free.send(first).unwrap();
-        tap.submit(&[0.5; 3840], 48000, 2, 41_000);
+        tap.submit(&[0.5; 3840], STEREO_48K, 41_000);
         let recovered = rx.try_recv().unwrap();
         assert!(!recovered.continuous);
         assert_eq!(recovered.at, 41_000);
         free.send(recovered).unwrap();
-        tap.submit(&[0.5; 3840], 48000, 2, 81_000);
+        tap.submit(&[0.5; 3840], STEREO_48K, 81_000);
         let continuous = rx.try_recv().unwrap();
         assert!(continuous.continuous);
         free.send(continuous).unwrap();
         tap.mark_discontinuity();
-        tap.submit(&[0.5; 3840], 48000, 2, 1_000_000);
+        tap.submit(&[0.5; 3840], STEREO_48K, 1_000_000);
         assert!(!rx.try_recv().unwrap().continuous);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
     }
     #[test]
     fn capture_restart_flushes_partial_audio_before_reanchoring() {
         let (tap, rx, _, dropped) = test_tap(2);
-        tap.submit(&[0.25; 96], 48000, 2, 0);
+        tap.submit(&[0.25; 96], STEREO_48K, 0);
         assert!(rx.is_empty());
         tap.mark_discontinuity();
-        tap.submit(&[0.75; 3840], 48000, 2, 100_000);
+        tap.submit(&[0.75; 3840], STEREO_48K, 100_000);
         let before = rx.try_recv().unwrap();
         let after = rx.try_recv().unwrap();
         assert_eq!(before.len, 96);
@@ -1432,17 +1514,17 @@ mod tests {
     #[test]
     fn disabled_tap_and_contended_tap_never_wait() {
         let tap = AudioTap::default();
-        let held = tap.route.lock().unwrap();
-        tap.submit(&[0.; 10], 48000, 2, 0);
+        let held = tap.route.route.lock().unwrap();
+        tap.submit(&[0.; 10], STEREO_48K, 0);
         tap.enabled.store(true, Ordering::Relaxed);
-        tap.submit(&[0.; 10], 48000, 2, 0);
+        tap.submit(&[0.; 10], STEREO_48K, 0);
         drop(held);
     }
     #[test]
     fn full_audio_pool_drops_recording_without_affecting_playback() {
         let (tap, rx, _, dropped) = test_tap(1);
-        tap.submit(&[0.5; 3840], 48000, 2, 1000);
-        tap.submit(&[0.6; 3840], 48000, 2, 41000);
+        tap.submit(&[0.5; 3840], STEREO_48K, 1000);
+        tap.submit(&[0.6; 3840], STEREO_48K, 41000);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         let block = rx.try_recv().unwrap();
         assert_eq!(block.at, 1000);
@@ -1487,7 +1569,7 @@ mod tests {
     fn test_audio_tap_play_alert_active_mixes_samples() {
         let (tap, rx, free, _) = test_tap(4);
         // Simulate active ALSA submission
-        tap.submit(&[0.2f32; 3840], 48000, 2, now_us());
+        tap.submit(&[0.2f32; 3840], STEREO_48K, now_us());
         let _ = rx.try_recv();
 
         // Queue alert while actively flowing
@@ -1495,7 +1577,7 @@ mod tests {
         tap.play_alert(&chime);
 
         // Next submit should mix incoming game audio (0.2) + chime (0.3) = 0.5
-        tap.submit(&[0.2f32; 3840], 48000, 2, now_us());
+        tap.submit(&[0.2f32; 3840], STEREO_48K, now_us());
         let mixed = rx.try_recv().expect("Should receive mixed block");
         assert_eq!(mixed.len, 3840);
         assert!((mixed.samples[0] - 0.5).abs() < 1e-4);
@@ -1505,8 +1587,12 @@ mod tests {
     #[test]
     fn test_audio_tap_play_alert_active_mixes_44100_preserving_pitch_and_timing() {
         let (tap, rx, free, _) = test_tap(4);
+        let format_44k = AudioFormat {
+            rate: 44100,
+            channels: 2,
+        };
         // Simulate active 44.1 kHz ALSA capture
-        tap.submit(&[0.1f32; 3528], 44100, 2, now_us());
+        tap.submit(&[0.1f32; 3528], format_44k, now_us());
         let _ = rx.try_recv();
 
         // 48 kHz stereo constant chime (0.4)
@@ -1514,7 +1600,7 @@ mod tests {
         tap.play_alert(&chime);
 
         // Submit next 44.1 kHz block: should resample and mix 0.1 + 0.4 = 0.5
-        tap.submit(&[0.1f32; 3528], 44100, 2, now_us());
+        tap.submit(&[0.1f32; 3528], format_44k, now_us());
         let mixed = rx.try_recv().expect("Should receive mixed block at 44100");
         assert_eq!(mixed.rate, 44100);
         assert_eq!(mixed.channels, 2);
@@ -1525,8 +1611,12 @@ mod tests {
     #[test]
     fn test_audio_tap_play_alert_mono_downmix() {
         let (tap, rx, free, _) = test_tap(4);
+        let mono_48k = AudioFormat {
+            rate: 48000,
+            channels: 1,
+        };
         // Simulate active mono capture
-        tap.submit(&[0.1f32; 1920], 48000, 1, now_us());
+        tap.submit(&[0.1f32; 1920], mono_48k, now_us());
         let _ = rx.try_recv();
 
         // Stereo chime: L=0.6, R=0.2 -> Mono average = 0.4
@@ -1537,7 +1627,7 @@ mod tests {
         }
         tap.play_alert(&chime);
 
-        tap.submit(&[0.1f32; 1920], 48000, 1, now_us());
+        tap.submit(&[0.1f32; 1920], mono_48k, now_us());
         let mixed = rx.try_recv().expect("Should receive mixed mono block");
         assert_eq!(mixed.rate, 48000);
         assert_eq!(mixed.channels, 1);
@@ -1552,7 +1642,7 @@ mod tests {
         assert!(!tap.has_active_alert.load(Ordering::Acquire));
 
         // Simulate active 48 kHz stereo game audio
-        tap.submit(&[0.15f32; 3840], 48000, 2, now_us());
+        tap.submit(&[0.15f32; 3840], STEREO_48K, now_us());
         free.send(rx.try_recv().unwrap()).unwrap();
 
         // Install a 2-block (7680 samples = 3840 frames) shared Arc<[f32]> alert
@@ -1561,14 +1651,14 @@ mod tests {
         assert!(tap.has_active_alert.load(Ordering::Acquire));
 
         // First block consumes half the alert; has_active_alert remains true
-        tap.submit(&[0.15f32; 3840], 48000, 2, now_us());
+        tap.submit(&[0.15f32; 3840], STEREO_48K, now_us());
         assert!(tap.has_active_alert.load(Ordering::Acquire));
         let first = rx.try_recv().unwrap();
         assert!((first.samples[0] - 0.40).abs() < 1e-4);
         free.send(first).unwrap();
 
         // Second block finishes the alert and clears has_active_alert
-        tap.submit(&[0.15f32; 3840], 48000, 2, now_us());
+        tap.submit(&[0.15f32; 3840], STEREO_48K, now_us());
         assert!(!tap.has_active_alert.load(Ordering::Acquire));
         assert!(tap.active_alert.lock().unwrap().is_none());
         let second = rx.try_recv().unwrap();
@@ -1576,7 +1666,7 @@ mod tests {
         free.send(second).unwrap();
 
         // Subsequent submits take the lock-free fast-path with pure game audio
-        tap.submit(&[0.15f32; 3840], 48000, 2, now_us());
+        tap.submit(&[0.15f32; 3840], STEREO_48K, now_us());
         let third = rx.try_recv().unwrap();
         assert!((third.samples[0] - 0.15).abs() < 1e-4);
         free.send(third).unwrap();
@@ -1599,7 +1689,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        *tap.mic_route.lock().unwrap() = Some(AudioRoute {
+        tap.mic_route.set(Some(AudioRoute {
             ready: mic_tx,
             free: mic_free_rx,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1607,18 +1697,18 @@ mod tests {
             partial: None,
             next_continuous: false,
             format: None,
-        });
+        }));
 
         // Baseline active submission establishes continuous streams.
-        tap.submit(&[0.2f32; 3840], 48000, 2, 100_000);
-        tap.submit_mic(&[0.3f32; 3840], 48000, 2, 100_000);
+        tap.submit(&[0.2f32; 3840], STEREO_48K, 100_000);
+        tap.submit_mic(&[0.3f32; 3840], STEREO_48K, 100_000);
         free.send(rx.try_recv().unwrap()).unwrap();
         mic_free_tx.send(mic_rx.try_recv().unwrap()).unwrap();
 
         // While pre-roll/outro is active, replay game and mic audio must be paused.
         tap.set_broadcast_preroll_active(true);
-        tap.submit(&[0.5f32; 3840], 48000, 2, 140_000);
-        tap.submit_mic(&[0.6f32; 3840], 48000, 2, 140_000);
+        tap.submit(&[0.5f32; 3840], STEREO_48K, 140_000);
+        tap.submit_mic(&[0.6f32; 3840], STEREO_48K, 140_000);
         assert!(
             rx.try_recv().is_err(),
             "Replay game audio must pause during pre-roll/outro"
@@ -1630,8 +1720,8 @@ mod tests {
 
         // Resuming after pre-roll/outro delivers audio marked discontinuous so AudioClock re-anchors.
         tap.set_broadcast_preroll_active(false);
-        tap.submit(&[0.7f32; 3840], 48000, 2, 60_000_000);
-        tap.submit_mic(&[0.8f32; 3840], 48000, 2, 60_000_000);
+        tap.submit(&[0.7f32; 3840], STEREO_48K, 60_000_000);
+        tap.submit_mic(&[0.8f32; 3840], STEREO_48K, 60_000_000);
         let game = rx
             .try_recv()
             .expect("Replay game audio must resume after roll");

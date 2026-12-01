@@ -29,6 +29,18 @@ struct Published {
     // X11 serves the selection while this connection remains alive.
     backend: Option<arboard::Clipboard>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveRequest {
+    pub limit: usize,
+    pub budget: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTemplate {
+    pub prefix: String,
+    pub suffix: String,
+}
+
 pub struct Reservation {
     owner: Arc<AtomicUsize>,
     pub limit: usize,
@@ -44,21 +56,22 @@ impl Clipboard {
         self.bytes.load(Ordering::Acquire)
     }
 
-    pub fn reserve(self: &Arc<Self>, limit: usize, budget: usize) -> Result<Reservation> {
+    pub fn reserve(self: &Arc<Self>, request: ReserveRequest) -> Result<Reservation> {
         ensure!(
-            limit <= MAX_CLIP_BYTES,
+            request.limit <= MAX_CLIP_BYTES,
             "Clipboard clip exceeds 256 MiB; lower the replay bitrate"
         );
         self.bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-            old.checked_add(limit).filter(|total| *total <= budget)
+            old.checked_add(request.limit)
+                .filter(|total| *total <= request.budget)
         }).map_err(|_| anyhow::anyhow!("Not enough replay RAM for the clipboard clip; increase the RAM budget or lower the bitrate"))?;
         Ok(Reservation {
             owner: self.bytes.clone(),
-            limit,
+            limit: request.limit,
         })
     }
 
-    pub fn file_with_prefix(&self, prefix: &str, suffix: &str) -> Result<tempfile::NamedTempFile> {
+    pub fn file_with_prefix(&self, template: &FileTemplate) -> Result<tempfile::NamedTempFile> {
         let mut state = self.state.lock().unwrap();
         ensure!(!state.closed, "Clipboard export cancelled during shutdown");
         // Never fall back to a disk-backed TMPDIR or the recording directory.
@@ -71,15 +84,18 @@ impl Clipboard {
             );
         }
         let file = tempfile::Builder::new()
-            .prefix(prefix)
-            .suffix(suffix)
+            .prefix(&template.prefix)
+            .suffix(&template.suffix)
             .tempfile_in(state.directory.as_ref().unwrap().path())?;
         require_ram_filesystem(file.as_file())?;
         Ok(file)
     }
 
     pub fn file(&self, suffix: &str) -> Result<tempfile::NamedTempFile> {
-        self.file_with_prefix("replay-", suffix)
+        self.file_with_prefix(&FileTemplate {
+            prefix: "replay-".into(),
+            suffix: suffix.into(),
+        })
     }
 
     pub fn publish(
@@ -100,13 +116,8 @@ impl Clipboard {
         })
     }
 
-    pub fn publish_bytes(
-        self: &Arc<Self>,
-        prefix: &str,
-        suffix: &str,
-        bytes: &[u8],
-    ) -> Result<usize> {
-        self.publish_bytes_with(prefix, suffix, bytes, |path| {
+    pub fn publish_bytes(self: &Arc<Self>, template: &FileTemplate, bytes: &[u8]) -> Result<usize> {
+        self.publish_bytes_with(template, bytes, |path| {
             let mut backend =
                 arboard::Clipboard::new().context("Cannot connect to the Linux clipboard")?;
             backend
@@ -120,13 +131,15 @@ impl Clipboard {
 
     pub fn publish_bytes_with(
         self: &Arc<Self>,
-        prefix: &str,
-        suffix: &str,
+        template: &FileTemplate,
         bytes: &[u8],
         offer: impl FnOnce(&std::path::Path) -> Result<Option<arboard::Clipboard>>,
     ) -> Result<usize> {
-        let reservation = self.reserve(bytes.len(), usize::MAX)?;
-        let mut file = self.file_with_prefix(prefix, suffix)?;
+        let reservation = self.reserve(ReserveRequest {
+            limit: bytes.len(),
+            budget: usize::MAX,
+        })?;
+        let mut file = self.file_with_prefix(template)?;
         file.write_all(bytes)?;
         file.flush()?;
         self.publish_with(file, reservation, offer)
@@ -259,10 +272,30 @@ mod tests {
     #[test]
     fn reservations_release_on_failure_and_enforce_combined_budget() {
         let clipboard = Arc::new(Clipboard::default());
-        let first = clipboard.reserve(100, 200).unwrap();
-        assert!(clipboard.reserve(101, 200).is_err());
-        assert!(clipboard.reserve(MAX_CLIP_BYTES + 1, usize::MAX).is_err());
-        let second = clipboard.reserve(100, 200).unwrap();
+        let first = clipboard
+            .reserve(ReserveRequest {
+                limit: 100,
+                budget: 200,
+            })
+            .unwrap();
+        assert!(clipboard
+            .reserve(ReserveRequest {
+                limit: 101,
+                budget: 200
+            })
+            .is_err());
+        assert!(clipboard
+            .reserve(ReserveRequest {
+                limit: MAX_CLIP_BYTES + 1,
+                budget: usize::MAX,
+            })
+            .is_err());
+        let second = clipboard
+            .reserve(ReserveRequest {
+                limit: 100,
+                budget: 200,
+            })
+            .unwrap();
         assert_eq!(clipboard.bytes(), 200);
         drop(first);
         drop(second);
@@ -279,7 +312,16 @@ mod tests {
         first.write_all(b"clip").unwrap();
         let original = first.path().to_owned();
         clipboard
-            .publish_with(first, clipboard.reserve(8, 12).unwrap(), |_| Ok(None))
+            .publish_with(
+                first,
+                clipboard
+                    .reserve(ReserveRequest {
+                        limit: 8,
+                        budget: 12,
+                    })
+                    .unwrap(),
+                |_| Ok(None),
+            )
             .unwrap();
         assert_eq!(clipboard.bytes(), 4);
         let mut failed = clipboard.file(".mp4").unwrap();
@@ -288,7 +330,12 @@ mod tests {
         assert!(clipboard
             .publish_with(
                 failed,
-                clipboard.reserve(8, 12).unwrap(),
+                clipboard
+                    .reserve(ReserveRequest {
+                        limit: 8,
+                        budget: 12,
+                    })
+                    .unwrap(),
                 |_| anyhow::bail!("no clipboard")
             )
             .is_err());
@@ -299,7 +346,16 @@ mod tests {
         second.write_all(b"clip2").unwrap();
         let replacement = second.path().to_owned();
         clipboard
-            .publish_with(second, clipboard.reserve(8, 12).unwrap(), |_| Ok(None))
+            .publish_with(
+                second,
+                clipboard
+                    .reserve(ReserveRequest {
+                        limit: 8,
+                        budget: 12,
+                    })
+                    .unwrap(),
+                |_| Ok(None),
+            )
             .unwrap();
         assert!(!original.exists());
         assert!(replacement.exists());
@@ -307,10 +363,19 @@ mod tests {
         let mut racing = clipboard.file(".mp4").unwrap();
         racing.write_all(b"late").unwrap();
         assert!(clipboard
-            .publish_with(racing, clipboard.reserve(7, 12).unwrap(), |_| {
-                clipboard.close();
-                Ok(None)
-            })
+            .publish_with(
+                racing,
+                clipboard
+                    .reserve(ReserveRequest {
+                        limit: 7,
+                        budget: 12,
+                    })
+                    .unwrap(),
+                |_| {
+                    clipboard.close();
+                    Ok(None)
+                }
+            )
             .is_err());
         assert!(!replacement.exists());
         assert_eq!(clipboard.bytes(), 0);
@@ -354,16 +419,18 @@ mod tests {
             return;
         }
         let clipboard = Arc::new(Clipboard::default());
+        let template = FileTemplate {
+            prefix: "screenshot-".into(),
+            suffix: ".jpg".into(),
+        };
         let size1 = clipboard
-            .publish_bytes_with("screenshot-", ".jpg", b"first-image-data", |_| Ok(None))
+            .publish_bytes_with(&template, b"first-image-data", |_| Ok(None))
             .unwrap();
         assert_eq!(size1, 16);
         assert_eq!(clipboard.bytes(), 16);
 
         let size2 = clipboard
-            .publish_bytes_with("screenshot-", ".jpg", b"second-image-bytes-longer", |_| {
-                Ok(None)
-            })
+            .publish_bytes_with(&template, b"second-image-bytes-longer", |_| Ok(None))
             .unwrap();
         assert_eq!(size2, 25);
         assert_eq!(clipboard.bytes(), 25);

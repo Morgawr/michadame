@@ -146,66 +146,91 @@ fn plane_tight_row_bytes(frame: &ffmpeg_next::frame::Video, plane: usize) -> Res
     }
 }
 
-pub(crate) fn copy_frame_tightly(frame: &ffmpeg_next::frame::Video) -> Result<Vec<u8>> {
-    let planes = frame.planes();
-    let mut total_bytes = 0usize;
-    for plane in 0..planes {
+struct StridedPlaneLayout {
+    plane: usize,
+    row_bytes: usize,
+    row_count: usize,
+    stride: usize,
+}
+
+fn frame_tight_byte_len(frame: &ffmpeg_next::frame::Video) -> Result<usize> {
+    (0..frame.planes()).try_fold(0usize, |acc, plane| {
         let row_bytes = plane_tight_row_bytes(frame, plane)?;
         let row_count = frame.plane_height(plane) as usize;
-        total_bytes += row_bytes * row_count;
-    }
+        Ok(acc + row_bytes * row_count)
+    })
+}
 
+fn copy_strided_rows(src: &[u8], dst: &mut [u8], layout: StridedPlaneLayout) -> Result<()> {
+    for row in 0..layout.row_count {
+        let start = row * layout.stride;
+        let end = start + layout.row_bytes;
+        let row_data = src.get(start..end).ok_or_else(|| {
+            anyhow!(
+                "Plane {} row {} is out of bounds: {}..{} of {}",
+                layout.plane,
+                row,
+                start,
+                end,
+                src.len()
+            )
+        })?;
+        let dst_start = row * layout.row_bytes;
+        dst[dst_start..dst_start + layout.row_bytes].copy_from_slice(row_data);
+    }
+    Ok(())
+}
+
+fn copy_contiguous_plane(src: &[u8], dst: &mut [u8], plane: usize) -> Result<()> {
+    let plane_bytes = dst.len();
+    let slice = src.get(..plane_bytes).ok_or_else(|| {
+        anyhow!(
+            "Plane {plane} tight slice is out of bounds: 0..{plane_bytes} of {}",
+            src.len()
+        )
+    })?;
+    dst.copy_from_slice(slice);
+    Ok(())
+}
+
+fn copy_plane_tightly(
+    frame: &ffmpeg_next::frame::Video,
+    plane: usize,
+    dst: &mut [u8],
+) -> Result<usize> {
+    let row_bytes = plane_tight_row_bytes(frame, plane)?;
+    let row_count = frame.plane_height(plane) as usize;
+    let plane_bytes = row_bytes * row_count;
+    if plane_bytes == 0 {
+        return Ok(0);
+    }
+    let stride = frame.stride(plane);
+    let plane_data = frame.data(plane);
+    if row_bytes > stride {
+        return Err(anyhow!(
+            "Plane {plane} row width {row_bytes} exceeds stride {stride}"
+        ));
+    }
+    if stride == row_bytes {
+        copy_contiguous_plane(plane_data, &mut dst[..plane_bytes], plane)?;
+        return Ok(plane_bytes);
+    }
+    let layout = StridedPlaneLayout {
+        plane,
+        row_bytes,
+        row_count,
+        stride,
+    };
+    copy_strided_rows(plane_data, &mut dst[..plane_bytes], layout)?;
+    Ok(plane_bytes)
+}
+
+pub(crate) fn copy_frame_tightly(frame: &ffmpeg_next::frame::Video) -> Result<Vec<u8>> {
+    let total_bytes = frame_tight_byte_len(frame)?;
     let mut data = checkout_frame_buffer(total_bytes);
     let mut write_offset = 0usize;
-    for plane in 0..planes {
-        let row_bytes = plane_tight_row_bytes(frame, plane)?;
-        let row_count = frame.plane_height(plane) as usize;
-        let plane_bytes = row_bytes * row_count;
-        if plane_bytes == 0 {
-            continue;
-        }
-        let stride = frame.stride(plane);
-        let plane_data = frame.data(plane);
-
-        if row_bytes > stride {
-            return Err(anyhow!(
-                "Plane {} row width {} exceeds stride {}",
-                plane,
-                row_bytes,
-                stride
-            ));
-        }
-
-        if stride == row_bytes {
-            let src = plane_data.get(..plane_bytes).ok_or_else(|| {
-                anyhow!(
-                    "Plane {} tight slice is out of bounds: 0..{} of {}",
-                    plane,
-                    plane_bytes,
-                    plane_data.len()
-                )
-            })?;
-            data[write_offset..write_offset + plane_bytes].copy_from_slice(src);
-            write_offset += plane_bytes;
-            continue;
-        }
-
-        for row in 0..row_count {
-            let start = row * stride;
-            let end = start + row_bytes;
-            let row_data = plane_data.get(start..end).ok_or_else(|| {
-                anyhow!(
-                    "Plane {} row {} is out of bounds: {}..{} of {}",
-                    plane,
-                    row,
-                    start,
-                    end,
-                    plane_data.len()
-                )
-            })?;
-            data[write_offset..write_offset + row_bytes].copy_from_slice(row_data);
-            write_offset += row_bytes;
-        }
+    for plane in 0..frame.planes() {
+        write_offset += copy_plane_tightly(frame, plane, &mut data[write_offset..])?;
     }
     Ok(data)
 }
@@ -223,93 +248,129 @@ fn deinterleave_uv_slice(uv_src: &[u8], u_dst: &mut [u8], v_dst: &mut [u8]) {
         }
     }
 
-    for (i, pair) in uv_rem.chunks_exact(2).enumerate() {
+    for (i, pair) in uv_rem.as_chunks::<2>().0.iter().enumerate() {
         u_rem[i] = pair[0];
         v_rem[i] = pair[1];
     }
 }
 
+struct Nv12Layout {
+    y_width: usize,
+    y_height: usize,
+    c_width: usize,
+    c_height: usize,
+    y_stride: usize,
+    uv_stride: usize,
+}
+
+impl Nv12Layout {
+    fn from_frame(frame: &ffmpeg_next::frame::Video) -> Result<Self> {
+        if frame.format() != ffmpeg_next::format::Pixel::NV12 {
+            return Err(anyhow!("Expected NV12 frame, got {:?}", frame.format()));
+        }
+        let y_width = frame.width() as usize;
+        let y_height = frame.height() as usize;
+        let c_width = frame.plane_width(1) as usize;
+        let c_height = frame.plane_height(1) as usize;
+        let y_stride = frame.stride(0);
+        let uv_stride = frame.stride(1);
+        if y_width > y_stride {
+            return Err(anyhow!(
+                "NV12 Y row width {y_width} exceeds stride {y_stride}"
+            ));
+        }
+        if c_width * 2 > uv_stride {
+            return Err(anyhow!(
+                "NV12 UV row bytes {} exceeds stride {uv_stride}",
+                c_width * 2
+            ));
+        }
+        Ok(Self {
+            y_width,
+            y_height,
+            c_width,
+            c_height,
+            y_stride,
+            uv_stride,
+        })
+    }
+
+    fn y_bytes(&self) -> usize {
+        self.y_width * self.y_height
+    }
+
+    fn c_bytes(&self) -> usize {
+        self.c_width * self.c_height
+    }
+}
+
+fn copy_nv12_luma_plane(y_plane: &[u8], y_dst: &mut [u8], layout: &Nv12Layout) -> Result<()> {
+    let y_bytes = layout.y_bytes();
+    if y_bytes == 0 {
+        return Ok(());
+    }
+    if layout.y_stride == layout.y_width {
+        let src = y_plane
+            .get(..y_bytes)
+            .ok_or_else(|| anyhow!("NV12 Y plane out of bounds"))?;
+        y_dst.copy_from_slice(src);
+        return Ok(());
+    }
+    for row in 0..layout.y_height {
+        let start = row * layout.y_stride;
+        let src = y_plane
+            .get(start..start + layout.y_width)
+            .ok_or_else(|| anyhow!("NV12 Y row {row} out of bounds"))?;
+        let dst_start = row * layout.y_width;
+        y_dst[dst_start..dst_start + layout.y_width].copy_from_slice(src);
+    }
+    Ok(())
+}
+
+fn copy_nv12_chroma_plane(
+    uv_plane: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    layout: &Nv12Layout,
+) -> Result<()> {
+    let c_bytes = layout.c_bytes();
+    if c_bytes == 0 {
+        return Ok(());
+    }
+    let uv_row_bytes = layout.c_width * 2;
+    if layout.uv_stride == uv_row_bytes {
+        let src = uv_plane
+            .get(..c_bytes * 2)
+            .ok_or_else(|| anyhow!("NV12 UV plane out of bounds"))?;
+        deinterleave_uv_slice(src, u_dst, v_dst);
+        return Ok(());
+    }
+    for row in 0..layout.c_height {
+        let start = row * layout.uv_stride;
+        let src = uv_plane
+            .get(start..start + uv_row_bytes)
+            .ok_or_else(|| anyhow!("NV12 UV row {row} out of bounds"))?;
+        let dst_start = row * layout.c_width;
+        deinterleave_uv_slice(
+            src,
+            &mut u_dst[dst_start..dst_start + layout.c_width],
+            &mut v_dst[dst_start..dst_start + layout.c_width],
+        );
+    }
+    Ok(())
+}
+
 /// Converts a hardware-transferred `NV12` video frame (`Y` + interleaved `UV`) directly into a
 /// pooled contiguous `YUV420P` byte buffer without invoking `libswscale`.
 pub(crate) fn copy_nv12_to_yuv420p_tightly(frame: &ffmpeg_next::frame::Video) -> Result<Vec<u8>> {
-    if frame.format() != ffmpeg_next::format::Pixel::NV12 {
-        return Err(anyhow!("Expected NV12 frame, got {:?}", frame.format()));
-    }
-
-    let y_width = frame.width() as usize;
-    let y_height = frame.height() as usize;
-    let c_width = frame.plane_width(1) as usize;
-    let c_height = frame.plane_height(1) as usize;
-
-    let y_bytes = y_width * y_height;
-    let c_bytes = c_width * c_height;
-    let uv_row_bytes = c_width * 2;
-    let total_bytes = y_bytes + 2 * c_bytes;
-
-    let y_stride = frame.stride(0);
-    let uv_stride = frame.stride(1);
-    if y_width > y_stride {
-        return Err(anyhow!(
-            "NV12 Y row width {} exceeds stride {}",
-            y_width,
-            y_stride
-        ));
-    }
-    if uv_row_bytes > uv_stride {
-        return Err(anyhow!(
-            "NV12 UV row bytes {} exceeds stride {}",
-            uv_row_bytes,
-            uv_stride
-        ));
-    }
-
-    let y_plane = frame.data(0);
-    let uv_plane = frame.data(1);
-
-    let mut data = checkout_frame_buffer(total_bytes);
+    let layout = Nv12Layout::from_frame(frame)?;
+    let y_bytes = layout.y_bytes();
+    let c_bytes = layout.c_bytes();
+    let mut data = checkout_frame_buffer(y_bytes + 2 * c_bytes);
     let (y_dst, uv_dst) = data.split_at_mut(y_bytes);
     let (u_dst, v_dst) = uv_dst.split_at_mut(c_bytes);
-
-    if y_bytes > 0 {
-        if y_stride == y_width {
-            let src = y_plane
-                .get(..y_bytes)
-                .ok_or_else(|| anyhow!("NV12 Y plane out of bounds"))?;
-            y_dst.copy_from_slice(src);
-        } else {
-            for row in 0..y_height {
-                let start = row * y_stride;
-                let src = y_plane
-                    .get(start..start + y_width)
-                    .ok_or_else(|| anyhow!("NV12 Y row {} out of bounds", row))?;
-                let dst_start = row * y_width;
-                y_dst[dst_start..dst_start + y_width].copy_from_slice(src);
-            }
-        }
-    }
-
-    if c_bytes > 0 {
-        if uv_stride == uv_row_bytes {
-            let src = uv_plane
-                .get(..c_bytes * 2)
-                .ok_or_else(|| anyhow!("NV12 UV plane out of bounds"))?;
-            deinterleave_uv_slice(src, u_dst, v_dst);
-        } else {
-            for row in 0..c_height {
-                let start = row * uv_stride;
-                let src = uv_plane
-                    .get(start..start + uv_row_bytes)
-                    .ok_or_else(|| anyhow!("NV12 UV row {} out of bounds", row))?;
-                let dst_start = row * c_width;
-                deinterleave_uv_slice(
-                    src,
-                    &mut u_dst[dst_start..dst_start + c_width],
-                    &mut v_dst[dst_start..dst_start + c_width],
-                );
-            }
-        }
-    }
-
+    copy_nv12_luma_plane(frame.data(0), y_dst, &layout)?;
+    copy_nv12_chroma_plane(frame.data(1), u_dst, v_dst, &layout)?;
     Ok(data)
 }
 
@@ -427,106 +488,167 @@ pub(crate) unsafe fn probe_v4l2_stream_info_if_needed(
     }
 }
 
+pub(crate) struct NormalizedVideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub format: ffmpeg_next::format::Pixel,
+    pub data: Vec<u8>,
+}
+
+pub(crate) struct VideoFrameNormalizer {
+    normalized: ffmpeg_next::frame::Video,
+    scaler: Option<ffmpeg_next::software::scaling::context::Context>,
+    active_scaler_filter: u8,
+}
+
+impl VideoFrameNormalizer {
+    pub(crate) fn new(initial_scaler_filter: u8) -> Self {
+        Self {
+            normalized: ffmpeg_next::frame::Video::empty(),
+            scaler: None,
+            active_scaler_filter: initial_scaler_filter,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_scaler(&self) -> bool {
+        self.scaler.is_some()
+    }
+
+    fn needs_scaler_reinit(
+        &self,
+        decoded: &ffmpeg_next::frame::Video,
+        output_format: ffmpeg_next::format::Pixel,
+        desired_scaler_filter: u8,
+    ) -> bool {
+        self.active_scaler_filter != desired_scaler_filter
+            || self.scaler.as_ref().is_none_or(|s| {
+                s.input().format != decoded.format()
+                    || s.input().width != decoded.width()
+                    || s.input().height != decoded.height()
+                    || s.output().format != output_format
+                    || s.output().width != decoded.width()
+                    || s.output().height != decoded.height()
+            })
+    }
+
+    fn ensure_scaler(
+        &mut self,
+        decoded: &ffmpeg_next::frame::Video,
+        output_format: ffmpeg_next::format::Pixel,
+        desired_scaler_filter: u8,
+    ) -> Result<()> {
+        if self.needs_scaler_reinit(decoded, output_format, desired_scaler_filter) {
+            let new_scaler = ffmpeg_next::software::scaling::context::Context::get(
+                decoded.format(),
+                decoded.width(),
+                decoded.height(),
+                output_format,
+                decoded.width(),
+                decoded.height(),
+                crate::video::types::ScalerFilter::from_u8(desired_scaler_filter)
+                    .into_ffmpeg_flag(),
+            )
+            .context("Failed to create software scaler for normalization")?;
+            self.scaler = Some(new_scaler);
+            self.active_scaler_filter = desired_scaler_filter;
+        }
+        Ok(())
+    }
+
+    fn scale_and_copy(
+        &mut self,
+        decoded: &ffmpeg_next::frame::Video,
+        output_format: ffmpeg_next::format::Pixel,
+        desired_scaler_filter: u8,
+    ) -> Result<NormalizedVideoFrame> {
+        self.ensure_scaler(decoded, output_format, desired_scaler_filter)?;
+        self.scaler
+            .as_mut()
+            .expect("scaler initialized before frame normalization")
+            .run(decoded, &mut self.normalized)
+            .context("Failed to normalize video frame")?;
+        let data = copy_frame_tightly(&self.normalized)?;
+        Ok(NormalizedVideoFrame {
+            width: self.normalized.width(),
+            height: self.normalized.height(),
+            format: self.normalized.format(),
+            data,
+        })
+    }
+
+    pub(crate) fn normalize(
+        &mut self,
+        decoded: &ffmpeg_next::frame::Video,
+        desired_scaler_filter: u8,
+    ) -> Result<Option<NormalizedVideoFrame>> {
+        if decoded.width() == 0
+            || decoded.height() == 0
+            || decoded.format() == ffmpeg_next::format::Pixel::None
+        {
+            return Ok(None);
+        }
+
+        if decoded.format() == ffmpeg_next::format::Pixel::NV12 {
+            return Ok(Some(NormalizedVideoFrame {
+                width: decoded.width(),
+                height: decoded.height(),
+                format: ffmpeg_next::format::Pixel::YUV420P,
+                data: copy_nv12_to_yuv420p_tightly(decoded)?,
+            }));
+        }
+
+        let output_format = renderable_pixel_format(decoded.format());
+        if decoded.format() == output_format {
+            return Ok(Some(NormalizedVideoFrame {
+                width: decoded.width(),
+                height: decoded.height(),
+                format: decoded.format(),
+                data: copy_frame_tightly(decoded)?,
+            }));
+        }
+
+        self.scale_and_copy(decoded, output_format, desired_scaler_filter)
+            .map(Some)
+    }
+}
+
 pub(crate) fn normalize_decoded_video_frame(
     decoded: &ffmpeg_next::frame::Video,
-    normalized: &mut ffmpeg_next::frame::Video,
-    scaler: &mut Option<ffmpeg_next::software::scaling::context::Context>,
-    active_scaler_filter: &mut u8,
+    normalizer: &mut VideoFrameNormalizer,
     desired_scaler_filter: u8,
-) -> Result<Option<(u32, u32, ffmpeg_next::format::Pixel, Vec<u8>)>> {
-    if decoded.width() == 0
-        || decoded.height() == 0
-        || decoded.format() == ffmpeg_next::format::Pixel::None
-    {
-        return Ok(None);
+) -> Result<Option<NormalizedVideoFrame>> {
+    normalizer.normalize(decoded, desired_scaler_filter)
+}
+
+unsafe fn alloc_interruptible_input_context(
+    interrupt_state: &VideoInterruptState,
+) -> Result<*mut ffmpeg_next::sys::AVFormatContext> {
+    let context = unsafe { ffmpeg_next::sys::avformat_alloc_context() };
+    if context.is_null() {
+        return Err(anyhow!("FFmpeg could not allocate an input context"));
     }
-
-    if decoded.format() == ffmpeg_next::format::Pixel::NV12 {
-        let data = copy_nv12_to_yuv420p_tightly(decoded)?;
-        return Ok(Some((
-            decoded.width(),
-            decoded.height(),
-            ffmpeg_next::format::Pixel::YUV420P,
-            data,
-        )));
+    unsafe {
+        (*context).interrupt_callback = ffmpeg_next::sys::AVIOInterruptCB {
+            callback: Some(video_interrupt_callback),
+            opaque: interrupt_state as *const VideoInterruptState as *mut c_void,
+        };
     }
-
-    let output_format = renderable_pixel_format(decoded.format());
-    if decoded.format() == output_format {
-        let data = copy_frame_tightly(decoded)?;
-        return Ok(Some((
-            decoded.width(),
-            decoded.height(),
-            decoded.format(),
-            data,
-        )));
-    }
-
-    let filter_changed = *active_scaler_filter != desired_scaler_filter;
-    let needs_reinit = filter_changed
-        || scaler.as_ref().is_none_or(|s| {
-            s.input().format != decoded.format()
-                || s.input().width != decoded.width()
-                || s.input().height != decoded.height()
-                || s.output().format != output_format
-                || s.output().width != decoded.width()
-                || s.output().height != decoded.height()
-        });
-
-    if needs_reinit {
-        let new_scaler = ffmpeg_next::software::scaling::context::Context::get(
-            decoded.format(),
-            decoded.width(),
-            decoded.height(),
-            output_format,
-            decoded.width(),
-            decoded.height(),
-            crate::video::types::ScalerFilter::from_u8(desired_scaler_filter).into_ffmpeg_flag(),
-        )
-        .context("Failed to create software scaler for normalization")?;
-        *scaler = Some(new_scaler);
-        *active_scaler_filter = desired_scaler_filter;
-    }
-
-    let active_scaler = scaler
-        .as_mut()
-        .expect("scaler initialized before frame normalization");
-    active_scaler
-        .run(decoded, normalized)
-        .context("Failed to normalize video frame")?;
-    let data = copy_frame_tightly(normalized)?;
-    Ok(Some((
-        normalized.width(),
-        normalized.height(),
-        normalized.format(),
-        data,
-    )))
+    Ok(context)
 }
 
 fn open_video_input(
     device: &str,
     options: ffmpeg_next::Dictionary<'_>,
-    interrupt_state: &mut VideoInterruptState,
+    interrupt_state: &VideoInterruptState,
 ) -> Result<ffmpeg_next::format::context::Input> {
-    use ffmpeg_next::sys::{
-        av_find_input_format, avformat_alloc_context, avformat_close_input, avformat_open_input,
-        AVIOInterruptCB,
-    };
+    use ffmpeg_next::sys::{av_find_input_format, avformat_close_input, avformat_open_input};
 
     let is_v4l2_device = device.starts_with("/dev/video");
     let device = CString::new(device).context("Video device path contains a NUL byte")?;
 
     unsafe {
-        let mut context = avformat_alloc_context();
-        if context.is_null() {
-            return Err(anyhow!("FFmpeg could not allocate an input context"));
-        }
-
-        (*context).interrupt_callback = AVIOInterruptCB {
-            callback: Some(video_interrupt_callback),
-            opaque: interrupt_state as *mut VideoInterruptState as *mut c_void,
-        };
-
+        let mut context = alloc_interruptible_input_context(interrupt_state)?;
         let input_fmt = if is_v4l2_device {
             av_find_input_format(c"v4l2".as_ptr())
         } else {
@@ -542,13 +664,339 @@ fn open_video_input(
             return Err(ffmpeg_next::Error::from(open_result))
                 .context("FFmpeg could not open the video input");
         }
-
         if let Err(err) = probe_v4l2_stream_info_if_needed(context) {
             avformat_close_input(&mut context);
             return Err(err).context("FFmpeg could not read video stream information");
         }
-
         Ok(ffmpeg_next::format::context::Input::wrap(context))
+    }
+}
+
+enum PacketReadOutcome {
+    Packet(ffmpeg_next::Packet),
+    Retry,
+    Stop,
+}
+
+enum SessionStep {
+    Continue,
+    Stop,
+}
+
+struct ActiveCaptureSession {
+    // SAFETY: `ictx` MUST be declared before `interrupt_state` so FFmpeg closes the
+    // input context (and stops invoking its `AVIOInterruptCB`) before the boxed
+    // `VideoInterruptState` is freed.
+    ictx: ffmpeg_next::format::context::Input,
+    interrupt_state: Box<VideoInterruptState>,
+    video_stream_index: usize,
+    input_time_base: ffmpeg_next::Rational,
+    replay_rate: crate::replay::config::Rate,
+    decoder: crate::video::hwdec::VideoDecoderSession,
+    normalizer: VideoFrameNormalizer,
+    decoded: ffmpeg_next::frame::Video,
+}
+
+fn resolve_replay_rate(
+    stream: &ffmpeg_next::Stream<'_>,
+    fallback_fps: u32,
+) -> crate::replay::config::Rate {
+    let avg = stream.avg_frame_rate();
+    let negotiated = if avg.numerator() > 0 && avg.denominator() > 0 {
+        avg
+    } else {
+        stream.rate()
+    };
+    if negotiated.numerator() > 0 && negotiated.denominator() > 0 {
+        crate::replay::config::Rate {
+            num: negotiated.numerator() as u32,
+            den: negotiated.denominator() as u32,
+        }
+        .normalized()
+    } else {
+        crate::replay::config::Rate::from_fps(fallback_fps)
+    }
+}
+
+fn compute_capture_timestamp_us(
+    decoded: &ffmpeg_next::frame::Video,
+    input_time_base: ffmpeg_next::Rational,
+) -> i64 {
+    let now = crate::replay::now_us();
+    decoded
+        .timestamp()
+        .map(|pts| unsafe {
+            ffmpeg_next::sys::av_rescale_q(
+                pts,
+                input_time_base.into(),
+                ffmpeg_next::Rational(1, 1_000_000).into(),
+            )
+        })
+        .filter(|pts| now.abs_diff(*pts) < 10_000_000)
+        .unwrap_or(now)
+}
+
+struct VideoCaptureLoop {
+    frame_sender: crossbeam_channel::Sender<Arc<RawFrame>>,
+    status_sender: crossbeam_channel::Sender<VideoThreadEvent>,
+    config: VideoThreadConfig,
+    started: bool,
+    opened_device: bool,
+    frame_progress: VideoFrameProgress,
+}
+
+impl VideoCaptureLoop {
+    fn new(
+        frame_sender: crossbeam_channel::Sender<Arc<RawFrame>>,
+        status_sender: crossbeam_channel::Sender<VideoThreadEvent>,
+        config: VideoThreadConfig,
+    ) -> Self {
+        Self {
+            frame_sender,
+            status_sender,
+            config,
+            started: false,
+            opened_device: false,
+            frame_progress: VideoFrameProgress::new(),
+        }
+    }
+
+    fn run(&mut self) -> Result<()> {
+        loop {
+            let result = self.run_session();
+            if self.config.stop_requested.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) if !self.started && !self.opened_device => return Err(error),
+                Err(error) if !self.frame_progress.stalled_for(VIDEO_RECOVERY_TIMEOUT) => {
+                    tracing::warn!(error = %error, "Video capture stalled; reopening the device");
+                    sleep_until_video_reconnect(&self.config.stop_requested);
+                }
+                Err(error) => {
+                    return Err(error).context(format!(
+                        "Video capture did not recover for {:?}",
+                        VIDEO_RECOVERY_TIMEOUT
+                    ));
+                }
+            }
+        }
+    }
+
+    fn open_input_with_retries(
+        &self,
+        interrupt_state: &VideoInterruptState,
+    ) -> Result<Option<ffmpeg_next::format::context::Input>> {
+        let initial_range = self.config.color_range.load(Ordering::Relaxed);
+        let mut open_attempt = 1;
+        loop {
+            interrupt_state.mark_progress();
+            let (_pixel_format, mut ffmpeg_options) = setup_ffmpeg_options(
+                &self.config.format,
+                self.config.resolution,
+                self.config.framerate,
+            );
+            ffmpeg_options.set("color_range", if initial_range == 1 { "tv" } else { "pc" });
+            tracing::info!(
+                device = %self.config.device,
+                attempt = open_attempt,
+                options = ?ffmpeg_options,
+                "Starting FFmpeg with options"
+            );
+            match open_video_input(&self.config.device, ffmpeg_options, interrupt_state) {
+                Ok(input) => return Ok(Some(input)),
+                Err(_) if self.config.stop_requested.load(Ordering::Relaxed) => return Ok(None),
+                Err(error) if open_attempt < VIDEO_OPEN_ATTEMPTS => {
+                    tracing::warn!(
+                        device = %self.config.device,
+                        attempt = open_attempt,
+                        error = %error,
+                        "Failed to open video device; retrying"
+                    );
+                    open_attempt += 1;
+                    thread::sleep(VIDEO_OPEN_RETRY_DELAY);
+                }
+                Err(error) => {
+                    return Err(error).context("Failed to open input device with ffmpeg");
+                }
+            }
+        }
+    }
+
+    fn open_session(&mut self) -> Result<Option<ActiveCaptureSession>> {
+        let interrupt_state = Box::new(VideoInterruptState::new(Arc::clone(
+            &self.config.stop_requested,
+        )));
+        let Some(ictx) = self.open_input_with_retries(&interrupt_state)? else {
+            return Ok(None);
+        };
+        self.opened_device = true;
+
+        let input = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .context("Could not find best video stream")?;
+        let video_stream_index = input.index();
+        let input_time_base = input.time_base();
+        let replay_rate = resolve_replay_rate(&input, self.config.framerate);
+        let decoder = crate::video::hwdec::VideoDecoderSession::open(
+            input.parameters(),
+            self.config.allow_hwdec,
+        )
+        .context("Failed to create video decoder")?;
+        let initial_scaler = self.config.scaler_filter.load(Ordering::Relaxed);
+
+        Ok(Some(ActiveCaptureSession {
+            ictx,
+            interrupt_state,
+            video_stream_index,
+            input_time_base,
+            replay_rate,
+            decoder,
+            normalizer: VideoFrameNormalizer::new(initial_scaler),
+            decoded: ffmpeg_next::frame::Video::empty(),
+        }))
+    }
+
+    fn run_session(&mut self) -> Result<()> {
+        let Some(mut session) = self.open_session()? else {
+            return Ok(());
+        };
+        self.frame_progress.mark_session_started();
+        while matches!(self.step_session(&mut session)?, SessionStep::Continue) {}
+        Ok(())
+    }
+
+    fn read_next_packet(&self, session: &mut ActiveCaptureSession) -> Result<PacketReadOutcome> {
+        session.interrupt_state.mark_progress();
+        let mut packet = ffmpeg_next::Packet::empty();
+        match packet.read(&mut session.ictx) {
+            Ok(()) => Ok(PacketReadOutcome::Packet(packet)),
+            Err(ffmpeg_next::Error::Eof) => Err(anyhow!("Video input reached end of stream")),
+            Err(_) if self.config.stop_requested.load(Ordering::Relaxed) => {
+                Ok(PacketReadOutcome::Stop)
+            }
+            Err(ffmpeg_next::Error::Other { errno }) if errno == libc::EAGAIN => {
+                self.frame_progress
+                    .ensure_session_progress(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT)?;
+                thread::sleep(VIDEO_READ_RETRY_DELAY);
+                Ok(PacketReadOutcome::Retry)
+            }
+            Err(error) => Err(error).context("Failed to read a video packet"),
+        }
+    }
+
+    fn send_packet_or_check_stall(
+        &self,
+        session: &mut ActiveCaptureSession,
+        packet: &ffmpeg_next::Packet,
+    ) -> Result<bool> {
+        let Err(error) = session.decoder.send_packet(packet) else {
+            return Ok(true);
+        };
+        tracing::warn!(
+            error = %error,
+            packet_size = packet.size(),
+            "Skipping video packet rejected by decoder"
+        );
+        if self
+            .frame_progress
+            .session_stalled(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT)
+        {
+            return Err(error).context("Failed to send packet to decoder");
+        }
+        Ok(false)
+    }
+
+    fn step_session(&mut self, session: &mut ActiveCaptureSession) -> Result<SessionStep> {
+        if self.config.stop_requested.load(Ordering::Relaxed) {
+            return Ok(SessionStep::Stop);
+        }
+
+        let packet = match self.read_next_packet(session)? {
+            PacketReadOutcome::Packet(packet) => packet,
+            PacketReadOutcome::Retry => return Ok(SessionStep::Continue),
+            PacketReadOutcome::Stop => return Ok(SessionStep::Stop),
+        };
+        if should_skip_v4l2_packet(&packet, session.video_stream_index) {
+            self.frame_progress
+                .ensure_session_progress(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT)?;
+            return Ok(SessionStep::Continue);
+        }
+        if !self.send_packet_or_check_stall(session, &packet)? {
+            return Ok(SessionStep::Continue);
+        }
+
+        if matches!(self.drain_decoded_frames(session)?, SessionStep::Stop) {
+            return Ok(SessionStep::Stop);
+        }
+
+        // Some failed capture devices continue dequeuing corrupt or empty packets. Packet I/O
+        // is not useful progress: only a decoded frame proves that the stream is still alive.
+        self.frame_progress
+            .ensure_session_progress(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT)?;
+        Ok(SessionStep::Continue)
+    }
+
+    fn emit_frame(&mut self, raw_frame: Arc<RawFrame>) -> SessionStep {
+        match self.frame_sender.try_send(raw_frame) {
+            Ok(()) => (self.config.request_repaint)(),
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                self.config.queue_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return SessionStep::Stop,
+        }
+        if !self.started {
+            let _ = self.status_sender.send(VideoThreadEvent::Started);
+            (self.config.request_repaint)();
+            self.started = true;
+        }
+        SessionStep::Continue
+    }
+
+    fn receive_next_decoded(&self, session: &mut ActiveCaptureSession) -> bool {
+        match session.decoder.receive_decoded_frame(&mut session.decoded) {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(error = %error, "Error receiving decoded video frame");
+                false
+            }
+        }
+    }
+
+    fn drain_decoded_frames(&mut self, session: &mut ActiveCaptureSession) -> Result<SessionStep> {
+        while self.receive_next_decoded(session) {
+            let desired_scaler = self.config.scaler_filter.load(Ordering::Relaxed);
+            let Some(frame) = normalize_decoded_video_frame(
+                &session.decoded,
+                &mut session.normalizer,
+                desired_scaler,
+            )?
+            else {
+                continue;
+            };
+            let range_val = self.config.color_range.load(Ordering::Relaxed);
+            let raw_frame = Arc::new(RawFrame {
+                captured_at: compute_capture_timestamp_us(
+                    &session.decoded,
+                    session.input_time_base,
+                ),
+                rate: session.replay_rate,
+                width: frame.width,
+                height: frame.height,
+                data: frame.data,
+                format: frame.format,
+                color_range: crate::video::types::ColorRange::from_u8(range_val),
+            });
+            self.frame_progress.mark_frame();
+            if matches!(self.emit_frame(raw_frame), SessionStep::Stop) {
+                return Ok(SessionStep::Stop);
+            }
+        }
+        Ok(SessionStep::Continue)
     }
 }
 
@@ -557,252 +1005,9 @@ pub fn video_thread_main(
     status_sender: crossbeam_channel::Sender<VideoThreadEvent>,
     config: VideoThreadConfig,
 ) -> Result<()> {
-    let VideoThreadConfig {
-        queue_drops,
-        device,
-        format,
-        resolution,
-        framerate,
-        scaler_filter,
-        color_range,
-        allow_hwdec,
-        stop_requested,
-        request_repaint,
-    } = config;
     ffmpeg_next::init().context("Failed to initialize FFmpeg")?;
-
-    let mut started = false;
-    let mut opened_device = false;
-    let mut frame_progress = VideoFrameProgress::new();
-    loop {
-        let result = run_video_capture_session(
-            &frame_sender,
-            &queue_drops,
-            &status_sender,
-            &device,
-            &format,
-            resolution,
-            framerate,
-            &scaler_filter,
-            &color_range,
-            allow_hwdec,
-            &stop_requested,
-            &request_repaint,
-            &mut started,
-            &mut opened_device,
-            &mut frame_progress,
-        );
-
-        if stop_requested.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) if !started && !opened_device => return Err(error),
-            Err(error) if !frame_progress.stalled_for(VIDEO_RECOVERY_TIMEOUT) => {
-                tracing::warn!(
-                    error = %error,
-                    "Video capture stalled; reopening the device"
-                );
-                sleep_until_video_reconnect(&stop_requested);
-            }
-            Err(error) => {
-                return Err(error).context(format!(
-                    "Video capture did not recover for {:?}",
-                    VIDEO_RECOVERY_TIMEOUT
-                ));
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_video_capture_session(
-    frame_sender: &crossbeam_channel::Sender<Arc<RawFrame>>,
-    queue_drops: &AtomicU64,
-    status_sender: &crossbeam_channel::Sender<VideoThreadEvent>,
-    device: &str,
-    format: &VideoFormat,
-    resolution: (u32, u32),
-    framerate: u32,
-    scaler_filter: &Arc<AtomicU8>,
-    color_range: &Arc<AtomicU8>,
-    allow_hwdec: bool,
-    stop_requested: &Arc<AtomicBool>,
-    request_repaint: &Arc<dyn Fn() + Send + Sync>,
-    started: &mut bool,
-    opened_device: &mut bool,
-    frame_progress: &mut VideoFrameProgress,
-) -> Result<()> {
-    let initial_range = color_range.load(Ordering::Relaxed);
-    let mut open_attempt = 1;
-    let mut interrupt_state = Box::new(VideoInterruptState::new(Arc::clone(stop_requested)));
-    let mut ictx = loop {
-        interrupt_state.mark_progress();
-        let (_pixel_format, mut ffmpeg_options) =
-            setup_ffmpeg_options(format, resolution, framerate);
-        ffmpeg_options.set("color_range", if initial_range == 1 { "tv" } else { "pc" });
-
-        tracing::info!(
-            device = %device,
-            attempt = open_attempt,
-            options = ?ffmpeg_options,
-            "Starting FFmpeg with options"
-        );
-        match open_video_input(device, ffmpeg_options, &mut interrupt_state) {
-            Ok(input) => break input,
-            Err(_) if stop_requested.load(Ordering::Relaxed) => return Ok(()),
-            Err(error) if open_attempt < VIDEO_OPEN_ATTEMPTS => {
-                tracing::warn!(
-                    device = %device,
-                    attempt = open_attempt,
-                    error = %error,
-                    "Failed to open video device; retrying"
-                );
-                open_attempt += 1;
-                thread::sleep(VIDEO_OPEN_RETRY_DELAY);
-            }
-            Err(error) => {
-                return Err(error).context("Failed to open input device with ffmpeg");
-            }
-        }
-    };
-    *opened_device = true;
-
-    let input = ictx
-        .streams()
-        .best(ffmpeg_next::media::Type::Video)
-        .context("Could not find best video stream")?;
-    let video_stream_index = input.index();
-    let input_time_base = input.time_base();
-    let negotiated_rate = input.avg_frame_rate();
-    let negotiated_rate = if negotiated_rate.numerator() > 0 && negotiated_rate.denominator() > 0 {
-        negotiated_rate
-    } else {
-        input.rate()
-    };
-    let replay_rate = if negotiated_rate.numerator() > 0 && negotiated_rate.denominator() > 0 {
-        crate::replay::config::Rate::new(
-            negotiated_rate.numerator() as u32,
-            negotiated_rate.denominator() as u32,
-        )
-    } else {
-        crate::replay::config::Rate::new(framerate, 1)
-    };
-
-    let mut decoder =
-        crate::video::hwdec::VideoDecoderSession::open(input.parameters(), allow_hwdec)
-            .context("Failed to create video decoder")?;
-
-    let mut current_scaler_val = scaler_filter.load(Ordering::Relaxed);
-    let mut scaler: Option<ffmpeg_next::software::scaling::context::Context> = None;
-    let mut decoded = ffmpeg_next::frame::Video::empty();
-    let mut normalized = ffmpeg_next::frame::Video::empty();
-    frame_progress.mark_session_started();
-    loop {
-        if stop_requested.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-
-        interrupt_state.mark_progress();
-        let mut packet = ffmpeg_next::Packet::empty();
-        match packet.read(&mut ictx) {
-            Ok(()) => {}
-            Err(ffmpeg_next::Error::Eof) => {
-                return Err(anyhow!("Video input reached end of stream"));
-            }
-            Err(_) if stop_requested.load(Ordering::Relaxed) => return Ok(()),
-            Err(ffmpeg_next::Error::Other { errno }) if errno == libc::EAGAIN => {
-                frame_progress
-                    .ensure_session_progress(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT)?;
-                thread::sleep(VIDEO_READ_RETRY_DELAY);
-                continue;
-            }
-            Err(error) => return Err(error).context("Failed to read a video packet"),
-        }
-
-        if should_skip_v4l2_packet(&packet, video_stream_index) {
-            frame_progress.ensure_session_progress(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT)?;
-            continue;
-        }
-
-        if let Err(error) = decoder.send_packet(&packet) {
-            tracing::warn!(
-                error = %error,
-                packet_size = packet.size(),
-                "Skipping video packet rejected by decoder"
-            );
-            if frame_progress.session_stalled(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT) {
-                return Err(error).context("Failed to send packet to decoder");
-            }
-            continue;
-        }
-        loop {
-            match decoder.receive_decoded_frame(&mut decoded) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    tracing::warn!(error = %error, "Error receiving decoded video frame");
-                    break;
-                }
-            }
-            let desired_scaler_val = scaler_filter.load(Ordering::Relaxed);
-            let Some((width, height, format, data)) = normalize_decoded_video_frame(
-                &decoded,
-                &mut normalized,
-                &mut scaler,
-                &mut current_scaler_val,
-                desired_scaler_val,
-            )?
-            else {
-                continue;
-            };
-            let range_val = color_range.load(Ordering::Relaxed);
-
-            let now = crate::replay::now_us();
-            let timestamp = decoded
-                .timestamp()
-                .map(|pts| unsafe {
-                    ffmpeg_next::sys::av_rescale_q(
-                        pts,
-                        input_time_base.into(),
-                        ffmpeg_next::Rational(1, 1_000_000).into(),
-                    )
-                })
-                .filter(|pts| now.abs_diff(*pts) < 10_000_000)
-                .unwrap_or(now);
-            let raw_frame = Arc::new(RawFrame {
-                captured_at: timestamp,
-                rate: replay_rate,
-                width,
-                height,
-                data,
-                format,
-                color_range: crate::video::types::ColorRange::from_u8(range_val),
-            });
-
-            frame_progress.mark_frame();
-
-            match frame_sender.try_send(raw_frame) {
-                Ok(()) => request_repaint(),
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    queue_drops.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Ok(()),
-            }
-
-            if !*started {
-                let _ = status_sender.send(VideoThreadEvent::Started);
-                request_repaint();
-                *started = true;
-            }
-        }
-
-        // Some failed capture devices continue dequeuing corrupt or empty packets. Packet I/O
-        // is not useful progress: only a decoded frame proves that the stream is still alive.
-        frame_progress.ensure_session_progress(VIDEO_STALL_TIMEOUT, VIDEO_RECOVERY_TIMEOUT)?;
-    }
+    let mut capture_loop = VideoCaptureLoop::new(frame_sender, status_sender, config);
+    capture_loop.run()
 }
 
 fn sleep_until_video_reconnect(stop_requested: &AtomicBool) {
@@ -1088,42 +1293,28 @@ mod tests {
             .unwrap();
         assert_eq!(decoder.format(), ffmpeg_next::format::Pixel::None);
 
-        let mut scaler = None;
-        let mut active_filter = 0u8;
+        let mut normalizer = VideoFrameNormalizer::new(0);
         let mut decoded = ffmpeg_next::frame::Video::empty();
-        let mut normalized = ffmpeg_next::frame::Video::empty();
         let mut out_frames = 0usize;
 
         for packet in &packets {
             decoder.send_packet(packet).unwrap();
             while decoder.receive_frame(&mut decoded).is_ok() {
-                if let Some((w, h, fmt, data)) = normalize_decoded_video_frame(
-                    &decoded,
-                    &mut normalized,
-                    &mut scaler,
-                    &mut active_filter,
-                    0,
-                )
-                .unwrap()
+                if let Some(frame) =
+                    normalize_decoded_video_frame(&decoded, &mut normalizer, 0).unwrap()
                 {
-                    assert_eq!((w, h), (64, 64));
-                    assert_eq!(fmt, ffmpeg_next::format::Pixel::YUV420P);
-                    assert!(!data.is_empty());
+                    assert_eq!((frame.width, frame.height), (64, 64));
+                    assert_eq!(frame.format, ffmpeg_next::format::Pixel::YUV420P);
+                    assert!(!frame.data.is_empty());
                     out_frames += 1;
                 }
             }
         }
         decoder.send_eof().unwrap();
         while decoder.receive_frame(&mut decoded).is_ok() {
-            if normalize_decoded_video_frame(
-                &decoded,
-                &mut normalized,
-                &mut scaler,
-                &mut active_filter,
-                0,
-            )
-            .unwrap()
-            .is_some()
+            if normalize_decoded_video_frame(&decoded, &mut normalizer, 0)
+                .unwrap()
+                .is_some()
             {
                 out_frames += 1;
             }
@@ -1139,19 +1330,13 @@ mod tests {
         yuv444_frame.data_mut(0).fill(100);
         yuv444_frame.data_mut(1).fill(128);
         yuv444_frame.data_mut(2).fill(128);
-        let (w, h, fmt, data) = normalize_decoded_video_frame(
-            &yuv444_frame,
-            &mut normalized,
-            &mut scaler,
-            &mut active_filter,
-            0,
-        )
-        .unwrap()
-        .expect("YUV444P frame should be scaled to YUV420P");
-        assert_eq!((w, h), (64, 64));
-        assert_eq!(fmt, ffmpeg_next::format::Pixel::YUV420P);
-        assert_eq!(data.len(), 64 * 64 * 3 / 2);
-        assert!(scaler.is_some());
+        let frame = normalize_decoded_video_frame(&yuv444_frame, &mut normalizer, 0)
+            .unwrap()
+            .expect("YUV444P frame should be scaled to YUV420P");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        assert_eq!(frame.format, ffmpeg_next::format::Pixel::YUV420P);
+        assert_eq!(frame.data.len(), 64 * 64 * 3 / 2);
+        assert!(normalizer.has_scaler());
     }
 
     #[test]
@@ -1180,30 +1365,22 @@ mod tests {
             }
         }
 
-        let mut scaler = None;
-        let mut active_filter = 0u8;
-        let mut normalized = ffmpeg_next::frame::Video::empty();
-        let (w, h, fmt, data) = normalize_decoded_video_frame(
-            &nv12_frame,
-            &mut normalized,
-            &mut scaler,
-            &mut active_filter,
-            0,
-        )
-        .unwrap()
-        .expect("NV12 frame must normalize directly to YUV420P");
+        let mut normalizer = VideoFrameNormalizer::new(0);
+        let frame = normalize_decoded_video_frame(&nv12_frame, &mut normalizer, 0)
+            .unwrap()
+            .expect("NV12 frame must normalize directly to YUV420P");
 
         assert!(
-            scaler.is_none(),
+            !normalizer.has_scaler(),
             "NV12 hardware transfer must bypass SwsContext initialization"
         );
-        assert_eq!((w, h), (36, 20));
-        assert_eq!(fmt, ffmpeg_next::format::Pixel::YUV420P);
-        assert_eq!(data.len(), 36 * 20 + 2 * (18 * 10));
+        assert_eq!((frame.width, frame.height), (36, 20));
+        assert_eq!(frame.format, ffmpeg_next::format::Pixel::YUV420P);
+        assert_eq!(frame.data.len(), 36 * 20 + 2 * (18 * 10));
 
-        let y_out = &data[..36 * 20];
-        let u_out = &data[36 * 20..36 * 20 + 18 * 10];
-        let v_out = &data[36 * 20 + 18 * 10..];
+        let y_out = &frame.data[..36 * 20];
+        let u_out = &frame.data[36 * 20..36 * 20 + 18 * 10];
+        let v_out = &frame.data[36 * 20 + 18 * 10..];
         for row in 0..20usize {
             for col in 0..36usize {
                 assert_eq!(y_out[row * 36 + col], ((row * 3 + col) & 0xFF) as u8);

@@ -1,4 +1,4 @@
-use super::models::{MichadameConfig, Profile};
+use super::models::{sanitize_opt_f32, DefaultValue, MichadameConfig, Profile};
 use crate::app::models::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -97,25 +97,59 @@ fn set_private_file_permissions(path: &Path) {
     }
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_backup_timestamp(file_name: &str) -> Option<u64> {
+    file_name
+        .strip_prefix("config-")?
+        .strip_suffix(".toml")?
+        .parse::<u64>()
+        .ok()
+}
+
+fn has_recent_backup(backups_dir: &Path, now_secs: u64) -> bool {
+    let Ok(entries) = std::fs::read_dir(backups_dir) else {
+        return false;
+    };
+    entries.filter_map(|e| e.ok()).any(|entry| {
+        let name = entry.file_name();
+        parse_backup_timestamp(&name.to_string_lossy())
+            .is_some_and(|ts| now_secs.saturating_sub(ts) < 60)
+    })
+}
+
+fn write_timestamped_backup(config_path: &Path, backups_dir: &Path) {
+    if std::fs::create_dir_all(backups_dir).is_err() {
+        return;
+    }
+    let now_secs = current_unix_secs();
+    if has_recent_backup(backups_dir, now_secs) {
+        return;
+    }
+    let backup_file = backups_dir.join(format!("config-{}.toml", now_secs));
+    if std::fs::copy(config_path, &backup_file).is_ok() {
+        set_private_file_permissions(&backup_file);
+    }
+    prune_old_backups(backups_dir, 20);
+}
+
 pub fn quarantine_corrupted_config(path: &Path) -> Option<PathBuf> {
-    if path.exists()
-        && std::fs::metadata(path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
-    {
-        let parent = path.parent()?;
-        let backups_dir = parent.join("backups");
-        let _ = std::fs::create_dir_all(&backups_dir);
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let quarantine_path = backups_dir.join(format!("corrupted-{}.toml", now_secs));
-        if std::fs::copy(path, &quarantine_path).is_ok() {
-            set_private_file_permissions(&quarantine_path);
-            tracing::warn!("Quarantined unreadable config to {:?}", quarantine_path);
-            return Some(quarantine_path);
-        }
+    let is_non_empty = path.exists() && std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+    if !is_non_empty {
+        return None;
+    }
+    let backups_dir = path.parent()?.join("backups");
+    let _ = std::fs::create_dir_all(&backups_dir);
+    let quarantine_path = backups_dir.join(format!("corrupted-{}.toml", current_unix_secs()));
+    if std::fs::copy(path, &quarantine_path).is_ok() {
+        set_private_file_permissions(&quarantine_path);
+        tracing::warn!("Quarantined unreadable config to {:?}", quarantine_path);
+        return Some(quarantine_path);
     }
     None
 }
@@ -137,62 +171,35 @@ pub fn create_rotating_backup(config_path: &Path) {
 
     // 2. Timestamped rotating backup in backups/ (rate-limited to at most once every 60 seconds)
     if let Some(parent) = config_path.parent() {
-        let backups_dir = parent.join("backups");
-        if std::fs::create_dir_all(&backups_dir).is_ok() {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let recent_backup_exists = std::fs::read_dir(&backups_dir)
-                .ok()
-                .map(|entries| {
-                    entries.filter_map(|e| e.ok()).any(|e| {
-                        let name = e.file_name();
-                        let s = name.to_string_lossy();
-                        s.strip_prefix("config-")
-                            .and_then(|s| s.strip_suffix(".toml"))
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .is_some_and(|ts| now_secs.saturating_sub(ts) < 60)
-                    })
-                })
-                .unwrap_or(false);
-
-            if !recent_backup_exists {
-                let backup_file = backups_dir.join(format!("config-{}.toml", now_secs));
-                if std::fs::copy(config_path, &backup_file).is_ok() {
-                    set_private_file_permissions(&backup_file);
-                }
-
-                prune_old_backups(&backups_dir, 20);
-            }
-        }
+        write_timestamped_backup(config_path, &parent.join("backups"));
     }
 }
 
 pub fn prune_old_backups(dir: &Path, max_keep: usize) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut backups: Vec<(SystemTime, PathBuf)> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let name = e.file_name();
-                let s = name.to_string_lossy();
-                s.starts_with("config-") && s.ends_with(".toml")
-            })
-            .map(|e| {
-                let mtime = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(UNIX_EPOCH);
-                (mtime, e.path())
-            })
-            .collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut backups: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("config-") && s.ends_with(".toml")
+        })
+        .map(|e| {
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (mtime, e.path())
+        })
+        .collect();
 
-        if backups.len() > max_keep {
-            backups.sort_by_key(|b| b.0); // oldest first
-            let to_remove = backups.len() - max_keep;
-            for (_, path) in backups.into_iter().take(to_remove) {
-                let _ = std::fs::remove_file(path);
-            }
+    if backups.len() > max_keep {
+        backups.sort_by_key(|b| b.0); // oldest first
+        let to_remove = backups.len() - max_keep;
+        for (_, path) in backups.into_iter().take(to_remove) {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -224,18 +231,7 @@ pub fn store_config_atomic_at(path: &Path, cfg: &MichadameConfig) -> Result<(), 
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn save_replay_config(
-    replay: &crate::replay::config::ReplayConfig,
-) -> Result<(), confy::ConfyError> {
-    if cfg!(test) {
-        return Ok(());
-    }
-    let path = confy::get_configuration_file_path("michadame", None)?;
-    save_replay_config_at(&path, replay)
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 fn save_replay_config_at(
     path: &std::path::Path,
     replay: &crate::replay::config::ReplayConfig,
@@ -247,144 +243,131 @@ fn save_replay_config_at(
     store_config_atomic_at(path, &cfg)
 }
 
-pub fn build_profile_from_state(state: &AppState) -> Profile {
-    Profile {
-        video_format_fourcc: state
-            .hardware
-            .supported_formats
-            .get(state.hardware.selected_format_index)
-            .map(|f| f.fourcc.clone()),
-        crt_filter: Some(state.crt_filter.load(Ordering::Relaxed)),
-        scaler_filter: Some(state.scaler_filter.load(Ordering::Relaxed)),
-        color_range: Some(state.color_range.load(Ordering::Relaxed)),
-        pixelate_filter_enabled: Some(state.video.pixelate_filter_enabled),
+fn populate_profile_crt_fields(profile: &mut Profile, state: &AppState) {
+    profile.video_format_fourcc = state
+        .hardware
+        .supported_formats
+        .get(state.hardware.selected_format_index)
+        .map(|f| f.fourcc.clone());
+    profile.crt_filter = Some(state.crt_filter.load(Ordering::Relaxed));
+    profile.selected_crt_filter = Some(state.selected_crt_filter as u8);
+    profile.scaler_filter = Some(state.scaler_filter.load(Ordering::Relaxed));
+    profile.color_range = Some(state.color_range.load(Ordering::Relaxed));
+    profile.pixelate_filter_enabled = Some(state.video.pixelate_filter_enabled);
+    profile.crt_hard_scan = Some(state.crt.hard_scan);
+    profile.crt_warp_x = Some(state.crt.warp_x);
+    profile.crt_warp_y = Some(state.crt.warp_y);
+    profile.crt_shadow_mask = Some(state.crt.shadow_mask);
+    profile.crt_brightboost = Some(state.crt.brightboost);
+    profile.crt_hard_bloom_pix = Some(state.crt.hard_bloom_pix);
+    profile.crt_hard_bloom_scan = Some(state.crt.hard_bloom_scan);
+    profile.crt_bloom_amount = Some(state.crt.bloom_amount);
+    profile.crt_shape = Some(state.crt.shape);
+    profile.crt_hard_pix = Some(state.crt.hard_pix);
+    profile.active_halo_preset = Some(state.active_halo_preset.clone());
+    profile.active_beam_preset = Some(state.active_beam_preset.clone());
+}
 
-        crt_hard_scan: Some(state.crt.hard_scan),
-        crt_warp_x: Some(state.crt.warp_x),
-        crt_warp_y: Some(state.crt.warp_y),
-        crt_shadow_mask: Some(state.crt.shadow_mask),
-        crt_brightboost: Some(state.crt.brightboost),
-        crt_hard_bloom_pix: Some(state.crt.hard_bloom_pix),
-        crt_hard_bloom_scan: Some(state.crt.hard_bloom_scan),
-        crt_bloom_amount: Some(state.crt.bloom_amount),
-        crt_shape: Some(state.crt.shape),
-        crt_hard_pix: Some(state.crt.hard_pix),
-        use_magenta_background: Some(state.video.use_magenta_background),
-        retro_pc_frame: Some(state.video.retro_pc_frame),
-        retro_pc_frame_dark_mode: Some(state.video.retro_pc_frame_dark_mode),
-        retro_pc_ambient_glow: Some(state.video.retro_pc_ambient_glow),
-        retro_software_mouse: Some(state.video.retro_software_mouse),
-        lights_off_night_mode: Some(state.video.lights_off_night_mode),
-        realistic_light_switch: Some(state.video.realistic_light_switch),
-        night_mode_glow_intensity: Some(state.video.night_mode_glow_intensity),
-        crt_glass_enabled: Some(state.video.crt_glass_enabled),
-        crt_glass_intensity: Some(state.video.crt_glass_intensity),
-        crt_glass_glossiness: Some(state.video.crt_glass_glossiness),
-        crt_glass_ceiling_light_enabled: Some(state.video.crt_glass_ceiling_light_enabled),
-        crt_glass_photographer_enabled: Some(state.video.crt_glass_photographer_enabled),
-        crt_glass_photographer_intensity: Some(state.video.crt_glass_photographer_intensity),
-        crt_glass_flash_enabled: Some(state.video.crt_glass_flash_enabled),
-        crt_glass_flash_intensity: Some(state.video.crt_glass_flash_intensity),
-        horizontal_stretch: Some(state.video.horizontal_stretch),
-        fsr1_sharpness: Some(state.video.fsr1_sharpness),
-        median_filter_enabled: Some(state.video.median_filter_enabled),
-        median_mix: Some(state.video.median_mix),
-        deinterlace_filter_enabled: Some(state.video.deinterlace_filter_enabled),
-        deinterlace_mode: Some(state.video.deinterlace_mode),
-        deinterlace_blend: Some(state.video.deinterlace_blend),
-        deinterlace_motion_threshold: Some(state.video.deinterlace_motion_threshold),
-        deinterlace_line_spacing: Some(state.video.deinterlace_line_spacing),
-        deinterlace_spatial_mix: Some(state.video.deinterlace_spatial_mix),
-        vibrance: None,
-        brightness: Some(state.video.brightness),
-        gamma: Some(state.video.gamma),
-        overscan_x: Some(state.video.overscan_x),
-        overscan_y: Some(state.video.overscan_y),
-        underscan_x: Some(state.video.underscan_x),
-        underscan_y: Some(state.video.underscan_y),
-        border_crop_left: Some(state.video.border_crop_left),
-        border_crop_right: Some(state.video.border_crop_right),
-        border_crop_top: Some(state.video.border_crop_top),
-        border_crop_bottom: Some(state.video.border_crop_bottom),
+fn populate_profile_frame_and_glass_fields(profile: &mut Profile, state: &AppState) {
+    profile.use_magenta_background = Some(state.video.use_magenta_background);
+    profile.retro_pc_frame = Some(state.video.retro_pc_frame);
+    profile.retro_pc_frame_dark_mode = Some(state.video.retro_pc_frame_dark_mode);
+    profile.retro_pc_ambient_glow = Some(state.video.retro_pc_ambient_glow);
+    profile.retro_software_mouse = Some(state.video.retro_software_mouse);
+    profile.lights_off_night_mode = Some(state.video.lights_off_night_mode);
+    profile.realistic_light_switch = Some(state.video.realistic_light_switch);
+    profile.night_mode_glow_intensity = Some(state.video.night_mode_glow_intensity);
+    profile.crt_glass_enabled = Some(state.video.crt_glass_enabled);
+    profile.crt_glass_intensity = Some(state.video.crt_glass_intensity);
+    profile.crt_glass_glossiness = Some(state.video.crt_glass_glossiness);
+    profile.crt_glass_ceiling_light_enabled = Some(state.video.crt_glass_ceiling_light_enabled);
+    profile.crt_glass_photographer_enabled = Some(state.video.crt_glass_photographer_enabled);
+    profile.crt_glass_photographer_intensity = Some(state.video.crt_glass_photographer_intensity);
+    profile.crt_glass_flash_enabled = Some(state.video.crt_glass_flash_enabled);
+    profile.crt_glass_flash_intensity = Some(state.video.crt_glass_flash_intensity);
+}
 
-        selected_crt_filter: Some(state.selected_crt_filter as u8),
-        active_halo_preset: Some(state.active_halo_preset.clone()),
-        active_beam_preset: Some(state.active_beam_preset.clone()),
-        halo_brightboost: None,
-        halo_brightboost1: None,
-        halo_beam_min: None,
-        halo_beam_max: None,
-        halo_beam_size: None,
-        halo_h_sharp: None,
-        halo_glow: None,
-        halo_bloom: None,
-        halo_halation: None,
-        halo_shadow_mask: None,
-        halo_masksize: None,
-        halo_maskstr: None,
-        halo_mcut: None,
-        halo_slotmask: None,
-        halo_slotmask1: None,
-        halo_double_slot: None,
-        halo_smoothmask: None,
-        halo_zoom: None,
-        halo_intensity: None,
-        halo_corner_size: None,
-        halo_curvature: None,
-
-        beam_frames_per_hz: Some(state.beam.frames_per_hz),
-        beam_target_hz: Some(state.beam.target_hz),
-        beam_gamma: Some(state.beam.gamma),
-        beam_gain_vs_blur: Some(state.beam.gain_vs_blur),
-        beam_fps_divisor: Some(state.beam.fps_divisor),
-        beam_lcd_anti_retention: Some(state.beam.lcd_anti_retention),
-        beam_lcd_inversion_compensation_slew: Some(state.beam.lcd_inversion_compensation_slew),
-        beam_scan_direction: Some(state.beam.scan_direction),
-        beam_splitscreen: Some(state.beam.splitscreen),
-        beam_splitscreen_x: Some(state.beam.splitscreen_x),
-        beam_splitscreen_y: Some(state.beam.splitscreen_y),
-        beam_splitscreen_border_px: Some(state.beam.splitscreen_border_px),
-        beam_splitscreen_match_brightness: Some(state.beam.splitscreen_match_brightness),
-
-        cathode_interference_enabled: Some(state.cathode_interference.enabled),
-        cathode_intensity: Some(state.cathode_interference.intensity),
-        cathode_frequency: Some(state.cathode_interference.frequency),
-        cathode_randomization: Some(state.cathode_interference.randomization),
-        cathode_electricity_glow: Some(state.cathode_interference.electricity_glow),
-        cathode_flicker_depth: Some(state.cathode_interference.flicker_depth),
-        cathode_interference: Some(state.cathode_interference.interference),
-        cathode_lightbulb_effect: Some(state.cathode_interference.lightbulb_effect),
-
-        video_resolution: if state.hardware.selected_resolution.0 > 0 {
-            Some(state.hardware.selected_resolution)
-        } else {
-            None
-        },
-        video_framerate: if state.hardware.selected_framerate > 0 {
-            Some(state.hardware.selected_framerate)
-        } else {
-            None
-        },
-
-        fft_filter_enabled: Some(state.video.fft_filter_enabled),
-        fft_mask_save_name: if state.fft_mask_save_name.trim().is_empty() {
-            None
-        } else {
-            Some(
-                crate::config::fft_masks::sanitize_mask_name(&state.fft_mask_save_name)
-                    .unwrap_or_else(|_| state.fft_mask_save_name.clone()),
-            )
-        },
-
-        audio_source: state.hardware.selected_audio_source_name.clone(),
-        audio_buffer_size: Some(state.hardware.audio_buffer_size),
-        audio_sample_rate: Some(state.hardware.audio_sample_rate),
-        audio_sample_format: Some(state.hardware.audio_sample_format.clone()),
-        master_volume: Some(state.hardware.master_volume),
-
-        audio_filter: Some(state.replay.config.audio_filter.clone()),
-        popup_under_crt: Some(state.dict.popup_under_crt),
+fn sanitized_fft_mask_name(raw_name: &str) -> Option<String> {
+    if raw_name.trim().is_empty() {
+        return None;
     }
+    Some(
+        crate::config::fft_masks::sanitize_mask_name(raw_name)
+            .unwrap_or_else(|_| raw_name.to_string()),
+    )
+}
+
+fn populate_profile_video_fields(profile: &mut Profile, state: &AppState) {
+    profile.horizontal_stretch = Some(state.video.horizontal_stretch);
+    profile.fsr1_sharpness = Some(state.video.fsr1_sharpness);
+    profile.median_filter_enabled = Some(state.video.median_filter_enabled);
+    profile.median_mix = Some(state.video.median_mix);
+    profile.deinterlace_filter_enabled = Some(state.video.deinterlace_filter_enabled);
+    profile.deinterlace_mode = Some(state.video.deinterlace_mode);
+    profile.deinterlace_blend = Some(state.video.deinterlace_blend);
+    profile.deinterlace_motion_threshold = Some(state.video.deinterlace_motion_threshold);
+    profile.deinterlace_line_spacing = Some(state.video.deinterlace_line_spacing);
+    profile.deinterlace_spatial_mix = Some(state.video.deinterlace_spatial_mix);
+    profile.brightness = Some(state.video.brightness);
+    profile.gamma = Some(state.video.gamma);
+    profile.overscan_x = Some(state.video.overscan_x);
+    profile.overscan_y = Some(state.video.overscan_y);
+    profile.underscan_x = Some(state.video.underscan_x);
+    profile.underscan_y = Some(state.video.underscan_y);
+    profile.border_crop_left = Some(state.video.border_crop_left);
+    profile.border_crop_right = Some(state.video.border_crop_right);
+    profile.border_crop_top = Some(state.video.border_crop_top);
+    profile.border_crop_bottom = Some(state.video.border_crop_bottom);
+    profile.video_resolution =
+        (state.hardware.selected_resolution.0 > 0).then_some(state.hardware.selected_resolution);
+    profile.video_framerate =
+        (state.hardware.selected_framerate > 0).then_some(state.hardware.selected_framerate);
+    profile.fft_filter_enabled = Some(state.video.fft_filter_enabled);
+    profile.fft_mask_save_name = sanitized_fft_mask_name(&state.fft_mask_save_name);
+}
+
+fn populate_profile_beam_and_cathode_fields(profile: &mut Profile, state: &AppState) {
+    profile.beam_frames_per_hz = Some(state.beam.frames_per_hz);
+    profile.beam_target_hz = Some(state.beam.target_hz);
+    profile.beam_gamma = Some(state.beam.gamma);
+    profile.beam_gain_vs_blur = Some(state.beam.gain_vs_blur);
+    profile.beam_fps_divisor = Some(state.beam.fps_divisor);
+    profile.beam_lcd_anti_retention = Some(state.beam.lcd_anti_retention);
+    profile.beam_lcd_inversion_compensation_slew = Some(state.beam.lcd_inversion_compensation_slew);
+    profile.beam_scan_direction = Some(state.beam.scan_direction);
+    profile.beam_splitscreen = Some(state.beam.splitscreen);
+    profile.beam_splitscreen_x = Some(state.beam.splitscreen_x);
+    profile.beam_splitscreen_y = Some(state.beam.splitscreen_y);
+    profile.beam_splitscreen_border_px = Some(state.beam.splitscreen_border_px);
+    profile.beam_splitscreen_match_brightness = Some(state.beam.splitscreen_match_brightness);
+    profile.cathode_interference_enabled = Some(state.cathode_interference.enabled);
+    profile.cathode_intensity = Some(state.cathode_interference.intensity);
+    profile.cathode_frequency = Some(state.cathode_interference.frequency);
+    profile.cathode_randomization = Some(state.cathode_interference.randomization);
+    profile.cathode_electricity_glow = Some(state.cathode_interference.electricity_glow);
+    profile.cathode_flicker_depth = Some(state.cathode_interference.flicker_depth);
+    profile.cathode_interference = Some(state.cathode_interference.interference);
+    profile.cathode_lightbulb_effect = Some(state.cathode_interference.lightbulb_effect);
+}
+
+fn populate_profile_audio_and_ui_fields(profile: &mut Profile, state: &AppState) {
+    profile.audio_source = state.hardware.selected_audio_source_name.clone();
+    profile.audio_buffer_size = Some(state.hardware.audio_buffer_size);
+    profile.audio_sample_rate = Some(state.hardware.audio_sample_rate);
+    profile.audio_sample_format = Some(state.hardware.audio_sample_format.clone());
+    profile.master_volume = Some(state.hardware.master_volume);
+    profile.audio_filter = Some(state.replay.config.audio_filter.clone());
+    profile.popup_under_crt = Some(state.dict.popup_under_crt);
+}
+
+pub fn build_profile_from_state(state: &AppState) -> Profile {
+    let mut profile = Profile::default();
+    populate_profile_crt_fields(&mut profile, state);
+    populate_profile_frame_and_glass_fields(&mut profile, state);
+    populate_profile_video_fields(&mut profile, state);
+    populate_profile_beam_and_cathode_fields(&mut profile, state);
+    populate_profile_audio_and_ui_fields(&mut profile, state);
+    profile
 }
 
 pub fn sync_active_profile_in_state(state: &mut AppState) {
@@ -393,7 +376,7 @@ pub fn sync_active_profile_in_state(state: &mut AppState) {
     let current_profile_data = build_profile_from_state(state);
     if state.video_player.is_some() {
         state.video_profile = current_profile_data;
-    } else if state.gamescope_hook.as_ref().map_or(false, |g| g.is_active) {
+    } else if state.gamescope_hook.as_ref().is_some_and(|g| g.is_active) {
         state.gamescope_profile = current_profile_data;
     } else if state.pc98.is_active {
         state.pc98_profile = current_profile_data;
@@ -482,26 +465,23 @@ pub fn save_global_hardware_config(state: &mut AppState) {
     save_config(state);
 }
 
-fn populate_config_from_state(cfg: &mut MichadameConfig, state: &AppState) {
-    cfg.replay = state.replay.config.clone();
-    cfg.video_device = Some(state.hardware.selected_video_device.clone());
-    cfg.usb_device = state.hardware.selected_usb_device.clone();
-    if state.video_player.is_none()
+fn is_default_capture_mode(state: &AppState) -> bool {
+    state.video_player.is_none()
         && state.gamescope_hook.is_none()
         && !state.pc98.is_active
         && !state.pc88.is_active
         && !state.ps5.is_active
-    {
-        cfg.video_resolution = if state.hardware.selected_resolution.0 > 0 {
-            Some(state.hardware.selected_resolution)
-        } else {
-            None
-        };
-        cfg.video_framerate = if state.hardware.selected_framerate > 0 {
-            Some(state.hardware.selected_framerate)
-        } else {
-            None
-        };
+}
+
+fn populate_config_hardware_and_audio(cfg: &mut MichadameConfig, state: &AppState) {
+    cfg.replay = state.replay.config.clone();
+    cfg.video_device = Some(state.hardware.selected_video_device.clone());
+    cfg.usb_device = state.hardware.selected_usb_device.clone();
+    if is_default_capture_mode(state) {
+        cfg.video_resolution = (state.hardware.selected_resolution.0 > 0)
+            .then_some(state.hardware.selected_resolution);
+        cfg.video_framerate =
+            (state.hardware.selected_framerate > 0).then_some(state.hardware.selected_framerate);
     }
     cfg.video_hwdec = Some(state.hardware.video_hwdec);
     cfg.reset_usb_on_startup = Some(state.ui.reset_usb_on_startup);
@@ -511,6 +491,9 @@ fn populate_config_from_state(cfg: &mut MichadameConfig, state: &AppState) {
     cfg.audio_sample_rate = Some(state.hardware.audio_sample_rate);
     cfg.audio_sample_format = Some(state.hardware.audio_sample_format.clone());
     cfg.master_volume = Some(state.hardware.master_volume);
+}
+
+fn populate_config_ocr_and_ui(cfg: &mut MichadameConfig, state: &AppState) {
     cfg.ocr_backend = Some(state.ocr.backend);
     cfg.ocr_sticky_distance = Some(state.ocr.sticky_distance);
     cfg.ocr_hide_overlay = Some(state.ocr.hide_overlay);
@@ -526,6 +509,10 @@ fn populate_config_from_state(cfg: &mut MichadameConfig, state: &AppState) {
         .scale
         .manual
         .map(crate::ui::scaling::sanitize_manual_scale);
+    cfg.popup_under_crt = Some(state.dict.popup_under_crt);
+}
+
+fn populate_config_presets_and_subsystems(cfg: &mut MichadameConfig, state: &AppState) {
     cfg.active_halo_preset = state.active_halo_preset.clone();
     cfg.halo_presets = state.halo_presets.clone();
     cfg.active_beam_preset = state.active_beam_preset.clone();
@@ -533,7 +520,6 @@ fn populate_config_from_state(cfg: &mut MichadameConfig, state: &AppState) {
     cfg.default_halo = Some(state.halo.clone());
     cfg.default_beam = Some(state.beam_defaults.clone());
     cfg.default_cathode_interference = Some(state.cathode_interference_defaults.clone());
-    cfg.popup_under_crt = Some(state.dict.popup_under_crt);
     cfg.retro_pc_system = state.retro_pc_system;
     cfg.gamescope_launcher_script = Some(state.gamescope_launcher_script.clone());
     cfg.selected_steam_game = state.selected_steam_game.clone();
@@ -547,67 +533,64 @@ fn populate_config_from_state(cfg: &mut MichadameConfig, state: &AppState) {
     ps5_cfg.normalize_framegen();
     cfg.ps5 = ps5_cfg;
     cfg.audio_reactive = state.audio_reactive.clone();
+}
 
+fn populate_config_profiles(cfg: &mut MichadameConfig, state: &AppState) {
     let current_profile_data = build_profile_from_state(state);
+    cfg.video_profile = Some(state.video_profile.clone());
+    cfg.gamescope_profile = Some(state.gamescope_profile.clone());
+    cfg.pc98_profile = Some(state.pc98_profile.clone());
+    cfg.pc88_profile = Some(state.pc88_profile.clone());
+    cfg.ps5_profile = Some(state.ps5_profile.clone());
+
     if state.video_player.is_some() {
         cfg.video_profile = Some(current_profile_data);
-        cfg.gamescope_profile = Some(state.gamescope_profile.clone());
-        cfg.pc98_profile = Some(state.pc98_profile.clone());
-        cfg.pc88_profile = Some(state.pc88_profile.clone());
-        cfg.ps5_profile = Some(state.ps5_profile.clone());
-    } else if state.gamescope_hook.as_ref().map_or(false, |g| g.is_active) {
+    } else if state.gamescope_hook.as_ref().is_some_and(|g| g.is_active) {
         cfg.gamescope_profile = Some(current_profile_data);
-        cfg.video_profile = Some(state.video_profile.clone());
-        cfg.pc98_profile = Some(state.pc98_profile.clone());
-        cfg.pc88_profile = Some(state.pc88_profile.clone());
-        cfg.ps5_profile = Some(state.ps5_profile.clone());
     } else if state.pc98.is_active {
         cfg.pc98_profile = Some(current_profile_data);
-        cfg.video_profile = Some(state.video_profile.clone());
-        cfg.gamescope_profile = Some(state.gamescope_profile.clone());
-        cfg.pc88_profile = Some(state.pc88_profile.clone());
-        cfg.ps5_profile = Some(state.ps5_profile.clone());
     } else if state.pc88.is_active {
         cfg.pc88_profile = Some(current_profile_data);
-        cfg.video_profile = Some(state.video_profile.clone());
-        cfg.gamescope_profile = Some(state.gamescope_profile.clone());
-        cfg.pc98_profile = Some(state.pc98_profile.clone());
-        cfg.ps5_profile = Some(state.ps5_profile.clone());
     } else if state.ps5.is_active {
         cfg.ps5_profile = Some(current_profile_data);
-        cfg.video_profile = Some(state.video_profile.clone());
-        cfg.gamescope_profile = Some(state.gamescope_profile.clone());
-        cfg.pc98_profile = Some(state.pc98_profile.clone());
-        cfg.pc88_profile = Some(state.pc88_profile.clone());
     } else {
         let mut profiles = state.profiles.clone();
         profiles.insert(state.active_profile.clone(), current_profile_data);
         cfg.active_profile = state.active_profile.clone();
         cfg.profiles = profiles;
-        cfg.video_profile = Some(state.video_profile.clone());
-        cfg.gamescope_profile = Some(state.gamescope_profile.clone());
-        cfg.pc98_profile = Some(state.pc98_profile.clone());
-        cfg.pc88_profile = Some(state.pc88_profile.clone());
-        cfg.ps5_profile = Some(state.ps5_profile.clone());
     }
+}
 
+fn apply_steam_deck_config_overrides(
+    cfg: &mut MichadameConfig,
+    state: &AppState,
+    deck: &crate::steam_deck::SteamDeckState,
+) {
+    cfg.video_device = None;
+    cfg.usb_device = None;
+    cfg.video_resolution = None;
+    cfg.video_framerate = None;
+    cfg.reset_usb_on_startup = Some(false);
+    cfg.video_profile = None;
+    cfg.gamescope_profile = Some(state.gamescope_profile.clone());
+    cfg.pc88_profile = Some(state.pc88_profile.clone());
+    cfg.pc98_profile = Some(state.pc98_profile.clone());
+    // save_global_hardware_config_at can also be called without sync_active_profile.
+    let current_profile_data = build_profile_from_state(state);
+    match deck.source {
+        crate::steam_deck::Source::Steam => cfg.gamescope_profile = Some(current_profile_data),
+        crate::steam_deck::Source::Pc88 => cfg.pc88_profile = Some(current_profile_data),
+        crate::steam_deck::Source::Pc98 => cfg.pc98_profile = Some(current_profile_data),
+    }
+}
+
+fn populate_config_from_state(cfg: &mut MichadameConfig, state: &AppState) {
+    populate_config_hardware_and_audio(cfg, state);
+    populate_config_ocr_and_ui(cfg, state);
+    populate_config_presets_and_subsystems(cfg, state);
+    populate_config_profiles(cfg, state);
     if let Some(deck) = &state.steam_deck {
-        cfg.video_device = None;
-        cfg.usb_device = None;
-        cfg.video_resolution = None;
-        cfg.video_framerate = None;
-        cfg.reset_usb_on_startup = Some(false);
-        cfg.video_profile = None;
-        cfg.gamescope_profile = Some(state.gamescope_profile.clone());
-        cfg.pc88_profile = Some(state.pc88_profile.clone());
-        cfg.pc98_profile = Some(state.pc98_profile.clone());
-        // save_global_hardware_config_at can also be called without sync_active_profile.
-        let current_profile_data = build_profile_from_state(state);
-        match deck.source {
-            crate::steam_deck::Source::Steam => cfg.gamescope_profile = Some(current_profile_data),
-            crate::steam_deck::Source::Pc88 => cfg.pc88_profile = Some(current_profile_data),
-            crate::steam_deck::Source::Pc98 => cfg.pc98_profile = Some(current_profile_data),
-        }
+        apply_steam_deck_config_overrides(cfg, state, deck);
     }
 }
 
@@ -631,18 +614,7 @@ pub fn save_global_hardware_config_at(
     store_config_atomic_at(path, &cfg)
 }
 
-fn sanitize_finite_f32(val: Option<f32>, default: f32, min: f32, max: f32) -> f32 {
-    let fallback = if default.is_finite() {
-        default.clamp(min, max)
-    } else {
-        min
-    };
-    val.filter(|v| v.is_finite())
-        .unwrap_or(fallback)
-        .clamp(min, max)
-}
-
-pub fn apply_profile_to_state(state: &mut AppState, profile: &Profile) -> bool {
+fn apply_profile_crt_settings(state: &mut AppState, profile: &Profile) {
     state
         .crt_filter
         .store(profile.crt_filter.unwrap_or(0), Ordering::Relaxed);
@@ -661,73 +633,104 @@ pub fn apply_profile_to_state(state: &mut AppState, profile: &Profile) -> bool {
         Ordering::Relaxed,
     );
     state.video.pixelate_filter_enabled = profile.pixelate_filter_enabled.unwrap_or(false);
+    state.crt.hard_scan = sanitize_opt_f32(profile.crt_hard_scan, DefaultValue(-8.0), -20.0..=0.0);
+    state.crt.hard_pix = sanitize_opt_f32(profile.crt_hard_pix, DefaultValue(-3.0), -20.0..=0.0);
+    state.crt.brightboost = sanitize_opt_f32(profile.crt_brightboost, DefaultValue(1.0), 0.0..=4.0);
+    state.crt.warp_x = sanitize_opt_f32(profile.crt_warp_x, DefaultValue(0.031), 0.0..=0.5);
+    state.crt.warp_y = sanitize_opt_f32(profile.crt_warp_y, DefaultValue(0.041), 0.0..=0.5);
+    state.crt.shadow_mask = sanitize_opt_f32(profile.crt_shadow_mask, DefaultValue(3.0), 0.0..=4.0);
+    state.crt.hard_bloom_pix =
+        sanitize_opt_f32(profile.crt_hard_bloom_pix, DefaultValue(-1.5), -4.0..=0.0);
+    state.crt.hard_bloom_scan =
+        sanitize_opt_f32(profile.crt_hard_bloom_scan, DefaultValue(-2.0), -8.0..=0.0);
+    state.crt.bloom_amount =
+        sanitize_opt_f32(profile.crt_bloom_amount, DefaultValue(0.15), 0.0..=2.0);
+    state.crt.shape = sanitize_opt_f32(profile.crt_shape, DefaultValue(2.0), 0.0..=10.0);
+}
 
-    state.crt.hard_scan = sanitize_finite_f32(profile.crt_hard_scan, -8.0, -20.0, 0.0);
-    state.crt.hard_pix = sanitize_finite_f32(profile.crt_hard_pix, -3.0, -20.0, 0.0);
-    state.crt.brightboost = sanitize_finite_f32(profile.crt_brightboost, 1.0, 0.0, 4.0);
-    state.crt.warp_x = sanitize_finite_f32(profile.crt_warp_x, 0.031, 0.0, 0.5);
-    state.crt.warp_y = sanitize_finite_f32(profile.crt_warp_y, 0.041, 0.0, 0.5);
-    state.crt.shadow_mask = sanitize_finite_f32(profile.crt_shadow_mask, 3.0, 0.0, 4.0);
-    state.crt.hard_bloom_pix = sanitize_finite_f32(profile.crt_hard_bloom_pix, -1.5, -4.0, 0.0);
-    state.crt.hard_bloom_scan = sanitize_finite_f32(profile.crt_hard_bloom_scan, -2.0, -8.0, 0.0);
-    state.crt.bloom_amount = sanitize_finite_f32(profile.crt_bloom_amount, 0.15, 0.0, 2.0);
-    state.crt.shape = sanitize_finite_f32(profile.crt_shape, 2.0, 0.0, 10.0);
-
+fn apply_profile_frame_and_glass(state: &mut AppState, profile: &Profile) {
     state.video.use_magenta_background = profile.use_magenta_background.unwrap_or(false);
     state.video.retro_pc_frame = profile.retro_pc_frame.unwrap_or(false);
     state.video.retro_pc_frame_dark_mode = profile.retro_pc_frame_dark_mode.unwrap_or(false);
     state.video.retro_pc_ambient_glow =
-        sanitize_finite_f32(profile.retro_pc_ambient_glow, 0.55, 0.0, 1.0);
+        sanitize_opt_f32(profile.retro_pc_ambient_glow, DefaultValue(0.55), 0.0..=1.0);
     state.video.retro_software_mouse = profile.retro_software_mouse.unwrap_or(false);
     state.video.lights_off_night_mode = profile.lights_off_night_mode.unwrap_or(false);
     state.video.realistic_light_switch = profile.realistic_light_switch.unwrap_or(false);
     state.video.light_switch_flicker_start = None;
-    state.video.night_mode_glow_intensity =
-        sanitize_finite_f32(profile.night_mode_glow_intensity, 0.0, 0.0, 1.0);
-
+    state.video.night_mode_glow_intensity = sanitize_opt_f32(
+        profile.night_mode_glow_intensity,
+        DefaultValue(0.0),
+        0.0..=1.0,
+    );
     state.video.crt_glass_enabled = profile.crt_glass_enabled.unwrap_or(false);
     state.video.crt_glass_intensity =
-        sanitize_finite_f32(profile.crt_glass_intensity, 0.25, 0.0, 1.0);
+        sanitize_opt_f32(profile.crt_glass_intensity, DefaultValue(0.25), 0.0..=1.0);
     state.video.crt_glass_glossiness =
-        sanitize_finite_f32(profile.crt_glass_glossiness, 0.50, 0.0, 1.0);
+        sanitize_opt_f32(profile.crt_glass_glossiness, DefaultValue(0.50), 0.0..=1.0);
     state.video.crt_glass_ceiling_light_enabled =
         profile.crt_glass_ceiling_light_enabled.unwrap_or(true);
     state.video.crt_glass_photographer_enabled =
         profile.crt_glass_photographer_enabled.unwrap_or(false);
-    state.video.crt_glass_photographer_intensity =
-        sanitize_finite_f32(profile.crt_glass_photographer_intensity, 0.50, 0.0, 1.0);
+    state.video.crt_glass_photographer_intensity = sanitize_opt_f32(
+        profile.crt_glass_photographer_intensity,
+        DefaultValue(0.50),
+        0.0..=1.0,
+    );
     state.video.crt_glass_flash_enabled = profile.crt_glass_flash_enabled.unwrap_or(false);
-    state.video.crt_glass_flash_intensity =
-        sanitize_finite_f32(profile.crt_glass_flash_intensity, 0.70, 0.0, 1.0);
+    state.video.crt_glass_flash_intensity = sanitize_opt_f32(
+        profile.crt_glass_flash_intensity,
+        DefaultValue(0.70),
+        0.0..=1.0,
+    );
+}
 
-    state.video.horizontal_stretch = sanitize_finite_f32(profile.horizontal_stretch, 1.0, 0.5, 1.5);
-    state.video.fsr1_sharpness = sanitize_finite_f32(
+fn apply_profile_video_filters(state: &mut AppState, profile: &Profile) {
+    state.video.horizontal_stretch =
+        sanitize_opt_f32(profile.horizontal_stretch, DefaultValue(1.0), 0.5..=1.5);
+    state.video.fsr1_sharpness = sanitize_opt_f32(
         profile.fsr1_sharpness,
-        crate::video::gpu::DEFAULT_FSR1_SHARPNESS,
-        0.0,
-        1.0,
+        DefaultValue(crate::video::gpu::DEFAULT_FSR1_SHARPNESS),
+        0.0..=1.0,
     );
     state.video.median_filter_enabled = profile.median_filter_enabled.unwrap_or(false);
-    state.video.median_mix = sanitize_finite_f32(profile.median_mix, 1.0, 0.0, 1.0);
+    state.video.median_mix = sanitize_opt_f32(profile.median_mix, DefaultValue(1.0), 0.0..=1.0);
     state.video.deinterlace_filter_enabled = profile.deinterlace_filter_enabled.unwrap_or(false);
     state.video.deinterlace_mode = profile.deinterlace_mode.unwrap_or(0);
-    state.video.deinterlace_blend = sanitize_finite_f32(profile.deinterlace_blend, 0.5, 0.0, 1.0);
-    state.video.deinterlace_motion_threshold =
-        sanitize_finite_f32(profile.deinterlace_motion_threshold, 0.08, 0.01, 0.5);
-    state.video.deinterlace_line_spacing =
-        sanitize_finite_f32(profile.deinterlace_line_spacing, 1.0, 0.5, 3.0);
-    state.video.deinterlace_spatial_mix =
-        sanitize_finite_f32(profile.deinterlace_spatial_mix, 0.75, 0.0, 1.0);
-    state.video.brightness = sanitize_finite_f32(profile.brightness, 1.0, 0.0, 3.0);
-    state.video.gamma = sanitize_finite_f32(profile.gamma, 1.0, 0.2, 3.0);
-    state.video.overscan_x = sanitize_finite_f32(profile.overscan_x, 0.0, -0.2, 0.2);
-    state.video.overscan_y = sanitize_finite_f32(profile.overscan_y, 0.0, -0.2, 0.2);
-    state.video.underscan_x = sanitize_finite_f32(profile.underscan_x, 0.0, -0.2, 0.3);
-    state.video.underscan_y = sanitize_finite_f32(profile.underscan_y, 0.0, -0.2, 0.3);
-    state.video.border_crop_left = sanitize_finite_f32(profile.border_crop_left, 0.0, 0.0, 0.2);
-    state.video.border_crop_right = sanitize_finite_f32(profile.border_crop_right, 0.0, 0.0, 0.2);
-    state.video.border_crop_top = sanitize_finite_f32(profile.border_crop_top, 0.0, 0.0, 0.2);
-    state.video.border_crop_bottom = sanitize_finite_f32(profile.border_crop_bottom, 0.0, 0.0, 0.2);
+    state.video.deinterlace_blend =
+        sanitize_opt_f32(profile.deinterlace_blend, DefaultValue(0.5), 0.0..=1.0);
+    state.video.deinterlace_motion_threshold = sanitize_opt_f32(
+        profile.deinterlace_motion_threshold,
+        DefaultValue(0.08),
+        0.01..=0.5,
+    );
+    state.video.deinterlace_line_spacing = sanitize_opt_f32(
+        profile.deinterlace_line_spacing,
+        DefaultValue(1.0),
+        0.5..=3.0,
+    );
+    state.video.deinterlace_spatial_mix = sanitize_opt_f32(
+        profile.deinterlace_spatial_mix,
+        DefaultValue(0.75),
+        0.0..=1.0,
+    );
+    state.video.brightness = sanitize_opt_f32(profile.brightness, DefaultValue(1.0), 0.0..=3.0);
+    state.video.gamma = sanitize_opt_f32(profile.gamma, DefaultValue(1.0), 0.2..=3.0);
+}
+
+fn apply_profile_geometry_and_presets(state: &mut AppState, profile: &Profile) {
+    state.video.overscan_x = sanitize_opt_f32(profile.overscan_x, DefaultValue(0.0), -0.2..=0.2);
+    state.video.overscan_y = sanitize_opt_f32(profile.overscan_y, DefaultValue(0.0), -0.2..=0.2);
+    state.video.underscan_x = sanitize_opt_f32(profile.underscan_x, DefaultValue(0.0), -0.2..=0.3);
+    state.video.underscan_y = sanitize_opt_f32(profile.underscan_y, DefaultValue(0.0), -0.2..=0.3);
+    state.video.border_crop_left =
+        sanitize_opt_f32(profile.border_crop_left, DefaultValue(0.0), 0.0..=0.2);
+    state.video.border_crop_right =
+        sanitize_opt_f32(profile.border_crop_right, DefaultValue(0.0), 0.0..=0.2);
+    state.video.border_crop_top =
+        sanitize_opt_f32(profile.border_crop_top, DefaultValue(0.0), 0.0..=0.2);
+    state.video.border_crop_bottom =
+        sanitize_opt_f32(profile.border_crop_bottom, DefaultValue(0.0), 0.0..=0.2);
     if let Some(ref preset_name) = profile.active_halo_preset {
         state.apply_halo_preset(preset_name);
     }
@@ -735,246 +738,280 @@ pub fn apply_profile_to_state(state: &mut AppState, profile: &Profile) -> bool {
         state.apply_beam_preset(preset_name);
     }
     state.video.vibrance = state.halo.vibrance;
+}
 
-    let def_beam = state.beam_defaults.clone();
-    state.beam.frames_per_hz = sanitize_finite_f32(
+fn migrate_legacy_beam_anti_retention(beam: &mut crate::app::models::BeamSettings) {
+    if beam.lcd_anti_retention
+        && (beam.gain_vs_blur - 0.7).abs() < 1e-4
+        && (beam.lcd_inversion_compensation_slew - 0.001).abs() < 1e-5
+        && (beam.frames_per_hz - 2.0).abs() < 1e-4
+    {
+        beam.lcd_anti_retention = false;
+        beam.gain_vs_blur = 0.75;
+    }
+}
+
+fn apply_profile_beam_splitscreen(
+    beam: &mut crate::app::models::BeamSettings,
+    def: &crate::app::models::BeamSettings,
+    profile: &Profile,
+) {
+    beam.scan_direction = profile
+        .beam_scan_direction
+        .unwrap_or(def.scan_direction)
+        .min(4);
+    beam.splitscreen = profile.beam_splitscreen.unwrap_or(def.splitscreen);
+    beam.splitscreen_x = sanitize_opt_f32(
+        profile.beam_splitscreen_x,
+        DefaultValue(def.splitscreen_x),
+        0.0..=1.0,
+    );
+    beam.splitscreen_y = sanitize_opt_f32(
+        profile.beam_splitscreen_y,
+        DefaultValue(def.splitscreen_y),
+        0.0..=1.0,
+    );
+    beam.splitscreen_border_px = profile
+        .beam_splitscreen_border_px
+        .unwrap_or(def.splitscreen_border_px)
+        .min(32);
+    beam.splitscreen_match_brightness = profile
+        .beam_splitscreen_match_brightness
+        .unwrap_or(def.splitscreen_match_brightness);
+}
+
+fn apply_profile_beam_settings(state: &mut AppState, profile: &Profile) {
+    let def = state.beam_defaults.clone();
+    state.beam.frames_per_hz = sanitize_opt_f32(
         profile.beam_frames_per_hz,
-        def_beam.frames_per_hz,
-        1.0,
-        16.0,
+        DefaultValue(def.frames_per_hz),
+        1.0..=16.0,
     );
     state.beam.target_hz = profile
         .beam_target_hz
-        .unwrap_or(def_beam.target_hz)
+        .unwrap_or(def.target_hz)
         .clamp(60, 480);
-    state.beam.gamma = sanitize_finite_f32(profile.beam_gamma, def_beam.gamma, 1.0, 5.0);
-    state.beam.gain_vs_blur =
-        sanitize_finite_f32(profile.beam_gain_vs_blur, def_beam.gain_vs_blur, 0.01, 1.0);
-    state.beam.fps_divisor =
-        sanitize_finite_f32(profile.beam_fps_divisor, def_beam.fps_divisor, 0.05, 1.0);
+    state.beam.gamma = sanitize_opt_f32(profile.beam_gamma, DefaultValue(def.gamma), 1.0..=5.0);
+    state.beam.gain_vs_blur = sanitize_opt_f32(
+        profile.beam_gain_vs_blur,
+        DefaultValue(def.gain_vs_blur),
+        0.01..=1.0,
+    );
+    state.beam.fps_divisor = sanitize_opt_f32(
+        profile.beam_fps_divisor,
+        DefaultValue(def.fps_divisor),
+        0.05..=1.0,
+    );
     state.beam.lcd_anti_retention = profile
         .beam_lcd_anti_retention
-        .unwrap_or(def_beam.lcd_anti_retention);
-    state.beam.lcd_inversion_compensation_slew = sanitize_finite_f32(
+        .unwrap_or(def.lcd_anti_retention);
+    state.beam.lcd_inversion_compensation_slew = sanitize_opt_f32(
         profile.beam_lcd_inversion_compensation_slew,
-        def_beam.lcd_inversion_compensation_slew,
-        0.0,
-        0.05,
+        DefaultValue(def.lcd_inversion_compensation_slew),
+        0.0..=0.05,
     );
-    state.beam.scan_direction = profile
-        .beam_scan_direction
-        .unwrap_or(def_beam.scan_direction)
-        .min(4);
-    state.beam.splitscreen = profile.beam_splitscreen.unwrap_or(def_beam.splitscreen);
-    state.beam.splitscreen_x =
-        sanitize_finite_f32(profile.beam_splitscreen_x, def_beam.splitscreen_x, 0.0, 1.0);
-    state.beam.splitscreen_y =
-        sanitize_finite_f32(profile.beam_splitscreen_y, def_beam.splitscreen_y, 0.0, 1.0);
-    state.beam.splitscreen_border_px = profile
-        .beam_splitscreen_border_px
-        .unwrap_or(def_beam.splitscreen_border_px)
-        .min(32);
-    state.beam.splitscreen_match_brightness = profile
-        .beam_splitscreen_match_brightness
-        .unwrap_or(def_beam.splitscreen_match_brightness);
-    if state.beam.lcd_anti_retention
-        && (state.beam.gain_vs_blur - 0.7).abs() < 1e-4
-        && (state.beam.lcd_inversion_compensation_slew - 0.001).abs() < 1e-5
-        && (state.beam.frames_per_hz - 2.0).abs() < 1e-4
+    apply_profile_beam_splitscreen(&mut state.beam, &def, profile);
+    migrate_legacy_beam_anti_retention(&mut state.beam);
+}
+
+fn apply_profile_cathode_settings(state: &mut AppState, profile: &Profile) {
+    let def = state.cathode_interference_defaults.clone();
+    let unit = |val, default| sanitize_opt_f32(val, DefaultValue(default), 0.0..=1.0);
+    let c = &mut state.cathode_interference;
+    c.enabled = profile.cathode_interference_enabled.unwrap_or(def.enabled);
+    c.intensity = unit(profile.cathode_intensity, def.intensity);
+    c.frequency = sanitize_opt_f32(
+        profile.cathode_frequency,
+        DefaultValue(def.frequency),
+        0.1..=5.0,
+    );
+    c.randomization = unit(profile.cathode_randomization, def.randomization);
+    c.electricity_glow = unit(profile.cathode_electricity_glow, def.electricity_glow);
+    c.flicker_depth = unit(profile.cathode_flicker_depth, def.flicker_depth);
+    c.interference = unit(profile.cathode_interference, def.interference);
+    c.lightbulb_effect = unit(profile.cathode_lightbulb_effect, def.lightbulb_effect);
+}
+
+fn apply_profile_video_format(state: &mut AppState, profile: &Profile) {
+    let Some(fourcc) = &profile.video_format_fourcc else {
+        return;
+    };
+    let Some(idx) = state
+        .hardware
+        .supported_formats
+        .iter()
+        .position(|f| f.fourcc == *fourcc)
+    else {
+        return;
+    };
+    state.hardware.selected_format_index = idx;
+    let Some(res) = profile.video_resolution else {
+        return;
+    };
+    let Some(res_info) = state.hardware.supported_formats[idx]
+        .resolutions
+        .iter()
+        .find(|r| (r.width, r.height) == res)
+    else {
+        return;
+    };
+    state.hardware.selected_resolution = res;
+    if let Some(fps) = profile
+        .video_framerate
+        .filter(|fps| res_info.framerates.contains(fps))
     {
-        state.beam.lcd_anti_retention = false;
-        state.beam.gain_vs_blur = 0.75;
+        state.hardware.selected_framerate = fps;
     }
+}
 
-    let def_cathode = state.cathode_interference_defaults.clone();
-    state.cathode_interference.enabled = profile
-        .cathode_interference_enabled
-        .unwrap_or(def_cathode.enabled);
-    state.cathode_interference.intensity =
-        sanitize_finite_f32(profile.cathode_intensity, def_cathode.intensity, 0.0, 1.0);
-    state.cathode_interference.frequency =
-        sanitize_finite_f32(profile.cathode_frequency, def_cathode.frequency, 0.1, 5.0);
-    state.cathode_interference.randomization = sanitize_finite_f32(
-        profile.cathode_randomization,
-        def_cathode.randomization,
-        0.0,
-        1.0,
-    );
-    state.cathode_interference.electricity_glow = sanitize_finite_f32(
-        profile.cathode_electricity_glow,
-        def_cathode.electricity_glow,
-        0.0,
-        1.0,
-    );
-    state.cathode_interference.flicker_depth = sanitize_finite_f32(
-        profile.cathode_flicker_depth,
-        def_cathode.flicker_depth,
-        0.0,
-        1.0,
-    );
-    state.cathode_interference.interference = sanitize_finite_f32(
-        profile.cathode_interference,
-        def_cathode.interference,
-        0.0,
-        1.0,
-    );
-    state.cathode_interference.lightbulb_effect = sanitize_finite_f32(
-        profile.cathode_lightbulb_effect,
-        def_cathode.lightbulb_effect,
-        0.0,
-        1.0,
-    );
-
-    // Video format / resolution / framerate
-    if !state.hardware.supported_formats.is_empty() {
-        if let Some(fourcc) = &profile.video_format_fourcc {
-            if let Some(idx) = state
-                .hardware
-                .supported_formats
-                .iter()
-                .position(|f| f.fourcc == *fourcc)
-            {
-                state.hardware.selected_format_index = idx;
-                if let Some(res) = profile.video_resolution {
-                    if state.hardware.supported_formats[idx]
-                        .resolutions
-                        .iter()
-                        .any(|r| (r.width, r.height) == res)
-                    {
-                        state.hardware.selected_resolution = res;
-                        if let Some(fps) = profile.video_framerate {
-                            if let Some(res_info) = state.hardware.supported_formats[idx]
-                                .resolutions
-                                .iter()
-                                .find(|r| (r.width, r.height) == res)
-                            {
-                                if res_info.framerates.contains(&fps) {
-                                    state.hardware.selected_framerate = fps;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+fn restore_profile_fft_mask(state: &mut AppState, canonical_name: &str) {
+    let stream_res = state
+        .latest_frame
+        .as_ref()
+        .map(|f| (f.width, f.height))
+        .unwrap_or(state.hardware.selected_resolution);
+    if stream_res.0 == 0 || stream_res.1 == 0 {
+        return;
+    }
+    match crate::config::fft_masks::load_mask(canonical_name, stream_res) {
+        Ok((data, fft_res, mask_thresh, black_thresh)) => {
+            state.fft_mask_data = data;
+            state.fft_mask_resolution = fft_res;
+            state.fft_mask_threshold = mask_thresh;
+            state.fft_black_threshold = black_thresh;
+            state.fft_mask_dirty = true;
+        }
+        Err(e) => {
+            tracing::warn!("Failed to restore FFT mask '{}': {}", canonical_name, e);
+            state.error(format!(
+                "Failed to restore FFT mask '{}': {}",
+                canonical_name, e
+            ));
         }
     }
+}
 
-    // FFT mask filter
+fn apply_profile_fft_mask(state: &mut AppState, profile: &Profile) {
     state.video.fft_filter_enabled = profile.fft_filter_enabled.unwrap_or(false);
-    if let Some(mask_name) = &profile.fft_mask_save_name {
-        let canonical_name = crate::config::fft_masks::sanitize_mask_name(mask_name)
-            .unwrap_or_else(|_| mask_name.clone());
-        state.fft_mask_save_name = canonical_name.clone();
-        if state.video.fft_filter_enabled && !canonical_name.is_empty() {
-            let stream_res = state
-                .latest_frame
-                .as_ref()
-                .map(|f| (f.width, f.height))
-                .unwrap_or(state.hardware.selected_resolution);
-            if stream_res.0 > 0 && stream_res.1 > 0 {
-                match crate::config::fft_masks::load_mask(&canonical_name, stream_res) {
-                    Ok((data, fft_res, mask_thresh, black_thresh)) => {
-                        state.fft_mask_data = data;
-                        state.fft_mask_resolution = fft_res;
-                        state.fft_mask_threshold = mask_thresh;
-                        state.fft_black_threshold = black_thresh;
-                        state.fft_mask_dirty = true;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to restore FFT mask '{}': {}", canonical_name, e);
-                        state.error(format!(
-                            "Failed to restore FFT mask '{}': {}",
-                            canonical_name, e
-                        ));
-                    }
-                }
-            }
-        }
-    } else {
+    let Some(mask_name) = &profile.fft_mask_save_name else {
         state.fft_mask_save_name.clear();
+        return;
+    };
+    let canonical_name = crate::config::fft_masks::sanitize_mask_name(mask_name)
+        .unwrap_or_else(|_| mask_name.clone());
+    state.fft_mask_save_name = canonical_name.clone();
+    if state.video.fft_filter_enabled && !canonical_name.is_empty() {
+        restore_profile_fft_mask(state, &canonical_name);
     }
+}
 
-    // Audio filter
+fn has_audio_source(state: &AppState, name: &str) -> bool {
+    state
+        .hardware
+        .audio_sources
+        .iter()
+        .any(|(_, source)| source == name)
+}
+
+fn apply_profile_audio_source(state: &mut AppState, source: &str) -> bool {
+    if state.hardware.selected_audio_source_name.as_deref() == Some(source) {
+        return false;
+    }
+    if !has_audio_source(state, source) {
+        return false;
+    }
+    state.hardware.selected_audio_source_name = Some(source.to_string());
+    true
+}
+
+fn apply_profile_audio_settings(state: &mut AppState, profile: &Profile) -> bool {
     if let Some(ref filter) = profile.audio_filter {
         state.replay.config.audio_filter = filter.clone();
         state.replay.sync_audio_filter();
     }
 
-    // Audio device settings
-    let mut audio_hardware_changed = false;
-    if let Some(ref source) = profile.audio_source {
-        if state.hardware.selected_audio_source_name.as_ref() != Some(source) {
-            if state
-                .hardware
-                .audio_sources
-                .iter()
-                .any(|(_, name)| name == source)
-            {
-                state.hardware.selected_audio_source_name = Some(source.clone());
-                audio_hardware_changed = true;
-            }
-        }
-    }
-    if let Some(buf) = profile.audio_buffer_size {
-        if state.hardware.audio_buffer_size != buf {
-            state.hardware.audio_buffer_size = buf;
-            audio_hardware_changed = true;
-        }
-    }
-    if let Some(rate) = profile.audio_sample_rate {
-        if state.hardware.audio_sample_rate != rate {
-            state.hardware.audio_sample_rate = rate;
-            audio_hardware_changed = true;
-        }
-    }
-    if let Some(ref fmt) = profile.audio_sample_format {
-        if &state.hardware.audio_sample_format != fmt {
-            state.hardware.audio_sample_format = fmt.clone();
-            audio_hardware_changed = true;
-        }
-    }
+    let mut audio_hardware_changed = profile
+        .audio_source
+        .as_deref()
+        .is_some_and(|source| apply_profile_audio_source(state, source));
 
-    if let Some(under) = profile.popup_under_crt {
-        state.dict.popup_under_crt = under;
+    if let Some(buf) = profile
+        .audio_buffer_size
+        .filter(|&buf| state.hardware.audio_buffer_size != buf)
+    {
+        state.hardware.audio_buffer_size = buf;
+        audio_hardware_changed = true;
     }
-
+    if let Some(rate) = profile
+        .audio_sample_rate
+        .filter(|&rate| state.hardware.audio_sample_rate != rate)
+    {
+        state.hardware.audio_sample_rate = rate;
+        audio_hardware_changed = true;
+    }
+    if let Some(fmt) = profile
+        .audio_sample_format
+        .as_ref()
+        .filter(|&fmt| &state.hardware.audio_sample_format != fmt)
+    {
+        state.hardware.audio_sample_format = fmt.clone();
+        audio_hardware_changed = true;
+    }
     if let Some(vol) = profile.master_volume {
-        state.set_master_volume(sanitize_finite_f32(Some(vol), 1.0, 0.0, 1.0));
+        state.set_master_volume(sanitize_opt_f32(Some(vol), DefaultValue(1.0), 0.0..=1.0));
     }
 
     audio_hardware_changed
 }
 
-pub fn apply_hardware_devices_from_config(state: &mut AppState, cfg: &MichadameConfig) {
-    if state.steam_deck.is_some() {
-        return;
+pub fn apply_profile_to_state(state: &mut AppState, profile: &Profile) -> bool {
+    apply_profile_crt_settings(state, profile);
+    apply_profile_frame_and_glass(state, profile);
+    apply_profile_video_filters(state, profile);
+    apply_profile_geometry_and_presets(state, profile);
+    apply_profile_beam_settings(state, profile);
+    apply_profile_cathode_settings(state, profile);
+    apply_profile_video_format(state, profile);
+    apply_profile_fft_mask(state, profile);
+    if let Some(under) = profile.popup_under_crt {
+        state.dict.popup_under_crt = under;
     }
-    if let Some(saved_device) = &cfg.video_device {
-        if state.hardware.video_devices.contains(saved_device) {
-            state.hardware.selected_video_device = saved_device.clone();
-        }
-    }
-    if let Some(saved_usb) = &cfg.usb_device {
-        if state
-            .hardware
-            .usb_devices
-            .iter()
-            .any(|(id, _)| id == saved_usb)
-        {
-            state.hardware.selected_usb_device = Some(saved_usb.clone());
-        }
-    }
-    if let Some(saved_source) = &cfg.audio_source {
-        if state
-            .hardware
-            .audio_sources
-            .iter()
-            .any(|(_, name)| name == saved_source)
-        {
-            state.hardware.selected_audio_source_name = Some(saved_source.clone());
-        }
-    }
+    apply_profile_audio_settings(state, profile)
+}
 
+fn apply_capture_and_audio_devices(state: &mut AppState, cfg: &MichadameConfig) {
+    if let Some(dev) = cfg
+        .video_device
+        .as_ref()
+        .filter(|&d| state.hardware.video_devices.contains(d))
+    {
+        state.hardware.selected_video_device = dev.clone();
+    }
+    if let Some(usb) = cfg
+        .usb_device
+        .as_ref()
+        .filter(|&u| state.hardware.usb_devices.iter().any(|(id, _)| id == u))
+    {
+        state.hardware.selected_usb_device = Some(usb.clone());
+    }
+    if let Some(source) = cfg
+        .audio_source
+        .as_deref()
+        .filter(|&s| has_audio_source(state, s))
+    {
+        state.hardware.selected_audio_source_name = Some(source.to_string());
+    }
+    if let Some(mic) = cfg
+        .mic
+        .device_name
+        .as_deref()
+        .filter(|&m| has_audio_source(state, m))
+    {
+        state.mic.config.device_name = Some(mic.to_string());
+    }
+}
+
+fn trigger_device_probes_and_usb_reset(state: &mut AppState, cfg: &MichadameConfig) {
     if !state.hardware.selected_video_device.is_empty() {
         if cfg!(test) {
             crate::video::types::apply_saved_format_config(state, cfg);
@@ -988,33 +1025,37 @@ pub fn apply_hardware_devices_from_config(state: &mut AppState, cfg: &MichadameC
         state.start_async_usb_reset(None, true);
     }
 
-    if let Some(saved_mic) = &cfg.mic.device_name {
-        if state
-            .hardware
-            .audio_sources
-            .iter()
-            .any(|(_, name)| name == saved_mic)
-        {
-            state.mic.config.device_name = Some(saved_mic.clone());
-        }
+    let probe_opts = crate::app::stream::CameraFormatProbeOptions::default();
+    if state
+        .webcam
+        .config
+        .device
+        .as_ref()
+        .is_some_and(|d| state.hardware.video_devices.contains(d) && !cfg!(test))
+    {
+        state.request_webcam_formats_probe(None, probe_opts);
     }
-
-    if let Some(dev) = state.webcam.config.device.clone() {
-        if state.hardware.video_devices.contains(&dev) && !cfg!(test) {
-            state.request_webcam_formats_probe(None, false, false);
-        }
-    }
-    if let Some(tdev) = state.webcam.config.vtuber.tracking_device.clone() {
-        if state.hardware.video_devices.contains(&tdev) && !cfg!(test) {
-            state.request_vtuber_formats_probe(None, false, false);
-        }
+    if state
+        .webcam
+        .config
+        .vtuber
+        .tracking_device
+        .as_ref()
+        .is_some_and(|tdev| state.hardware.video_devices.contains(tdev) && !cfg!(test))
+    {
+        state.request_vtuber_formats_probe(None, probe_opts);
     }
 }
 
-pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
-    if state.config_load_error.is_none() {
-        state.loaded_config_base = Some(cfg.clone());
+pub fn apply_hardware_devices_from_config(state: &mut AppState, cfg: &MichadameConfig) {
+    if state.steam_deck.is_some() {
+        return;
     }
+    apply_capture_and_audio_devices(state, cfg);
+    trigger_device_probes_and_usb_reset(state, cfg);
+}
+
+fn apply_config_profiles_and_modes(state: &mut AppState, cfg: &MichadameConfig) {
     state.hardware.video_hwdec = cfg.video_hwdec.unwrap_or(true);
     state.replay.config = cfg.replay.clone();
     state.replay.sync_audio_filter();
@@ -1041,6 +1082,9 @@ pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
         .clone()
         .unwrap_or_else(crate::gamescope::steam::default_launcher_script_path);
     state.selected_steam_game = cfg.selected_steam_game.clone();
+}
+
+fn apply_config_emulators_and_ps5(state: &mut AppState, cfg: &MichadameConfig) {
     state.pc98.config = cfg.pc98.clone();
     if !state.pc98.config.games_dir.trim().is_empty() {
         if cfg!(test) {
@@ -1064,7 +1108,9 @@ pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
             state.ps5.config.psn_account_id_b64 = tok.account_id_b64.clone();
         }
     }
+}
 
+fn apply_config_audio_and_ocr(state: &mut AppState, cfg: &MichadameConfig) {
     state.hardware.audio_buffer_size = cfg.audio_buffer_size.unwrap_or(1024);
     state.hardware.audio_sample_rate = cfg.audio_sample_rate.unwrap_or(48000);
     state.hardware.audio_sample_format = cfg
@@ -1072,37 +1118,38 @@ pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
         .clone()
         .unwrap_or_else(|| "S16LE".to_string());
     if let Some(vol) = cfg.master_volume {
-        state.set_master_volume(sanitize_finite_f32(Some(vol), 1.0, 0.0, 1.0));
+        state.set_master_volume(sanitize_opt_f32(Some(vol), DefaultValue(1.0), 0.0..=1.0));
     }
 
     if !cfg.has_shown_first_run_warning.unwrap_or(false) {
         state.ui.show_first_run_dialog = true;
     }
     state.ocr.set_backend(cfg.ocr_backend.unwrap_or_default());
-    state.ocr.sticky_distance = sanitize_finite_f32(cfg.ocr_sticky_distance, 0.6, 0.0, 10.0);
+    state.ocr.sticky_distance =
+        sanitize_opt_f32(cfg.ocr_sticky_distance, DefaultValue(0.6), 0.0..=10.0);
     state.ocr.hide_overlay = cfg.ocr_hide_overlay.unwrap_or(false);
     state.ocr.timeout_seconds = cfg.ocr_timeout_seconds.unwrap_or(45);
     state.ocr.constant_scanning = cfg.ocr_constant_scanning.unwrap_or(false);
-    state.ocr.scan_interval_secs = sanitize_finite_f32(
+    state.ocr.scan_interval_secs = sanitize_opt_f32(
         cfg.ocr_scan_interval_secs,
-        crate::ocr::models::DEFAULT_SCAN_INTERVAL_SECS,
-        crate::ocr::models::MIN_SCAN_INTERVAL_SECS,
-        crate::ocr::models::MAX_SCAN_INTERVAL_SECS,
+        DefaultValue(crate::ocr::models::DEFAULT_SCAN_INTERVAL_SECS),
+        crate::ocr::models::MIN_SCAN_INTERVAL_SECS..=crate::ocr::models::MAX_SCAN_INTERVAL_SECS,
     );
-    state.ocr.max_dropoff_secs = sanitize_finite_f32(
+    state.ocr.max_dropoff_secs = sanitize_opt_f32(
         cfg.ocr_max_dropoff_secs,
-        crate::ocr::models::DEFAULT_MAX_DROPOFF_SECS,
-        crate::ocr::models::MIN_MAX_DROPOFF_SECS,
-        crate::ocr::models::MAX_MAX_DROPOFF_SECS,
+        DefaultValue(crate::ocr::models::DEFAULT_MAX_DROPOFF_SECS),
+        crate::ocr::models::MIN_MAX_DROPOFF_SECS..=crate::ocr::models::MAX_MAX_DROPOFF_SECS,
     )
     .max(state.ocr.scan_interval_secs);
-    state.ocr.jitter_tolerance = sanitize_finite_f32(
+    state.ocr.jitter_tolerance = sanitize_opt_f32(
         cfg.ocr_jitter_tolerance,
-        crate::ocr::models::DEFAULT_JITTER_TOLERANCE,
-        crate::ocr::models::MIN_JITTER_TOLERANCE,
-        crate::ocr::models::MAX_JITTER_TOLERANCE,
+        DefaultValue(crate::ocr::models::DEFAULT_JITTER_TOLERANCE),
+        crate::ocr::models::MIN_JITTER_TOLERANCE..=crate::ocr::models::MAX_JITTER_TOLERANCE,
     );
     state.ocr.reset_constant_scan_backoff();
+}
+
+fn apply_config_ui_and_streaming(state: &mut AppState, cfg: &MichadameConfig) {
     state.dict.popup_under_crt = cfg.popup_under_crt.unwrap_or(false);
     state.bank.current_tag = cfg.bank_current_tag.clone().unwrap_or_default();
     state.bank.saved_current_tag = state.bank.current_tag.clone();
@@ -1113,6 +1160,17 @@ pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
     }
     state.mic.config = cfg.mic.clone();
     state.mic.config.voice_changer.ensure_builtin_presets();
+    state.audio_reactive = cfg.audio_reactive.clone();
+    state.audio_reactive.ensure_builtin_presets();
+    state
+        .replay
+        .audio
+        .set_reactive_listening(state.audio_reactive.enabled);
+    state.webcam.config = cfg.webcam.clone();
+    state.webcam.config.ensure_profiles();
+}
+
+fn apply_config_shader_presets(state: &mut AppState, cfg: &MichadameConfig) {
     state.halo_presets = cfg.halo_presets.clone();
     state.active_halo_preset = cfg.active_halo_preset.clone();
     state.ensure_halo_presets();
@@ -1135,14 +1193,7 @@ pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
     }
     if let Some(defaults) = &cfg.default_beam {
         let mut clean = defaults.sanitized();
-        if clean.lcd_anti_retention
-            && (clean.gain_vs_blur - 0.7).abs() < 1e-4
-            && (clean.lcd_inversion_compensation_slew - 0.001).abs() < 1e-5
-            && (clean.frames_per_hz - 2.0).abs() < 1e-4
-        {
-            clean.lcd_anti_retention = false;
-            clean.gain_vs_blur = 0.75;
-        }
+        migrate_legacy_beam_anti_retention(&mut clean);
         state.beam_defaults = clean.clone();
         state.beam = clean;
     }
@@ -1150,41 +1201,50 @@ pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
         state.cathode_interference_defaults = defaults.clone();
         state.cathode_interference = defaults.clone();
     }
-    state.audio_reactive = cfg.audio_reactive.clone();
-    state.audio_reactive.ensure_builtin_presets();
-    state
-        .replay
-        .audio
-        .set_reactive_listening(state.audio_reactive.enabled);
+}
 
-    state.webcam.config = cfg.webcam.clone();
-    state.webcam.config.ensure_profiles();
+fn reapply_config_preset_defaults(state: &mut AppState, cfg: &MichadameConfig) {
+    if let Some(defaults) = cfg
+        .default_halo
+        .as_ref()
+        .filter(|_| state.active_halo_preset == cfg.active_halo_preset)
+    {
+        let clean = defaults.sanitized();
+        state.halo_defaults = clean.clone();
+        state.halo = clean;
+        state.video.vibrance = state.halo.vibrance;
+    }
+    if let Some(defaults) = cfg
+        .default_beam
+        .as_ref()
+        .filter(|_| state.active_beam_preset == cfg.active_beam_preset)
+    {
+        let clean_mask = defaults.mask_preset().sanitized();
+        state.beam.apply_mask_preset(&clean_mask);
+        state.beam_defaults.apply_mask_preset(&clean_mask);
+    }
+}
+
+pub fn apply_config(state: &mut AppState, cfg: &MichadameConfig) {
+    if state.config_load_error.is_none() {
+        state.loaded_config_base = Some(cfg.clone());
+    }
+    apply_config_profiles_and_modes(state, cfg);
+    apply_config_emulators_and_ps5(state, cfg);
+    apply_config_audio_and_ocr(state, cfg);
+    apply_config_ui_and_streaming(state, cfg);
+    apply_config_shader_presets(state, cfg);
     if state.steam_deck.is_some() {
         crate::steam_deck::enforce_restrictions(state);
     }
     apply_hardware_devices_from_config(state, cfg);
 
     state.active_profile = cfg.active_profile.clone();
-
     let profile_to_apply = state.profiles.get(&state.active_profile).cloned();
     if let Some(profile) = profile_to_apply {
         apply_profile_to_state(state, &profile);
     }
-    if let Some(defaults) = &cfg.default_halo {
-        if state.active_halo_preset == cfg.active_halo_preset {
-            let clean = defaults.sanitized();
-            state.halo_defaults = clean.clone();
-            state.halo = clean;
-            state.video.vibrance = state.halo.vibrance;
-        }
-    }
-    if let Some(defaults) = &cfg.default_beam {
-        if state.active_beam_preset == cfg.active_beam_preset {
-            let clean_mask = defaults.mask_preset().sanitized();
-            state.beam.apply_mask_preset(&clean_mask);
-            state.beam_defaults.apply_mask_preset(&clean_mask);
-        }
-    }
+    reapply_config_preset_defaults(state, cfg);
 }
 
 #[cfg(test)]
@@ -1579,9 +1639,11 @@ mod tests {
         assert_eq!(state.halo.corner_size, 0.025);
 
         // Switching source profile must preserve the active Halo preset and its parameters
-        let mut profile = Profile::default();
-        profile.selected_crt_filter = Some(crate::devices::filter_type::CrtFilter::Halo as u8);
-        profile.brightness = Some(1.4);
+        let profile = Profile {
+            selected_crt_filter: Some(crate::devices::filter_type::CrtFilter::Halo as u8),
+            brightness: Some(1.4),
+            ..Default::default()
+        };
 
         apply_profile_to_state(&mut state, &profile);
         assert_eq!(
@@ -1836,10 +1898,12 @@ mod tests {
             std::process::id(),
             crate::replay::now_us()
         ));
-        let mut custom_defaults = crate::app::models::HaloSettings::default();
-        custom_defaults.brightboost = 2.45;
-        custom_defaults.h_sharp = 4.8;
-        custom_defaults.curvature = false;
+        let custom_defaults = crate::app::models::HaloSettings {
+            brightboost: 2.45,
+            h_sharp: 4.8,
+            curvature: false,
+            ..Default::default()
+        };
 
         let cfg = MichadameConfig {
             default_halo: Some(custom_defaults.clone()),
@@ -1863,8 +1927,10 @@ mod tests {
         let path = dir.join("test-config.toml");
         std::fs::write(&path, "original_content = true\n").unwrap();
 
-        let mut state = AppState::default();
-        state.config_load_error = Some("Failed to parse TOML".to_string());
+        let mut state = AppState {
+            config_load_error: Some("Failed to parse TOML".to_string()),
+            ..Default::default()
+        };
 
         let result = save_config_at(&path, &mut state);
         assert!(
@@ -2019,12 +2085,13 @@ crt_brightboost = 1.6
 
     #[test]
     fn test_profile_switch_preserves_distinct_crt_and_glass_settings() {
-        let mut state = AppState::default();
-
         // 1. Configure Dreamcast profile with CRT Lottes, Glass ON, custom glass intensity
-        state.active_profile = "Dreamcast".to_string();
+        let mut state = AppState {
+            active_profile: "Dreamcast".to_string(),
+            selected_crt_filter: crate::devices::filter_type::CrtFilter::Lottes,
+            ..Default::default()
+        };
         state.crt_filter.store(1, Ordering::Relaxed);
-        state.selected_crt_filter = crate::devices::filter_type::CrtFilter::Lottes;
         state.video.crt_glass_enabled = true;
         state.video.crt_glass_intensity = 0.85;
 
@@ -2034,9 +2101,11 @@ crt_brightboost = 1.6
             .insert("Dreamcast".to_string(), dreamcast_profile);
 
         // 2. Configure PS2 profile with CRT Off, Glass OFF
-        let mut ps2_profile = Profile::default();
-        ps2_profile.crt_filter = Some(0);
-        ps2_profile.crt_glass_enabled = Some(false);
+        let ps2_profile = Profile {
+            crt_filter: Some(0),
+            crt_glass_enabled: Some(false),
+            ..Default::default()
+        };
         state.profiles.insert("PS2".to_string(), ps2_profile);
 
         // 3. Switch to PS2 profile
@@ -2072,25 +2141,33 @@ crt_brightboost = 1.6
         let mut state = AppState::default();
 
         // Dreamcast audio filter settings
-        let mut dc_filter = crate::replay::config::AudioFilterConfig::default();
-        dc_filter.enabled = true;
+        let mut dc_filter = crate::replay::config::AudioFilterConfig {
+            enabled: true,
+            ..Default::default()
+        };
         dc_filter.apply_preset(crate::replay::config::FilterPreset::DreamcastNtsc);
 
-        let mut dc_profile = Profile::default();
-        dc_profile.audio_filter = Some(dc_filter.clone());
-        dc_profile.audio_buffer_size = Some(512);
-        dc_profile.audio_sample_rate = Some(48000);
+        let dc_profile = Profile {
+            audio_filter: Some(dc_filter.clone()),
+            audio_buffer_size: Some(512),
+            audio_sample_rate: Some(48000),
+            ..Default::default()
+        };
         state.profiles.insert("Dreamcast".to_string(), dc_profile);
 
         // PS2 audio filter settings
-        let mut ps2_filter = crate::replay::config::AudioFilterConfig::default();
-        ps2_filter.enabled = false;
-        ps2_filter.preset = crate::replay::config::FilterPreset::ConsolePal;
+        let ps2_filter = crate::replay::config::AudioFilterConfig {
+            enabled: false,
+            preset: crate::replay::config::FilterPreset::ConsolePal,
+            ..Default::default()
+        };
 
-        let mut ps2_profile = Profile::default();
-        ps2_profile.audio_filter = Some(ps2_filter.clone());
-        ps2_profile.audio_buffer_size = Some(2048);
-        ps2_profile.audio_sample_rate = Some(44100);
+        let ps2_profile = Profile {
+            audio_filter: Some(ps2_filter.clone()),
+            audio_buffer_size: Some(2048),
+            audio_sample_rate: Some(44100),
+            ..Default::default()
+        };
         state.profiles.insert("PS2".to_string(), ps2_profile);
 
         // Switch to Dreamcast
@@ -2148,8 +2225,10 @@ crt_brightboost = 1.6
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("test-config.toml");
 
-        let mut state = AppState::default();
-        state.active_profile = "Dreamcast".to_string();
+        let mut state = AppState {
+            active_profile: "Dreamcast".to_string(),
+            ..Default::default()
+        };
         state
             .profiles
             .insert("Dreamcast".to_string(), Profile::default());
@@ -2372,14 +2451,18 @@ crt_brightboost = 1.6
             crate::replay::now_us()
         ));
 
-        let mut config = MichadameConfig::default();
-        let mut retro_profile = Profile::default();
-        retro_profile.crt_hard_scan = Some(-15.0);
-        retro_profile.brightness = Some(1.3);
+        let mut config = MichadameConfig {
+            active_profile: "Retro".to_string(),
+            ..Default::default()
+        };
+        let retro_profile = Profile {
+            crt_hard_scan: Some(-15.0),
+            brightness: Some(1.3),
+            ..Default::default()
+        };
         config
             .profiles
             .insert("Retro".to_string(), retro_profile.clone());
-        config.active_profile = "Retro".to_string();
         store_config_atomic_at(&path, &config).unwrap();
 
         let mut state = AppState::default();
@@ -2448,7 +2531,7 @@ crt_brightboost = 1.6
         save_global_hardware_config_at(&path, &state).unwrap();
 
         let loaded: MichadameConfig = confy::load_path(&path).unwrap();
-        assert_eq!(loaded.webcam.enabled, true);
+        assert!(loaded.webcam.enabled);
         assert_eq!(loaded.webcam.device, Some("/dev/video2".to_string()));
         assert_eq!(loaded.webcam.format_fourcc, Some("MJPG".to_string()));
         assert_eq!(loaded.webcam.resolution, Some((1280, 720)));
@@ -2463,7 +2546,7 @@ crt_brightboost = 1.6
 
         let mut fresh_state = AppState::default();
         apply_config(&mut fresh_state, &loaded);
-        assert_eq!(fresh_state.webcam.config.enabled, true);
+        assert!(fresh_state.webcam.config.enabled);
         assert_eq!(
             fresh_state.webcam.config.device,
             Some("/dev/video2".to_string())
@@ -2493,9 +2576,11 @@ crt_brightboost = 1.6
             std::process::id(),
             crate::replay::now_us()
         ));
-        let mut state = AppState::default();
-        state.gamescope_launcher_script = "/custom/path/michadame-gamescope-steam.sh".to_string();
-        state.selected_steam_game = Some("3259780".to_string());
+        let state = AppState {
+            gamescope_launcher_script: "/custom/path/michadame-gamescope-steam.sh".to_string(),
+            selected_steam_game: Some("3259780".to_string()),
+            ..Default::default()
+        };
 
         save_global_hardware_config_at(&path, &state).unwrap();
 
@@ -2597,9 +2682,11 @@ crt_brightboost = 1.6
 
             for step in 0..=10 {
                 let delay_secs = crate::ocr::OcrState::calculate_dropoff_delay_secs(
-                    state.ocr.scan_interval_secs,
-                    state.ocr.max_dropoff_secs,
-                    step,
+                    crate::ocr::models::DropoffDelayInput {
+                        scan_interval_secs: state.ocr.scan_interval_secs,
+                        max_dropoff_secs: state.ocr.max_dropoff_secs,
+                        consecutive_same_scans: step,
+                    },
                 );
                 assert!(delay_secs.is_finite() && delay_secs > 0.0);
                 state.ocr.consecutive_same_scans = step;
@@ -2776,10 +2863,11 @@ crt_brightboost = 1.6
 
     #[test]
     fn test_profile_switching_restores_per_profile_halo_and_beam_presets() {
-        let mut state = AppState::default();
-
         // Configure "PS2" profile with Sony Trinitron (90s) for both Halo and Beam, and 120Hz 2.0 fph
-        state.active_profile = "PS2".to_string();
+        let mut state = AppState {
+            active_profile: "PS2".to_string(),
+            ..Default::default()
+        };
         assert!(state.apply_halo_preset(crate::app::models::HALO_PRESET_SONY_90S));
         assert!(state.apply_beam_preset(crate::app::models::HALO_PRESET_SONY_90S));
         state.beam.frames_per_hz = 2.0;
@@ -2886,17 +2974,21 @@ crt_brightboost = 1.6
             });
         });
 
-        let mut cfg0 = MichadameConfig::default();
-        cfg0.master_volume = Some(0.10);
+        let cfg0 = MichadameConfig {
+            master_volume: Some(0.10),
+            ..Default::default()
+        };
         tx.send(PersistCommand::Save(path.clone(), Box::new(cfg0)))
             .unwrap();
 
         first_started_rx.recv().unwrap();
 
         for step in 1..=5 {
-            let mut cfg = MichadameConfig::default();
-            cfg.master_volume = Some(step as f32 * 0.15);
-            cfg.video_hwdec = Some(step % 2 == 0);
+            let cfg = MichadameConfig {
+                master_volume: Some(step as f32 * 0.15),
+                video_hwdec: Some(step % 2 == 0),
+                ..Default::default()
+            };
             tx.send(PersistCommand::Save(path.clone(), Box::new(cfg)))
                 .unwrap();
         }

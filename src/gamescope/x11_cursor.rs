@@ -66,6 +66,59 @@ pub struct GamescopeX11CursorMonitor {
 unsafe impl Send for GamescopeX11CursorMonitor {}
 unsafe impl Sync for GamescopeX11CursorMonitor {}
 
+unsafe fn decode_cursor_image(
+    image: *const CGamescopeX11CursorImage,
+) -> Option<Arc<GameCursorImage>> {
+    if image.is_null() {
+        return None;
+    }
+    let img = &*image;
+    if img.width == 0 || img.height == 0 || img.rgba_pixels.is_null() {
+        return None;
+    }
+    let count = (img.width as usize) * (img.height as usize) * 4;
+    let slice = std::slice::from_raw_parts(img.rgba_pixels, count);
+    Some(Arc::new(GameCursorImage {
+        width: img.width as u32,
+        height: img.height as u32,
+        xhot: img.xhot as u32,
+        yhot: img.yhot as u32,
+        cursor_serial: img.cursor_serial,
+        rgba_pixels: slice.to_vec(),
+    }))
+}
+
+fn handle_cursor_disconnect(shared: &CursorMonitorShared) {
+    shared.is_cursor_hidden.store(false, Ordering::Release);
+    shared.is_disconnected.store(true, Ordering::Release);
+    *shared.cursor_image.lock().unwrap() = None;
+    tracing::info!("Gamescope X11 display disconnected; cursor monitor stopped");
+}
+
+fn apply_cursor_update(
+    shared: &CursorMonitorShared,
+    hidden: bool,
+    image: Option<Arc<GameCursorImage>>,
+) {
+    shared.is_cursor_hidden.store(hidden, Ordering::Release);
+    if hidden {
+        *shared.cursor_image.lock().unwrap() = None;
+        tracing::info!("Gamescope X11 cursor visibility: hidden=true");
+        return;
+    }
+    if let Some(game_img) = image {
+        tracing::info!(
+            "Gamescope X11 cursor visibility: hidden=false, serial={}, size={}x{}, hotspot=({},{})",
+            game_img.cursor_serial,
+            game_img.width,
+            game_img.height,
+            game_img.xhot,
+            game_img.yhot
+        );
+        *shared.cursor_image.lock().unwrap() = Some(game_img);
+    }
+}
+
 unsafe extern "C" fn on_cursor_changed(
     is_hidden: c_int,
     image: *const CGamescopeX11CursorImage,
@@ -76,46 +129,16 @@ unsafe extern "C" fn on_cursor_changed(
     }
     let shared = &*(user_data as *const Arc<CursorMonitorShared>);
     if is_hidden < 0 {
-        shared.is_cursor_hidden.store(false, Ordering::Release);
-        shared.is_disconnected.store(true, Ordering::Release);
-        let mut guard = shared.cursor_image.lock().unwrap();
-        *guard = None;
-        tracing::info!("Gamescope X11 display disconnected; cursor monitor stopped");
+        handle_cursor_disconnect(shared);
         return;
     }
-
     let hidden = is_hidden != 0;
-    shared.is_cursor_hidden.store(hidden, Ordering::Release);
-
-    if hidden {
-        let mut guard = shared.cursor_image.lock().unwrap();
-        *guard = None;
-        tracing::info!("Gamescope X11 cursor visibility: hidden=true");
-    } else if !image.is_null() {
-        let img = &*image;
-        if img.width > 0 && img.height > 0 && !img.rgba_pixels.is_null() {
-            let count = (img.width as usize) * (img.height as usize) * 4;
-            let slice = std::slice::from_raw_parts(img.rgba_pixels, count);
-            let game_img = Arc::new(GameCursorImage {
-                width: img.width as u32,
-                height: img.height as u32,
-                xhot: img.xhot as u32,
-                yhot: img.yhot as u32,
-                cursor_serial: img.cursor_serial as u64,
-                rgba_pixels: slice.to_vec(),
-            });
-            let mut guard = shared.cursor_image.lock().unwrap();
-            *guard = Some(game_img);
-            tracing::info!(
-                "Gamescope X11 cursor visibility: hidden=false, serial={}, size={}x{}, hotspot=({},{})",
-                img.cursor_serial,
-                img.width,
-                img.height,
-                img.xhot,
-                img.yhot
-            );
-        }
-    }
+    let decoded = if hidden {
+        None
+    } else {
+        decode_cursor_image(image)
+    };
+    apply_cursor_update(shared, hidden, decoded);
 }
 
 impl Drop for GamescopeX11CursorMonitor {
@@ -197,67 +220,7 @@ impl GamescopeX11CursorMonitor {
         let control_bg = Arc::clone(&control);
         let spawn_res = std::thread::Builder::new()
             .name("gamescope-x11-cursor-auto".to_string())
-            .spawn(move || {
-                let is_stopped = || {
-                    control_bg
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .stopped
-                };
-
-                if is_stopped() {
-                    return;
-                }
-
-                if let Some(disp) = find_gamescope_x_display() {
-                    if is_stopped() {
-                        return;
-                    }
-                    if let Ok(c_display) = CString::new(disp.as_str()) {
-                        let callback_raw = Box::into_raw(Box::new(Arc::clone(&shared_bg)));
-                        let monitor = unsafe {
-                            gamescope_x11_cursor_monitor_start(
-                                c_display.as_ptr(),
-                                on_cursor_changed,
-                                callback_raw as *mut c_void,
-                            )
-                        };
-                        if !monitor.is_null() {
-                            let mut guard = control_bg
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if guard.stopped {
-                                drop(guard);
-                                unsafe {
-                                    gamescope_x11_cursor_monitor_stop(monitor);
-                                    drop(Box::from_raw(callback_raw));
-                                }
-                            } else {
-                                tracing::info!(
-                                    "Found Gamescope X11 display: {disp}, started cursor monitor"
-                                );
-                                guard.monitor = monitor;
-                                guard.callback_raw = callback_raw;
-                            }
-                            return;
-                        }
-                        unsafe {
-                            drop(Box::from_raw(callback_raw));
-                        }
-                    }
-                }
-
-                // Back off briefly before marking disconnected so callers never spin-spawn threads.
-                for _ in 0..4 {
-                    if is_stopped() {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                if !is_stopped() {
-                    shared_bg.is_disconnected.store(true, Ordering::Release);
-                }
-            });
+            .spawn(move || run_auto_discovery(shared_bg, control_bg));
 
         if spawn_res.is_err() {
             shared.is_disconnected.store(true, Ordering::Release);
@@ -308,133 +271,185 @@ impl GamescopeX11CursorMonitor {
     }
 }
 
+fn is_monitor_stopped(control: &Mutex<CursorMonitorControl>) -> bool {
+    control
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .stopped
+}
+
+fn attach_auto_monitor(
+    shared: &Arc<CursorMonitorShared>,
+    control: &Mutex<CursorMonitorControl>,
+    display_name: &str,
+) -> bool {
+    let Ok(c_display) = CString::new(display_name) else {
+        return false;
+    };
+    let callback_raw = Box::into_raw(Box::new(Arc::clone(shared)));
+    let monitor = unsafe {
+        gamescope_x11_cursor_monitor_start(
+            c_display.as_ptr(),
+            on_cursor_changed,
+            callback_raw as *mut c_void,
+        )
+    };
+    if monitor.is_null() {
+        unsafe { drop(Box::from_raw(callback_raw)) };
+        return false;
+    }
+    let mut guard = control.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.stopped {
+        drop(guard);
+        unsafe {
+            gamescope_x11_cursor_monitor_stop(monitor);
+            drop(Box::from_raw(callback_raw));
+        }
+        return true;
+    }
+    tracing::info!("Found Gamescope X11 display: {display_name}, started cursor monitor");
+    guard.monitor = monitor;
+    guard.callback_raw = callback_raw;
+    true
+}
+
+fn run_auto_discovery(shared: Arc<CursorMonitorShared>, control: Arc<Mutex<CursorMonitorControl>>) {
+    if is_monitor_stopped(&control) {
+        return;
+    }
+    if let Some(disp) = find_gamescope_x_display() {
+        if is_monitor_stopped(&control) || attach_auto_monitor(&shared, &control, &disp) {
+            return;
+        }
+    }
+    // Back off briefly before marking disconnected so callers never spin-spawn threads.
+    for _ in 0..4 {
+        if is_monitor_stopped(&control) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !is_monitor_stopped(&control) {
+        shared.is_disconnected.store(true, Ordering::Release);
+    }
+}
+
+fn env_display_override() -> Option<String> {
+    ["MICHADAME_GAMESCOPE_DISPLAY", "GAMESCOPE_DISPLAY"]
+        .into_iter()
+        .find_map(|key| {
+            let value = std::env::var(key).ok()?;
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(PathBuf::from(format!("/proc/{pid}/stat"))).ok()?;
+    let rparen = stat.rfind(')')?;
+    let ppid_field = stat[rparen + 1..].split_whitespace().nth(1)?;
+    let ppid = ppid_field.parse::<u32>().ok()?;
+    (ppid > 1).then_some(ppid)
+}
+
+fn is_process_gamescope(pid: u32) -> bool {
+    let comm_matches = std::fs::read_to_string(PathBuf::from(format!("/proc/{pid}/comm")))
+        .is_ok_and(|pcomm| pcomm.trim().contains("gamescope"));
+    if comm_matches {
+        return true;
+    }
+    std::fs::read(PathBuf::from(format!("/proc/{pid}/cmdline")))
+        .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains("gamescope"))
+}
+
+fn has_gamescope_ancestor(start_pid: u32) -> bool {
+    let mut curr_pid = start_pid;
+    for _ in 0..4 {
+        let Some(ppid) = parent_pid(curr_pid) else {
+            return false;
+        };
+        if is_process_gamescope(ppid) {
+            return true;
+        }
+        curr_pid = ppid;
+    }
+    false
+}
+
+fn has_gamescope_environ(proc_path: &std::path::Path) -> bool {
+    let Ok(environ_bytes) = std::fs::read(proc_path.join("environ")) else {
+        return false;
+    };
+    let environ_lossy = String::from_utf8_lossy(&environ_bytes);
+    environ_lossy.contains("GAMESCOPE_")
+        || environ_lossy.contains("LIBEI_SOCKET=gamescope")
+        || environ_lossy.contains("michadame_gamescope")
+}
+
+fn is_gamescope_xwayland(proc_path: &std::path::Path, pid: u32, cmdline_lossy: &str) -> bool {
+    if has_gamescope_ancestor(pid) {
+        return true;
+    }
+    if cmdline_lossy.contains("-force-xrandr-emulation") || cmdline_lossy.contains("gamescope") {
+        return true;
+    }
+    has_gamescope_environ(proc_path)
+}
+
+fn parse_display_arg(part: &[u8], host_disp: Option<&str>) -> Option<(u32, String)> {
+    let s = String::from_utf8_lossy(part);
+    let num_str = s.strip_prefix(':')?;
+    if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if host_disp == Some(s.as_ref()) {
+        return None;
+    }
+    let num = num_str.parse::<u32>().ok()?;
+    Some((num, s.to_string()))
+}
+
+fn collect_proc_display_candidates(
+    entry: &std::fs::DirEntry,
+    host_disp: Option<&str>,
+) -> Vec<(u32, String)> {
+    let file_name = entry.file_name();
+    let pid_str = file_name.to_string_lossy();
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return Vec::new();
+    };
+    let proc_path = entry.path();
+    let Ok(comm) = std::fs::read_to_string(proc_path.join("comm")) else {
+        return Vec::new();
+    };
+    if comm.trim() != "Xwayland" {
+        return Vec::new();
+    }
+    let cmdline_bytes = std::fs::read(proc_path.join("cmdline")).unwrap_or_default();
+    let cmdline_lossy = String::from_utf8_lossy(&cmdline_bytes);
+    if !is_gamescope_xwayland(&proc_path, pid, &cmdline_lossy) {
+        return Vec::new();
+    }
+    cmdline_bytes
+        .split(|&b| b == 0)
+        .filter_map(|part| parse_display_arg(part, host_disp))
+        .collect()
+}
+
 /// Discovers the X11 display number allocated by Gamescope for its nested Xwayland instance.
 pub fn find_gamescope_x_display() -> Option<String> {
-    // 1. Explicit override via environment
-    if let Ok(disp) = std::env::var("MICHADAME_GAMESCOPE_DISPLAY") {
-        let s = disp.trim();
-        if !s.is_empty() {
-            return Some(s.to_string());
-        }
+    if let Some(override_disp) = env_display_override() {
+        return Some(override_disp);
     }
-    if let Ok(disp) = std::env::var("GAMESCOPE_DISPLAY") {
-        let s = disp.trim();
-        if !s.is_empty() {
-            return Some(s.to_string());
-        }
-    }
-
     let host_disp = std::env::var("DISPLAY").ok();
-    let mut candidates: Vec<(u32, String)> = Vec::new();
-
-    // 2. Scan /proc for Xwayland processes spawned by gamescope
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let pid_str = file_name.to_string_lossy();
-            if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-
-            let proc_path = entry.path();
-            let comm_path = proc_path.join("comm");
-            let Ok(comm) = std::fs::read_to_string(&comm_path) else {
-                continue;
-            };
-            if comm.trim() != "Xwayland" {
-                continue;
-            }
-
-            let cmdline_bytes = std::fs::read(proc_path.join("cmdline")).unwrap_or_default();
-            let cmdline_lossy = String::from_utf8_lossy(&cmdline_bytes);
-
-            // Check up to 4 ancestor levels in /proc/<pid>/stat for gamescope
-            let mut is_gamescope_xwayland = false;
-            if let Ok(mut curr_pid) = pid_str.parse::<u32>() {
-                for _ in 0..4 {
-                    let stat_path = PathBuf::from(format!("/proc/{curr_pid}/stat"));
-                    let Ok(stat) = std::fs::read_to_string(&stat_path) else {
-                        break;
-                    };
-                    let Some(rparen) = stat.rfind(')') else {
-                        break;
-                    };
-                    let rest = &stat[rparen + 1..];
-                    let fields: Vec<&str> = rest.split_whitespace().collect();
-                    if fields.len() < 2 {
-                        break;
-                    }
-                    let Ok(ppid) = fields[1].parse::<u32>() else {
-                        break;
-                    };
-                    if ppid <= 1 {
-                        break;
-                    }
-
-                    let parent_comm_path = PathBuf::from(format!("/proc/{ppid}/comm"));
-                    let is_parent_gamescope = std::fs::read_to_string(&parent_comm_path)
-                        .map(|pcomm| pcomm.trim().contains("gamescope"))
-                        .unwrap_or(false);
-
-                    let is_cmd_gamescope = if !is_parent_gamescope {
-                        let parent_cmdline_path = PathBuf::from(format!("/proc/{ppid}/cmdline"));
-                        std::fs::read(&parent_cmdline_path)
-                            .map(|bytes| String::from_utf8_lossy(&bytes).contains("gamescope"))
-                            .unwrap_or(false)
-                    } else {
-                        true
-                    };
-
-                    if is_cmd_gamescope {
-                        is_gamescope_xwayland = true;
-                        break;
-                    }
-                    curr_pid = ppid;
-                }
-            }
-
-            // Gamescope often double-forks Xwayland, reparenting it to systemd --user.
-            // Detect Gamescope's Xwayland via its signature flags or inherited environment.
-            if !is_gamescope_xwayland
-                && (cmdline_lossy.contains("-force-xrandr-emulation")
-                    || cmdline_lossy.contains("gamescope"))
-            {
-                is_gamescope_xwayland = true;
-            }
-
-            if !is_gamescope_xwayland {
-                if let Ok(environ_bytes) = std::fs::read(proc_path.join("environ")) {
-                    let environ_lossy = String::from_utf8_lossy(&environ_bytes);
-                    if environ_lossy.contains("GAMESCOPE_")
-                        || environ_lossy.contains("LIBEI_SOCKET=gamescope")
-                        || environ_lossy.contains("michadame_gamescope")
-                    {
-                        is_gamescope_xwayland = true;
-                    }
-                }
-            }
-
-            if !is_gamescope_xwayland {
-                continue;
-            }
-
-            // Extract display argument from Xwayland's cmdline
-            for part in cmdline_bytes.split(|&b| b == 0) {
-                let s = String::from_utf8_lossy(part);
-                if let Some(num_str) = s.strip_prefix(':') {
-                    if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
-                        if host_disp.as_deref() != Some(s.as_ref()) {
-                            if let Ok(num) = num_str.parse::<u32>() {
-                                candidates.push((num, s.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return None;
+    };
+    let mut candidates: Vec<(u32, String)> = entries
+        .flatten()
+        .flat_map(|entry| collect_proc_display_candidates(&entry, host_disp.as_deref()))
+        .collect();
+    candidates.sort_by_key(|(num, _)| std::cmp::Reverse(*num));
     candidates.into_iter().next().map(|(_, disp)| disp)
 }
 

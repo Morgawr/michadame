@@ -160,11 +160,11 @@ pub fn find_steam_roots() -> Vec<PathBuf> {
     roots
 }
 
-pub fn is_filtered_steam_tool(appid: &str, name: &str) -> bool {
-    if appid == "228980" {
+pub fn is_filtered_steam_tool(game: &SteamGame) -> bool {
+    if game.appid == "228980" {
         return true;
     }
-    let trimmed = name.trim();
+    let trimmed = game.name.trim();
     trimmed.starts_with("Proton ")
         || trimmed.starts_with("Proton -")
         || trimmed.starts_with("Steam Linux Runtime")
@@ -224,51 +224,48 @@ fn read_bvdf_key<'a>(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BvdfSkipStep {
+    tag: u8,
+    depth: usize,
+}
+
+fn skip_fixed_bytes(data: &[u8], pos: &mut usize, len: usize) -> Option<()> {
+    if *pos + len > data.len() {
+        return None;
+    }
+    *pos += len;
+    Some(())
+}
+
+fn skip_utf16le_cstr(data: &[u8], pos: &mut usize) -> Option<()> {
+    while *pos + 2 <= data.len() {
+        let is_nul = data[*pos] == 0 && data[*pos + 1] == 0;
+        *pos += 2;
+        if is_nul {
+            return Some(());
+        }
+    }
+    None
+}
+
 fn skip_bvdf_value(
     data: &[u8],
     pos: &mut usize,
-    tag: u8,
     strings: Option<&[&str]>,
-    depth: usize,
+    step: BvdfSkipStep,
 ) -> Option<()> {
-    match tag {
-        0x00 => {
-            if depth >= MAX_BVDF_DEPTH {
-                return None;
-            }
-            skip_bvdf_map(data, pos, strings, depth + 1)
-        }
+    match step.tag {
+        0x00 if step.depth < MAX_BVDF_DEPTH => skip_bvdf_map(data, pos, strings, step.depth + 1),
         0x01 => {
             let slice = data.get(*pos..)?;
             let nul = slice.iter().position(|&b| b == 0)?;
             *pos += nul + 1;
             Some(())
         }
-        0x02 | 0x03 | 0x04 | 0x06 => {
-            if *pos + 4 > data.len() {
-                return None;
-            }
-            *pos += 4;
-            Some(())
-        }
-        0x05 => {
-            // UTF-16LE null-terminated wide string.
-            while *pos + 2 <= data.len() {
-                let is_nul = data[*pos] == 0 && data[*pos + 1] == 0;
-                *pos += 2;
-                if is_nul {
-                    return Some(());
-                }
-            }
-            None
-        }
-        0x07 | 0x0A => {
-            if *pos + 8 > data.len() {
-                return None;
-            }
-            *pos += 8;
-            Some(())
-        }
+        0x02..=0x04 | 0x06 => skip_fixed_bytes(data, pos, 4),
+        0x05 => skip_utf16le_cstr(data, pos),
+        0x07 | 0x0A => skip_fixed_bytes(data, pos, 8),
         _ => None,
     }
 }
@@ -286,11 +283,11 @@ fn skip_bvdf_map(
             return Some(());
         }
         read_bvdf_key(data, pos, strings)?;
-        skip_bvdf_value(data, pos, tag, strings, depth)?;
+        skip_bvdf_value(data, pos, strings, BvdfSkipStep { tag, depth })?;
     }
 }
 
-fn parse_string_table<'a>(data: &'a [u8], count: usize) -> Option<Vec<&'a str>> {
+fn parse_string_table(data: &[u8], count: usize) -> Option<Vec<&str>> {
     let mut strings = Vec::with_capacity(count.min(4096));
     let mut pos = 0;
     for _ in 0..count {
@@ -320,7 +317,7 @@ fn extract_type_from_common_map(
         if tag == 0x01 && key.eq_ignore_ascii_case("type") {
             found = Some(read_cstr_lossy(data, pos)?);
         } else {
-            skip_bvdf_value(data, pos, tag, strings, depth)?;
+            skip_bvdf_value(data, pos, strings, BvdfSkipStep { tag, depth })?;
         }
     }
 }
@@ -335,24 +332,101 @@ fn extract_appinfo_common_type(data: &[u8], strings: Option<&[&str]>) -> Option<
         }
         let key = read_bvdf_key(data, &mut pos, strings)?;
         if tag == 0x00 && key.eq_ignore_ascii_case("appinfo") {
-            loop {
-                let sub_tag = *data.get(pos)?;
-                pos += 1;
-                if sub_tag == 0x08 || sub_tag == 0x0B {
-                    return None;
-                }
-                let sub_key = read_bvdf_key(data, &mut pos, strings)?;
-                if sub_tag == 0x00 && sub_key.eq_ignore_ascii_case("common") {
-                    return extract_type_from_common_map(data, &mut pos, strings, 2)?;
-                }
-                skip_bvdf_value(data, &mut pos, sub_tag, strings, 2)?;
-            }
+            return extract_common_type_in_appinfo_block(data, &mut pos, strings);
         } else if tag == 0x00 && key.eq_ignore_ascii_case("common") {
             return extract_type_from_common_map(data, &mut pos, strings, 1)?;
         } else {
-            skip_bvdf_value(data, &mut pos, tag, strings, 1)?;
+            skip_bvdf_value(data, &mut pos, strings, BvdfSkipStep { tag, depth: 1 })?;
         }
     }
+}
+
+fn extract_common_type_in_appinfo_block(
+    data: &[u8],
+    pos: &mut usize,
+    strings: Option<&[&str]>,
+) -> Option<String> {
+    loop {
+        let sub_tag = *data.get(*pos)?;
+        *pos += 1;
+        if sub_tag == 0x08 || sub_tag == 0x0B {
+            return None;
+        }
+        let sub_key = read_bvdf_key(data, pos, strings)?;
+        if sub_tag == 0x00 && sub_key.eq_ignore_ascii_case("common") {
+            return extract_type_from_common_map(data, pos, strings, 2)?;
+        }
+        skip_bvdf_value(
+            data,
+            pos,
+            strings,
+            BvdfSkipStep {
+                tag: sub_tag,
+                depth: 2,
+            },
+        )?;
+    }
+}
+
+struct V42ShardLayout {
+    app_count: usize,
+    entry_size: usize,
+    table_start: usize,
+    str_start: usize,
+    kv_start: usize,
+    kv_end: usize,
+    string_count: usize,
+}
+
+fn parse_v42_shard_layout(data: &[u8]) -> Option<V42ShardLayout> {
+    if data.len() < 44 || read_u32_le(data, 0) != Some(APPINFO_MAGIC_V42) {
+        return None;
+    }
+    let app_count = read_u32_le(data, 16)? as usize;
+    let table_size = read_u32_le(data, 20)? as usize;
+    let string_count = read_u32_le(data, 24)? as usize;
+    let string_table_size = read_u32_le(data, 28)? as usize;
+    let kv_data_size = read_u32_le(data, 32)? as usize;
+
+    if app_count == 0 || !table_size.is_multiple_of(app_count) {
+        return None;
+    }
+    let entry_size = table_size / app_count;
+    if entry_size < 12 {
+        return None;
+    }
+    let table_start = 44usize;
+    let str_start = table_start.checked_add(table_size)?;
+    let kv_start = str_start.checked_add(string_table_size)?;
+    let kv_end = kv_start.checked_add(kv_data_size)?;
+    (kv_end <= data.len()).then_some(V42ShardLayout {
+        app_count,
+        entry_size,
+        table_start,
+        str_start,
+        kv_start,
+        kv_end,
+        string_count,
+    })
+}
+
+fn collect_v42_matched_entries(
+    data: &[u8],
+    layout: &V42ShardLayout,
+    wanted_appids: &HashSet<u32>,
+    out_types: &HashMap<u32, String>,
+) -> Option<Vec<(u32, usize, usize)>> {
+    let mut matched = Vec::new();
+    for i in 0..layout.app_count {
+        let entry_off = layout.table_start + i * layout.entry_size;
+        let appid = read_u32_le(data, entry_off)?;
+        let kv_off = read_u32_le(data, entry_off + 4)? as usize;
+        let kv_len = read_u32_le(data, entry_off + 8)? as usize;
+        if wanted_appids.contains(&appid) && !out_types.contains_key(&appid) {
+            matched.push((appid, kv_off, kv_len));
+        }
+    }
+    Some(matched)
 }
 
 fn parse_appinfo_v42_shard(
@@ -360,83 +434,52 @@ fn parse_appinfo_v42_shard(
     wanted_appids: &HashSet<u32>,
     out_types: &mut HashMap<u32, String>,
 ) {
-    if data.len() < 44 || read_u32_le(data, 0) != Some(APPINFO_MAGIC_V42) {
-        return;
-    }
-    let Some(app_count) = read_u32_le(data, 16).map(|v| v as usize) else {
+    let Some(layout) = parse_v42_shard_layout(data) else {
         return;
     };
-    let Some(table_size) = read_u32_le(data, 20).map(|v| v as usize) else {
+    let Some(matched) = collect_v42_matched_entries(data, &layout, wanted_appids, out_types) else {
         return;
     };
-    let Some(string_count) = read_u32_le(data, 24).map(|v| v as usize) else {
-        return;
-    };
-    let Some(string_table_size) = read_u32_le(data, 28).map(|v| v as usize) else {
-        return;
-    };
-    let Some(kv_data_size) = read_u32_le(data, 32).map(|v| v as usize) else {
-        return;
-    };
-
-    if app_count == 0 || table_size % app_count != 0 {
-        return;
-    }
-    let entry_size = table_size / app_count;
-    if entry_size < 12 {
-        return;
-    }
-
-    let table_start = 44usize;
-    let Some(str_start) = table_start.checked_add(table_size) else {
-        return;
-    };
-    let Some(kv_start) = str_start.checked_add(string_table_size) else {
-        return;
-    };
-    let Some(kv_end) = kv_start.checked_add(kv_data_size) else {
-        return;
-    };
-    if kv_end > data.len() {
-        return;
-    }
-
-    let mut matched = Vec::new();
-    for i in 0..app_count {
-        let entry_off = table_start + i * entry_size;
-        let (Some(appid), Some(kv_off), Some(kv_len)) = (
-            read_u32_le(data, entry_off),
-            read_u32_le(data, entry_off + 4),
-            read_u32_le(data, entry_off + 8),
-        ) else {
-            return;
-        };
-        if wanted_appids.contains(&appid) && !out_types.contains_key(&appid) {
-            matched.push((appid, kv_off as usize, kv_len as usize));
-        }
-    }
     if matched.is_empty() {
         return;
     }
-
-    let Some(strings) = parse_string_table(&data[str_start..kv_start], string_count) else {
+    let Some(strings) = parse_string_table(
+        &data[layout.str_start..layout.kv_start],
+        layout.string_count,
+    ) else {
         return;
     };
-    let kv_data = &data[kv_start..kv_end];
+    let kv_data = &data[layout.kv_start..layout.kv_end];
     for (appid, kv_off, kv_len) in matched {
-        let Some(end) = kv_off.checked_add(kv_len) else {
-            continue;
-        };
-        let Some(entry_bytes) = kv_data.get(kv_off..end) else {
+        let Some(entry_bytes) = kv_off
+            .checked_add(kv_len)
+            .and_then(|end| kv_data.get(kv_off..end))
+            .filter(|bytes| bytes.len() > 20)
+        else {
             continue;
         };
         // Each v42 KV blob begins with a 20-byte binary VDF SHA-1 hash.
-        if entry_bytes.len() <= 20 {
-            continue;
-        }
         if let Some(app_type) = extract_appinfo_common_type(&entry_bytes[20..], Some(&strings)) {
             out_types.insert(appid, app_type);
         }
+    }
+}
+
+fn parse_v41_string_table(data: &[u8]) -> Option<Vec<&str>> {
+    let table_off = usize::try_from(read_i64_le(data, 8)?).ok()?;
+    if table_off < 16 || table_off + 4 > data.len() {
+        return None;
+    }
+    let string_count = read_u32_le(data, table_off)? as usize;
+    parse_string_table(&data[table_off + 4..], string_count)
+}
+
+fn parse_monolithic_header(data: &[u8]) -> Option<(usize, usize, Option<Vec<&str>>)> {
+    match read_u32_le(data, 0)? {
+        APPINFO_MAGIC_V39 => Some((8, 40, None)),
+        APPINFO_MAGIC_V40 => Some((8, 60, None)),
+        APPINFO_MAGIC_V41 => Some((16, 60, Some(parse_v41_string_table(data)?))),
+        _ => None,
     }
 }
 
@@ -445,51 +488,20 @@ fn parse_appinfo_monolithic(
     wanted_appids: &HashSet<u32>,
     out_types: &mut HashMap<u32, String>,
 ) {
-    let Some(magic) = read_u32_le(data, 0) else {
+    let Some((mut pos, entry_header_len, strings)) = parse_monolithic_header(data) else {
         return;
     };
-    let (mut pos, entry_header_len, strings) = match magic {
-        APPINFO_MAGIC_V39 => (8usize, 40usize, None),
-        APPINFO_MAGIC_V40 => (8usize, 60usize, None),
-        APPINFO_MAGIC_V41 => {
-            let Some(table_off_i64) = read_i64_le(data, 8) else {
-                return;
-            };
-            let Ok(table_off) = usize::try_from(table_off_i64) else {
-                return;
-            };
-            if table_off < 16 || table_off + 4 > data.len() {
-                return;
-            }
-            let Some(string_count) = read_u32_le(data, table_off).map(|v| v as usize) else {
-                return;
-            };
-            let Some(table) = parse_string_table(&data[table_off + 4..], string_count) else {
-                return;
-            };
-            (16usize, 60usize, Some(table))
-        }
-        _ => return,
-    };
-
     while pos + 4 <= data.len() {
-        let Some(appid) = read_u32_le(data, pos) else {
+        let Some(appid) = read_u32_le(data, pos).filter(|&id| id != 0) else {
             break;
         };
-        pos += 4;
-        if appid == 0 {
-            break;
-        }
-        let Some(size) = read_u32_le(data, pos).map(|v| v as usize) else {
+        let Some(size) = read_u32_le(data, pos + 4).map(|v| v as usize) else {
             break;
         };
-        pos += 4;
-        let Some(entry_end) = pos.checked_add(size) else {
+        pos += 8;
+        let Some(entry_end) = pos.checked_add(size).filter(|&end| end <= data.len()) else {
             break;
         };
-        if entry_end > data.len() {
-            break;
-        }
         if wanted_appids.contains(&appid)
             && !out_types.contains_key(&appid)
             && size > entry_header_len
@@ -503,51 +515,51 @@ fn parse_appinfo_monolithic(
     }
 }
 
+fn load_v42_shards_from_root(
+    root: &Path,
+    wanted_appids: &HashSet<u32>,
+    types: &mut HashMap<u32, String>,
+) {
+    let Ok(entries) = fs::read_dir(root.join("appcache/appinfo")) else {
+        return;
+    };
+    let mut shard_paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("appinfo_") && n.ends_with(".vdf"))
+        })
+        .collect();
+    shard_paths.sort();
+    for shard_path in shard_paths {
+        if types.len() == wanted_appids.len() {
+            break;
+        }
+        if let Ok(bytes) = fs::read(&shard_path) {
+            parse_appinfo_v42_shard(&bytes, wanted_appids, types);
+        }
+    }
+}
+
 fn load_steam_app_types(roots: &[PathBuf], wanted_appids: &HashSet<u32>) -> HashMap<u32, String> {
     let mut types = HashMap::new();
     if wanted_appids.is_empty() {
         return types;
     }
-
     for root in roots {
         if types.len() == wanted_appids.len() {
             break;
         }
-
-        // Steam v42+ sharded appinfo cache (`appcache/appinfo/appinfo_*.vdf`).
-        let shard_dir = root.join("appcache/appinfo");
-        if let Ok(entries) = fs::read_dir(&shard_dir) {
-            let mut shard_paths: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("appinfo_") && n.ends_with(".vdf"))
-                })
-                .collect();
-            shard_paths.sort();
-            for shard_path in shard_paths {
-                if types.len() == wanted_appids.len() {
-                    break;
-                }
-                if let Ok(bytes) = fs::read(&shard_path) {
-                    parse_appinfo_v42_shard(&bytes, wanted_appids, &mut types);
-                }
-            }
-        }
-
+        load_v42_shards_from_root(root, wanted_appids, &mut types);
         if types.len() == wanted_appids.len() {
             break;
         }
-
-        // Legacy monolithic appinfo cache (`appcache/appinfo.vdf`, v39-v41).
-        let monolithic_path = root.join("appcache/appinfo.vdf");
-        if let Ok(bytes) = fs::read(&monolithic_path) {
+        if let Ok(bytes) = fs::read(root.join("appcache/appinfo.vdf")) {
             parse_appinfo_monolithic(&bytes, wanted_appids, &mut types);
         }
     }
-
     types
 }
 
@@ -566,67 +578,123 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-pub fn compute_shortcut_appid(exe: &str, app_name: &str) -> u32 {
-    let mut input = Vec::with_capacity(exe.len() + app_name.len());
-    input.extend_from_slice(exe.as_bytes());
-    input.extend_from_slice(app_name.as_bytes());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutIdentity {
+    pub exe: String,
+    pub app_name: String,
+}
+
+pub fn compute_shortcut_appid(identity: &ShortcutIdentity) -> u32 {
+    let mut input = Vec::with_capacity(identity.exe.len() + identity.app_name.len());
+    input.extend_from_slice(identity.exe.as_bytes());
+    input.extend_from_slice(identity.app_name.as_bytes());
     crc32_ieee(&input) | 0x8000_0000
 }
 
-fn parse_shortcut_entry(data: &[u8], pos: &mut usize) -> Option<Option<SteamGame>> {
-    let mut appid: Option<u32> = None;
-    let mut appname: Option<String> = None;
-    let mut exe: Option<String> = None;
-    let mut is_hidden: u32 = 0;
+#[derive(Default)]
+struct RawShortcutFields {
+    appid: Option<u32>,
+    appname: Option<String>,
+    exe: Option<String>,
+    is_hidden: u32,
+}
 
+fn apply_shortcut_field(
+    data: &[u8],
+    pos: &mut usize,
+    tag: u8,
+    fields: &mut RawShortcutFields,
+) -> Option<()> {
+    let key = read_cstr(data, pos)?;
+    if tag == 0x02 && key.eq_ignore_ascii_case("appid") {
+        fields.appid = Some(read_u32_le(data, *pos)?);
+        *pos += 4;
+    } else if tag == 0x01 && key.eq_ignore_ascii_case("appname") {
+        fields.appname = Some(read_cstr_lossy(data, pos)?);
+    } else if tag == 0x01 && key.eq_ignore_ascii_case("exe") {
+        fields.exe = Some(read_cstr_lossy(data, pos)?);
+    } else if tag == 0x02 && key.eq_ignore_ascii_case("ishidden") {
+        fields.is_hidden = read_u32_le(data, *pos)?;
+        *pos += 4;
+    } else {
+        skip_bvdf_value(data, pos, None, BvdfSkipStep { tag, depth: 2 })?;
+    }
+    Some(())
+}
+
+fn finalize_shortcut_entry(fields: RawShortcutFields) -> Option<SteamGame> {
+    if fields.is_hidden != 0 {
+        return None;
+    }
+    let name = fields.appname.unwrap_or_default().trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let shortcut_appid = match fields.appid {
+        Some(id) if id != 0 => id,
+        _ => {
+            let exe = fields.exe.unwrap_or_default();
+            if exe.is_empty() {
+                return None;
+            }
+            compute_shortcut_appid(&ShortcutIdentity {
+                exe,
+                app_name: name.clone(),
+            })
+        }
+    };
+    Some(SteamGame {
+        appid: shortcut_appid.to_string(),
+        name,
+        is_non_steam: true,
+    })
+}
+
+fn parse_shortcut_entry(data: &[u8], pos: &mut usize) -> Option<Option<SteamGame>> {
+    let mut fields = RawShortcutFields::default();
     loop {
         let tag = *data.get(*pos)?;
         *pos += 1;
         if tag == 0x08 || tag == 0x0B {
             break;
         }
-        let key = read_cstr(data, pos)?;
-        if tag == 0x02 && key.eq_ignore_ascii_case("appid") {
-            appid = Some(read_u32_le(data, *pos)?);
-            *pos += 4;
-        } else if tag == 0x01 && key.eq_ignore_ascii_case("appname") {
-            appname = Some(read_cstr_lossy(data, pos)?);
-        } else if tag == 0x01 && key.eq_ignore_ascii_case("exe") {
-            exe = Some(read_cstr_lossy(data, pos)?);
-        } else if tag == 0x02 && key.eq_ignore_ascii_case("ishidden") {
-            is_hidden = read_u32_le(data, *pos)?;
-            *pos += 4;
-        } else {
-            skip_bvdf_value(data, pos, tag, None, 2)?;
-        }
+        apply_shortcut_field(data, pos, tag, &mut fields)?;
     }
+    Some(finalize_shortcut_entry(fields))
+}
 
-    if is_hidden != 0 {
-        return Some(None);
-    }
-    let name = appname.unwrap_or_default().trim().to_string();
-    if name.is_empty() {
-        return Some(None);
-    }
-    let shortcut_appid = match appid {
-        Some(id) if id != 0 => id,
-        _ => {
-            let exe_str = exe.as_deref().unwrap_or("");
-            if exe_str.is_empty() {
-                return Some(None);
-            }
-            compute_shortcut_appid(exe_str, &name)
+fn parse_shortcuts_map(data: &[u8], pos: &mut usize) -> Vec<SteamGame> {
+    let mut games = Vec::new();
+    while *pos < data.len() {
+        let entry_tag = data[*pos];
+        *pos += 1;
+        if entry_tag == 0x08 || entry_tag == 0x0B || read_cstr(data, pos).is_none() {
+            break;
         }
-    };
-    Some(Some(SteamGame {
-        appid: shortcut_appid.to_string(),
-        name,
-        is_non_steam: true,
-    }))
+        if entry_tag == 0x00 {
+            match parse_shortcut_entry(data, pos) {
+                Some(Some(game)) => games.push(game),
+                Some(None) => {}
+                None => break,
+            }
+        } else if skip_bvdf_value(
+            data,
+            pos,
+            None,
+            BvdfSkipStep {
+                tag: entry_tag,
+                depth: 1,
+            },
+        )
+        .is_none()
+        {
+            break;
+        }
+    }
+    games
 }
 
 pub fn parse_shortcuts_vdf(data: &[u8]) -> Vec<SteamGame> {
-    let mut games = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
         let tag = data[pos];
@@ -638,228 +706,213 @@ pub fn parse_shortcuts_vdf(data: &[u8]) -> Vec<SteamGame> {
             break;
         };
         if tag == 0x00 && key.eq_ignore_ascii_case("shortcuts") {
-            while pos < data.len() {
-                let entry_tag = data[pos];
-                pos += 1;
-                if entry_tag == 0x08 || entry_tag == 0x0B {
-                    break;
-                }
-                if read_cstr(data, &mut pos).is_none() {
-                    return games;
-                }
-                if entry_tag == 0x00 {
-                    match parse_shortcut_entry(data, &mut pos) {
-                        Some(Some(game)) => games.push(game),
-                        Some(None) => {}
-                        None => return games,
-                    }
-                } else if skip_bvdf_value(data, &mut pos, entry_tag, None, 1).is_none() {
-                    return games;
-                }
-            }
-            break;
-        } else if skip_bvdf_value(data, &mut pos, tag, None, 1).is_none() {
+            return parse_shortcuts_map(data, &mut pos);
+        }
+        if skip_bvdf_value(data, &mut pos, None, BvdfSkipStep { tag, depth: 1 }).is_none() {
             break;
         }
     }
-    games
+    Vec::new()
+}
+
+fn read_quoted_vdf_token(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut val = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(escaped) = chars.next() {
+                val.push(escaped);
+            }
+        } else if c == '"' {
+            break;
+        } else {
+            val.push(c);
+        }
+    }
+    val
 }
 
 fn parse_vdf_single_token(line: &str) -> Option<String> {
     let mut chars = line.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == '"' {
-            chars.next();
-            let mut val = String::new();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        val.push(escaped);
-                    }
-                } else if c == '"' {
-                    break;
-                } else {
-                    val.push(c);
-                }
-            }
-            // Reject lines that have a second token (KV lines).
-            if chars.any(|c| !c.is_whitespace()) {
-                return None;
-            }
-            return Some(val);
-        }
+    while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+        chars.next();
+    }
+    if chars.next() != Some('"') {
         return None;
     }
-    None
+    let val = read_quoted_vdf_token(&mut chars);
+    // Reject lines that have a second token (KV lines).
+    if chars.any(|c| !c.is_whitespace()) {
+        return None;
+    }
+    Some(val)
+}
+
+#[derive(Default)]
+struct LoginUserParser {
+    depth: usize,
+    pending_key: Option<String>,
+    current_account: Option<u32>,
+    most_recent: bool,
+    auto_login: bool,
+    timestamp: u64,
+    best: Option<((bool, bool, u64), u32)>,
+}
+
+impl LoginUserParser {
+    const STEAMID64_BASE: u64 = 76_561_197_960_265_728;
+
+    fn on_open_brace(&mut self) {
+        self.depth += 1;
+        if self.depth == 2 {
+            self.current_account = self
+                .pending_key
+                .as_deref()
+                .and_then(|k| k.parse::<u64>().ok())
+                .filter(|&id| id >= Self::STEAMID64_BASE)
+                .map(|id| (id - Self::STEAMID64_BASE) as u32);
+            self.most_recent = false;
+            self.auto_login = false;
+            self.timestamp = 0;
+        }
+        self.pending_key = None;
+    }
+
+    fn on_close_brace(&mut self) {
+        if self.depth == 2 {
+            self.finish_current_account();
+        }
+        self.depth = self.depth.saturating_sub(1);
+        self.pending_key = None;
+    }
+
+    fn finish_current_account(&mut self) {
+        let Some(acct) = self.current_account.take() else {
+            return;
+        };
+        let score = (self.most_recent, self.auto_login, self.timestamp);
+        if self.best.is_none_or(|(best_score, _)| score > best_score) {
+            self.best = Some((score, acct));
+        }
+    }
+
+    fn on_kv_entry(&mut self, trimmed: &str) {
+        let Some((k, v)) = parse_vdf_kv_line(trimmed) else {
+            return;
+        };
+        if k.eq_ignore_ascii_case("MostRecent") {
+            self.most_recent = v.trim() == "1";
+        } else if k.eq_ignore_ascii_case("AutoLogin") {
+            self.auto_login = v.trim() == "1";
+        } else if k.eq_ignore_ascii_case("timestamp") {
+            self.timestamp = v.trim().parse::<u64>().unwrap_or(0);
+        }
+    }
+
+    fn feed_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed == "{" {
+            self.on_open_brace();
+        } else if trimmed == "}" {
+            self.on_close_brace();
+        } else if self.depth == 2 {
+            self.on_kv_entry(trimmed);
+        } else if let Some(tok) = parse_vdf_single_token(trimmed) {
+            self.pending_key = Some(tok);
+        }
+    }
 }
 
 fn parse_loginusers_active_account_id(content: &str) -> Option<u32> {
-    const STEAMID64_BASE: u64 = 76_561_197_960_265_728;
-    let mut depth: usize = 0;
-    let mut pending_key: Option<String> = None;
-    let mut current_account: Option<u32> = None;
-    let mut most_recent = false;
-    let mut auto_login = false;
-    let mut timestamp: u64 = 0;
-    let mut best: Option<((bool, bool, u64), u32)> = None;
-
+    let mut parser = LoginUserParser::default();
     for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "{" {
-            depth += 1;
-            if depth == 2 {
-                current_account = pending_key
-                    .as_deref()
-                    .and_then(|k| k.parse::<u64>().ok())
-                    .filter(|&id| id >= STEAMID64_BASE)
-                    .map(|id| (id - STEAMID64_BASE) as u32);
-                most_recent = false;
-                auto_login = false;
-                timestamp = 0;
-            }
-            pending_key = None;
-            continue;
-        }
-        if trimmed == "}" {
-            if depth == 2 {
-                if let Some(acct) = current_account.take() {
-                    let score = (most_recent, auto_login, timestamp);
-                    if best.is_none_or(|(best_score, _)| score > best_score) {
-                        best = Some((score, acct));
-                    }
-                }
-            }
-            depth = depth.saturating_sub(1);
-            pending_key = None;
-            continue;
-        }
-        if depth == 2 {
-            if let Some((k, v)) = parse_vdf_kv_line(trimmed) {
-                if k.eq_ignore_ascii_case("MostRecent") {
-                    most_recent = v.trim() == "1";
-                } else if k.eq_ignore_ascii_case("AutoLogin") {
-                    auto_login = v.trim() == "1";
-                } else if k.eq_ignore_ascii_case("timestamp") {
-                    timestamp = v.trim().parse::<u64>().unwrap_or(0);
-                }
-            }
-        } else if let Some(tok) = parse_vdf_single_token(trimmed) {
-            pending_key = Some(tok);
-        }
+        parser.feed_line(line);
     }
+    parser.best.map(|(_, acct)| acct)
+}
 
-    best.map(|(_, acct)| acct)
+fn find_active_user_shortcuts_path(root: &Path, by_uid: &[(u32, PathBuf)]) -> Option<PathBuf> {
+    let content = fs::read_to_string(root.join("config/loginusers.vdf")).ok()?;
+    let active_uid = parse_loginusers_active_account_id(&content)?;
+    by_uid
+        .iter()
+        .find(|(uid, _)| *uid == active_uid)
+        .map(|(_, path)| path.clone())
 }
 
 fn find_shortcuts_vdf_paths(root: &Path) -> Vec<PathBuf> {
-    let userdata_dir = root.join("userdata");
-    let Ok(entries) = fs::read_dir(&userdata_dir) else {
+    let Ok(entries) = fs::read_dir(root.join("userdata")) else {
         return Vec::new();
     };
-
-    let mut by_uid: Vec<(u32, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(uid) = name
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&id| id != 0)
-        else {
-            continue;
-        };
-        let shortcuts_path = entry.path().join("config/shortcuts.vdf");
-        if shortcuts_path.is_file() {
-            by_uid.push((uid, shortcuts_path));
-        }
-    }
+    let mut by_uid: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let uid = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&id| id != 0)?;
+            let shortcuts_path = entry.path().join("config/shortcuts.vdf");
+            shortcuts_path.is_file().then_some((uid, shortcuts_path))
+        })
+        .collect();
     by_uid.sort_by_key(|(uid, _)| *uid);
 
     if by_uid.len() > 1 {
-        let loginusers_path = root.join("config/loginusers.vdf");
-        if let Ok(content) = fs::read_to_string(&loginusers_path) {
-            if let Some(active_uid) = parse_loginusers_active_account_id(&content) {
-                if let Some((_, active_path)) = by_uid.iter().find(|(uid, _)| *uid == active_uid) {
-                    return vec![active_path.clone()];
-                }
-            }
+        if let Some(active_path) = find_active_user_shortcuts_path(root, &by_uid) {
+            return vec![active_path];
         }
     }
-
     by_uid.into_iter().map(|(_, p)| p).collect()
 }
 
 pub fn parse_vdf_kv_line(line: &str) -> Option<(String, String)> {
     let mut chars = line.chars().peekable();
     let mut tokens = Vec::with_capacity(2);
-
     while let Some(&ch) = chars.peek() {
         if ch.is_whitespace() {
             chars.next();
             continue;
         }
-        if ch == '"' {
-            chars.next();
-            let mut val = String::new();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        val.push(escaped);
-                    }
-                } else if c == '"' {
-                    break;
-                } else {
-                    val.push(c);
-                }
-            }
-            tokens.push(val);
-            if tokens.len() == 2 {
-                return Some((tokens.remove(0), tokens.remove(0)));
-            }
-        } else {
+        if ch != '"' {
             break;
+        }
+        chars.next();
+        tokens.push(read_quoted_vdf_token(&mut chars));
+        if tokens.len() == 2 {
+            return Some((tokens.remove(0), tokens.remove(0)));
         }
     }
     None
 }
 
 pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in content.lines() {
-        if let Some((k, v)) = parse_vdf_kv_line(line) {
-            if k.eq_ignore_ascii_case("path") && !v.trim().is_empty() {
-                paths.push(PathBuf::from(v));
-            }
-        }
-    }
-    paths
+    content
+        .lines()
+        .filter_map(parse_vdf_kv_line)
+        .filter(|(k, v)| k.eq_ignore_ascii_case("path") && !v.trim().is_empty())
+        .map(|(_, v)| PathBuf::from(v))
+        .collect()
 }
 
 pub fn parse_appmanifest_acf(content: &str) -> Option<SteamGame> {
     let mut appid = None;
     let mut name = None;
-    for line in content.lines() {
-        if let Some((k, v)) = parse_vdf_kv_line(line) {
-            if k.eq_ignore_ascii_case("appid") {
-                appid = Some(v);
-            } else if k.eq_ignore_ascii_case("name") {
-                name = Some(v);
-            }
+    for (k, v) in content.lines().filter_map(parse_vdf_kv_line) {
+        if k.eq_ignore_ascii_case("appid") {
+            appid = Some(v);
+        } else if k.eq_ignore_ascii_case("name") {
+            name = Some(v);
         }
     }
-    let appid = appid?.trim().to_string();
-    let name = name?.trim().to_string();
-    if appid.is_empty() || name.is_empty() || is_filtered_steam_tool(&appid, &name) {
+    let game = SteamGame {
+        appid: appid?.trim().to_string(),
+        name: name?.trim().to_string(),
+        is_non_steam: false,
+    };
+    if game.appid.is_empty() || game.name.is_empty() || is_filtered_steam_tool(&game) {
         return None;
     }
-    Some(SteamGame {
-        appid,
-        name,
-        is_non_steam: false,
-    })
+    Some(game)
 }
 
 pub fn scan_steam_games() -> Vec<SteamGame> {
@@ -876,70 +929,82 @@ pub fn scan_steam_games() -> Vec<SteamGame> {
     games
 }
 
-pub fn scan_steam_games_from_roots(roots: &[PathBuf]) -> Vec<SteamGame> {
-    let mut steam_candidates: BTreeMap<String, SteamGame> = BTreeMap::new();
+fn collect_library_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut library_dirs = Vec::new();
-
     for root in roots {
         if !library_dirs.contains(root) {
             library_dirs.push(root.clone());
         }
-        let vdf_path = root.join("steamapps/libraryfolders.vdf");
-        if let Ok(content) = fs::read_to_string(&vdf_path) {
-            for lib_path in parse_library_folders_vdf(&content) {
-                if !library_dirs.contains(&lib_path) {
-                    library_dirs.push(lib_path);
-                }
-            }
-        }
-    }
-
-    for lib_dir in &library_dirs {
-        let steamapps = lib_dir.join("steamapps");
-        let Ok(entries) = fs::read_dir(&steamapps) else {
+        let Ok(content) = fs::read_to_string(root.join("steamapps/libraryfolders.vdf")) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name_str = file_name.to_string_lossy();
-            if name_str.starts_with("appmanifest_") && name_str.ends_with(".acf") {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    if let Some(game) = parse_appmanifest_acf(&content) {
-                        steam_candidates.entry(game.appid.clone()).or_insert(game);
-                    }
-                }
+        for lib_path in parse_library_folders_vdf(&content) {
+            if !library_dirs.contains(&lib_path) {
+                library_dirs.push(lib_path);
             }
         }
     }
+    library_dirs
+}
 
+fn parse_appmanifest_entry(entry: &fs::DirEntry) -> Option<SteamGame> {
+    let file_name = entry.file_name();
+    let name_str = file_name.to_string_lossy();
+    if !name_str.starts_with("appmanifest_") || !name_str.ends_with(".acf") {
+        return None;
+    }
+    let content = fs::read_to_string(entry.path()).ok()?;
+    parse_appmanifest_acf(&content)
+}
+
+fn collect_steam_appmanifests(library_dirs: &[PathBuf]) -> BTreeMap<String, SteamGame> {
+    let mut candidates = BTreeMap::new();
+    for lib_dir in library_dirs {
+        let Ok(entries) = fs::read_dir(lib_dir.join("steamapps")) else {
+            continue;
+        };
+        for game in entries
+            .flatten()
+            .filter_map(|e| parse_appmanifest_entry(&e))
+        {
+            candidates.entry(game.appid.clone()).or_insert(game);
+        }
+    }
+    candidates
+}
+
+fn collect_non_steam_shortcuts(roots: &[PathBuf], by_appid: &mut BTreeMap<String, SteamGame>) {
+    for shortcuts_path in roots.iter().flat_map(|root| find_shortcuts_vdf_paths(root)) {
+        let Ok(bytes) = fs::read(&shortcuts_path) else {
+            continue;
+        };
+        for shortcut in parse_shortcuts_vdf(&bytes) {
+            by_appid.entry(shortcut.appid.clone()).or_insert(shortcut);
+        }
+    }
+}
+
+pub fn scan_steam_games_from_roots(roots: &[PathBuf]) -> Vec<SteamGame> {
+    let library_dirs = collect_library_dirs(roots);
+    let steam_candidates = collect_steam_appmanifests(&library_dirs);
     let wanted_appids: HashSet<u32> = steam_candidates
         .keys()
         .filter_map(|id| id.parse::<u32>().ok())
         .collect();
     let app_types = load_steam_app_types(roots, &wanted_appids);
 
-    let mut by_appid: BTreeMap<String, SteamGame> = BTreeMap::new();
-    for (appid, game) in steam_candidates {
-        let is_game = appid
-            .parse::<u32>()
-            .ok()
-            .and_then(|id| app_types.get(&id))
-            .map(|t| is_steam_game_app_type(t))
-            .unwrap_or(true);
-        if is_game {
-            by_appid.insert(appid, game);
-        }
-    }
+    let mut by_appid: BTreeMap<String, SteamGame> = steam_candidates
+        .into_iter()
+        .filter(|(appid, _)| {
+            appid
+                .parse::<u32>()
+                .ok()
+                .and_then(|id| app_types.get(&id))
+                .is_none_or(|t| is_steam_game_app_type(t))
+        })
+        .collect();
 
-    for root in roots {
-        for shortcuts_path in find_shortcuts_vdf_paths(root) {
-            if let Ok(bytes) = fs::read(&shortcuts_path) {
-                for shortcut in parse_shortcuts_vdf(&bytes) {
-                    by_appid.entry(shortcut.appid.clone()).or_insert(shortcut);
-                }
-            }
-        }
-    }
+    collect_non_steam_shortcuts(roots, &mut by_appid);
 
     let mut games: Vec<SteamGame> = by_appid.into_values().collect();
     games.sort_by(|a, b| {
@@ -955,166 +1020,211 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapperTargetMode {
+    Desktop,
+    SteamDeck,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrapperScriptSpec {
+    pub steam_root: PathBuf,
+    pub appid: String,
+    pub target_gameid: String,
+    pub launcher_script: PathBuf,
+    pub michadame_pid: u32,
+    pub session_id: String,
+    pub real_digest: String,
+    pub mode: WrapperTargetMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArmWrapperRequest {
+    pub appid: String,
+    pub target_gameid: String,
+    pub launcher_script: PathBuf,
+    pub michadame_pid: u32,
+    pub session_id: String,
+    pub mode: WrapperTargetMode,
+}
+
+struct WrapperDirPaths {
+    dir: PathBuf,
+    wrapper: PathBuf,
+    real: PathBuf,
+    meta: PathBuf,
+    tmp: PathBuf,
+}
+
+impl WrapperDirPaths {
+    fn new(dir: PathBuf) -> Self {
+        let wrapper = dir.join("steam-launch-wrapper");
+        let real = dir.join("steam-launch-wrapper.real");
+        let meta = dir.join(WRAPPER_META_FILENAME);
+        let tmp = dir.join(WRAPPER_TMP_FILENAME);
+        Self {
+            dir,
+            wrapper,
+            real,
+            meta,
+            tmp,
+        }
+    }
+}
+
+const DESKTOP_WRAPPER_TEMPLATE: &str = r#"#!/bin/sh
+@WRAPPER_MARKER@
+@WRAPPER_SESSION_PREFIX@@CLEAN_SESSION@
+@WRAPPER_DIGEST_PREFIX@@CLEAN_DIGEST@
+{
+    SELF="$0"
+    REAL="${SELF}.real"
+    STEAM_ROOT=@QUOTED_ROOT@
+    TARGET_APPID=@QUOTED_TARGET@
+    TARGET_APPID_NUM=@QUOTED_APPID_NUM@
+    TARGET_GAMEID=@QUOTED_GAMEID@
+    MICHADAME_PID="@MICHADAME_PID@"
+    MICHADAME_SESSION=@QUOTED_SESSION@
+    LAUNCHER_SCRIPT=@QUOTED_LAUNCHER@
+
+    restore_all() {
+        for dir in "$STEAM_ROOT/steamrt64" "$STEAM_ROOT/ubuntu12_32"; do
+            if [ -f "$dir/steam-launch-wrapper.real" ] && [ -f "$dir/steam-launch-wrapper" ]; then
+                if grep -Fxq '@WRAPPER_MARKER@' "$dir/steam-launch-wrapper" 2>/dev/null && \
+                   grep -Fxq "@WRAPPER_SESSION_PREFIX@$MICHADAME_SESSION" "$dir/steam-launch-wrapper" 2>/dev/null; then
+                    mv -f "$dir/steam-launch-wrapper.real" "$dir/steam-launch-wrapper" 2>/dev/null || true
+                    rm -f "$dir/@WRAPPER_META_FILENAME@" 2>/dev/null || true
+                fi
+            fi
+        done
+    }
+
+    if ! kill -0 "$MICHADAME_PID" 2>/dev/null; then
+        restore_all
+        if [ -x "$REAL" ]; then
+            exec "$REAL" "$@"
+        fi
+        exec "$SELF" "$@"
+    fi
+
+    is_target=0
+    explicit_appid=0
+    is_install=0
+    for arg in "$@"; do
+        case "$arg" in
+            AppId=*) explicit_appid=1; [ "$arg" != "$TARGET_APPID" ] || is_target=1 ;;
+            Install=1) is_install=1 ;;
+        esac
+    done
+    if [ "$explicit_appid" = "0" ] && { [ "${SteamAppId:-}" = "$TARGET_APPID_NUM" ] || [ "${SteamGameId:-}" = "$TARGET_APPID_NUM" ] || [ "${SteamGameId:-}" = "$TARGET_GAMEID" ]; }; then
+        is_target=1
+    fi
+
+    if [ "$is_install" = "1" ]; then
+        if [ -x "$REAL" ]; then
+            exec "$REAL" "$@"
+        fi
+        restore_all
+        exec "$SELF" "$@"
+    fi
+
+    restore_all
+
+    if [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] || [ "${PULSE_SINK:-}" = "michadame_gamescope" ]; then
+        exec "$SELF" "$@"
+    fi
+
+    if [ "$is_target" = "1" ] && [ -x "$LAUNCHER_SCRIPT" ]; then
+        exec "$LAUNCHER_SCRIPT" "$SELF" "$@"
+    fi
+
+    exec "$SELF" "$@"
+}
+"#;
+
+fn strip_newlines(s: &str) -> String {
+    s.chars().filter(|&c| c != '\n' && c != '\r').collect()
+}
+
 pub fn build_ephemeral_wrapper_script(
     steam_root: &Path,
     appid: &str,
     launcher_script: &Path,
     michadame_pid: u32,
 ) -> String {
-    let session_id = next_wrapper_session_id(michadame_pid);
-    build_ephemeral_wrapper_script_with_session(
-        steam_root,
-        appid,
-        launcher_script,
-        michadame_pid,
-        &session_id,
-        "0:0000000000000000",
-    )
-}
-
-pub fn build_ephemeral_wrapper_script_with_session(
-    steam_root: &Path,
-    appid: &str,
-    launcher_script: &Path,
-    michadame_pid: u32,
-    session_id: &str,
-    real_digest: &str,
-) -> String {
     let is_non_steam = appid.parse::<u32>().is_ok_and(|id| id >= 0x8000_0000);
-    let target_gameid = target_game_id_for_appid(appid, is_non_steam);
-    build_wrapper(
-        steam_root,
-        appid,
-        &target_gameid,
-        launcher_script,
+    let spec = WrapperScriptSpec {
+        steam_root: steam_root.to_path_buf(),
+        appid: appid.to_string(),
+        target_gameid: target_game_id_for_appid(appid, is_non_steam),
+        launcher_script: launcher_script.to_path_buf(),
         michadame_pid,
-        session_id,
-        real_digest,
-        false,
-    )
+        session_id: next_wrapper_session_id(michadame_pid),
+        real_digest: "0:0000000000000000".to_string(),
+        mode: WrapperTargetMode::Desktop,
+    };
+    build_ephemeral_wrapper_script_with_session(&spec)
 }
 
-fn build_wrapper(
-    steam_root: &Path,
-    appid: &str,
-    target_gameid: &str,
-    launcher_script: &Path,
-    michadame_pid: u32,
-    session_id: &str,
-    real_digest: &str,
-    deck: bool,
-) -> String {
-    if deck {
-        return include_str!("../../scripts/michadame-steam-deck-wrapper.sh")
-            .replace("@SESSION_HEADER@", &session_id.replace(['\n', '\r'], ""))
-            .replace("@DIGEST_HEADER@", &real_digest.replace(['\n', '\r'], ""))
-            .replace(
-                "@STEAM_ROOT@",
-                &shell_single_quote(&steam_root.to_string_lossy()),
-            )
-            .replace("@APPID@", &shell_single_quote(appid))
-            .replace("@GAMEID@", &shell_single_quote(target_gameid))
-            .replace("@PID@", &michadame_pid.to_string())
-            .replace("@SESSION@", &shell_single_quote(session_id))
-            .replace(
-                "@LAUNCHER@",
-                &shell_single_quote(&launcher_script.to_string_lossy()),
-            )
-            .replace(
-                "@FLOCK@",
-                &shell_single_quote(&crate::portable::helper_path("flock").to_string_lossy()),
-            );
-    }
-    let nesting_guard = if deck {
-        "[ \"${PULSE_SINK:-}\" = \"michadame_gamescope\" ]"
-    } else {
-        "[ -n \"${GAMESCOPE_WAYLAND_DISPLAY:-}\" ] || [ \"${PULSE_SINK:-}\" = \"michadame_gamescope\" ]"
-    };
-    let clean_session: String = session_id
-        .chars()
-        .filter(|&c| c != '\n' && c != '\r')
-        .collect();
-    let clean_digest: String = real_digest
-        .chars()
-        .filter(|&c| c != '\n' && c != '\r')
-        .collect();
-    let quoted_root = shell_single_quote(&steam_root.to_string_lossy());
-    let quoted_target = shell_single_quote(&format!("AppId={appid}"));
-    let quoted_appid_num = shell_single_quote(appid);
-    let quoted_gameid = shell_single_quote(target_gameid);
-    let quoted_launcher = shell_single_quote(&launcher_script.to_string_lossy());
-    let quoted_session = shell_single_quote(&clean_session);
+pub fn build_ephemeral_wrapper_script_with_session(spec: &WrapperScriptSpec) -> String {
+    build_wrapper(spec)
+}
 
-    format!(
-        "#!/bin/sh\n\
-{WRAPPER_MARKER}\n\
-{WRAPPER_SESSION_PREFIX}{clean_session}\n\
-{WRAPPER_DIGEST_PREFIX}{clean_digest}\n\
-{{\n\
-    SELF=\"$0\"\n\
-    REAL=\"${{SELF}}.real\"\n\
-    STEAM_ROOT={quoted_root}\n\
-    TARGET_APPID={quoted_target}\n\
-    TARGET_APPID_NUM={quoted_appid_num}\n\
-    TARGET_GAMEID={quoted_gameid}\n\
-    MICHADAME_PID=\"{michadame_pid}\"\n\
-    MICHADAME_SESSION={quoted_session}\n\
-    LAUNCHER_SCRIPT={quoted_launcher}\n\
-\n\
-    restore_all() {{\n\
-        for dir in \"$STEAM_ROOT/steamrt64\" \"$STEAM_ROOT/ubuntu12_32\"; do\n\
-            if [ -f \"$dir/steam-launch-wrapper.real\" ] && [ -f \"$dir/steam-launch-wrapper\" ]; then\n\
-                if grep -Fxq '{WRAPPER_MARKER}' \"$dir/steam-launch-wrapper\" 2>/dev/null && \\\n\
-                   grep -Fxq \"{WRAPPER_SESSION_PREFIX}$MICHADAME_SESSION\" \"$dir/steam-launch-wrapper\" 2>/dev/null; then\n\
-                    mv -f \"$dir/steam-launch-wrapper.real\" \"$dir/steam-launch-wrapper\" 2>/dev/null || true\n\
-                    rm -f \"$dir/{WRAPPER_META_FILENAME}\" 2>/dev/null || true\n\
-                fi\n\
-            fi\n\
-        done\n\
-    }}\n\
-\n\
-    if ! kill -0 \"$MICHADAME_PID\" 2>/dev/null; then\n\
-        restore_all\n\
-        if [ -x \"$REAL\" ]; then\n\
-            exec \"$REAL\" \"$@\"\n\
-        fi\n\
-        exec \"$SELF\" \"$@\"\n\
-    fi\n\
-\n\
-    is_target=0\n\
-    explicit_appid=0\n\
-    is_install=0\n\
-    for arg in \"$@\"; do\n\
-        case \"$arg\" in\n\
-            AppId=*) explicit_appid=1; [ \"$arg\" != \"$TARGET_APPID\" ] || is_target=1 ;;\n\
-            Install=1) is_install=1 ;;\n\
-        esac\n\
-    done\n\
-    if [ \"$explicit_appid\" = \"0\" ] && {{ [ \"${{SteamAppId:-}}\" = \"$TARGET_APPID_NUM\" ] || [ \"${{SteamGameId:-}}\" = \"$TARGET_APPID_NUM\" ] || [ \"${{SteamGameId:-}}\" = \"$TARGET_GAMEID\" ]; }}; then\n\
-        is_target=1\n\
-    fi\n\
-\n\
-    if [ \"$is_install\" = \"1\" ]; then\n\
-        if [ -x \"$REAL\" ]; then\n\
-            exec \"$REAL\" \"$@\"\n\
-        fi\n\
-        restore_all\n\
-        exec \"$SELF\" \"$@\"\n\
-    fi\n\
-\n\
-    restore_all\n\
-\n\
-    if {nesting_guard}; then\n\
-        exec \"$SELF\" \"$@\"\n\
-    fi\n\
-\n\
-    if [ \"$is_target\" = \"1\" ] && [ -x \"$LAUNCHER_SCRIPT\" ]; then\n\
-        exec \"$LAUNCHER_SCRIPT\" \"$SELF\" \"$@\"\n\
-    fi\n\
-\n\
-    exec \"$SELF\" \"$@\"\n\
-}}\n"
-    )
+fn build_deck_wrapper(spec: &WrapperScriptSpec) -> String {
+    include_str!("../../scripts/michadame-steam-deck-wrapper.sh")
+        .replace("@SESSION_HEADER@", &strip_newlines(&spec.session_id))
+        .replace("@DIGEST_HEADER@", &strip_newlines(&spec.real_digest))
+        .replace(
+            "@STEAM_ROOT@",
+            &shell_single_quote(&spec.steam_root.to_string_lossy()),
+        )
+        .replace("@APPID@", &shell_single_quote(&spec.appid))
+        .replace("@GAMEID@", &shell_single_quote(&spec.target_gameid))
+        .replace("@PID@", &spec.michadame_pid.to_string())
+        .replace("@SESSION@", &shell_single_quote(&spec.session_id))
+        .replace(
+            "@LAUNCHER@",
+            &shell_single_quote(&spec.launcher_script.to_string_lossy()),
+        )
+        .replace(
+            "@FLOCK@",
+            &shell_single_quote(&crate::portable::helper_path("flock").to_string_lossy()),
+        )
+}
+
+fn build_desktop_wrapper(spec: &WrapperScriptSpec) -> String {
+    let clean_session = strip_newlines(&spec.session_id);
+    let clean_digest = strip_newlines(&spec.real_digest);
+    DESKTOP_WRAPPER_TEMPLATE
+        .replace("@WRAPPER_MARKER@", WRAPPER_MARKER)
+        .replace("@WRAPPER_SESSION_PREFIX@", WRAPPER_SESSION_PREFIX)
+        .replace("@WRAPPER_DIGEST_PREFIX@", WRAPPER_DIGEST_PREFIX)
+        .replace("@WRAPPER_META_FILENAME@", WRAPPER_META_FILENAME)
+        .replace("@CLEAN_SESSION@", &clean_session)
+        .replace("@CLEAN_DIGEST@", &clean_digest)
+        .replace(
+            "@QUOTED_ROOT@",
+            &shell_single_quote(&spec.steam_root.to_string_lossy()),
+        )
+        .replace(
+            "@QUOTED_TARGET@",
+            &shell_single_quote(&format!("AppId={}", spec.appid)),
+        )
+        .replace("@QUOTED_APPID_NUM@", &shell_single_quote(&spec.appid))
+        .replace("@QUOTED_GAMEID@", &shell_single_quote(&spec.target_gameid))
+        .replace("@MICHADAME_PID@", &spec.michadame_pid.to_string())
+        .replace("@QUOTED_SESSION@", &shell_single_quote(&clean_session))
+        .replace(
+            "@QUOTED_LAUNCHER@",
+            &shell_single_quote(&spec.launcher_script.to_string_lossy()),
+        )
+}
+
+fn build_wrapper(spec: &WrapperScriptSpec) -> String {
+    match spec.mode {
+        WrapperTargetMode::SteamDeck => build_deck_wrapper(spec),
+        WrapperTargetMode::Desktop => build_desktop_wrapper(spec),
+    }
 }
 
 pub fn restore_steam_launch_wrappers() {
@@ -1126,152 +1236,165 @@ pub fn restore_steam_launch_wrappers_in_roots(roots: &[PathBuf]) {
     restore_steam_launch_wrappers_for_session(roots, None);
 }
 
+fn read_wrapper_meta_file(path: &Path) -> Option<WrapperOwnershipMeta> {
+    let bytes = fs::read(path).ok()?;
+    parse_wrapper_metadata(&String::from_utf8_lossy(&bytes))
+}
+
+fn cleanup_stale_meta_without_real(paths: &WrapperDirPaths, expected_session: Option<&str>) {
+    if !paths.meta.is_file() {
+        return;
+    }
+    let should_remove = match expected_session {
+        None => true,
+        Some(req_session) => {
+            read_wrapper_meta_file(&paths.meta).is_some_and(|m| m.session_id == req_session)
+        }
+    };
+    if should_remove {
+        let _ = fs::remove_file(&paths.meta);
+    }
+}
+
+fn verify_real_digest_for_restore(paths: &WrapperDirPaths, expected_digest: &str) -> bool {
+    let Ok(actual_real_digest) = compute_file_digest(&paths.real) else {
+        tracing::warn!(
+            "Refusing to restore {}: failed to digest {}",
+            paths.wrapper.display(),
+            paths.real.display()
+        );
+        return false;
+    };
+    if actual_real_digest != expected_digest {
+        tracing::warn!(
+            "Refusing to restore {}: {} digest mismatch (expected {}, got {})",
+            paths.wrapper.display(),
+            paths.real.display(),
+            expected_digest,
+            actual_real_digest
+        );
+        return false;
+    }
+    true
+}
+
+fn restore_from_wrapper_meta(
+    paths: &WrapperDirPaths,
+    w_meta: &WrapperOwnershipMeta,
+    meta_file_meta: Option<&WrapperOwnershipMeta>,
+    expected_session: Option<&str>,
+) {
+    if expected_session.is_some_and(|req| w_meta.session_id != req) {
+        return;
+    }
+    if meta_file_meta
+        .is_some_and(|m| m.session_id != w_meta.session_id || m.real_digest != w_meta.real_digest)
+    {
+        tracing::warn!(
+            "Refusing to restore {}: wrapper header and companion metadata disagree",
+            paths.wrapper.display()
+        );
+        return;
+    }
+    if !verify_real_digest_for_restore(paths, &w_meta.real_digest) {
+        return;
+    }
+    if let Err(e) = fs::rename(&paths.real, &paths.wrapper) {
+        tracing::warn!(
+            "Failed to restore {} -> {}: {e}",
+            paths.real.display(),
+            paths.wrapper.display()
+        );
+    } else {
+        let _ = fs::remove_file(&paths.meta);
+        tracing::info!("Restored original {}", paths.wrapper.display());
+    }
+}
+
+fn restore_when_unmarked(
+    paths: &WrapperDirPaths,
+    meta_file_meta: Option<&WrapperOwnershipMeta>,
+    has_wrapper_file: bool,
+    expected_session: Option<&str>,
+) {
+    let Some(m_meta) = meta_file_meta else {
+        return;
+    };
+    if expected_session.is_some_and(|req| m_meta.session_id != req) {
+        return;
+    }
+    if compute_file_digest(&paths.real).ok().as_deref() != Some(m_meta.real_digest.as_str()) {
+        return;
+    }
+    if has_wrapper_file {
+        // Steam (or another external update) replaced `steam-launch-wrapper` with a new
+        // non-wrapper file while Michadame was armed. Preserve it and drop obsolete backup.
+        let _ = fs::remove_file(&paths.real);
+        let _ = fs::remove_file(&paths.meta);
+        tracing::info!(
+            "Detected external update to {}; preserved updated file and removed obsolete backup {}",
+            paths.wrapper.display(),
+            paths.real.display()
+        );
+    } else if fs::rename(&paths.real, &paths.wrapper).is_ok() {
+        let _ = fs::remove_file(&paths.meta);
+        tracing::info!(
+            "Recovered missing {} from verified backup {}",
+            paths.wrapper.display(),
+            paths.real.display()
+        );
+    }
+}
+
+fn restore_wrapper_dir(paths: &WrapperDirPaths, expected_session: Option<&str>) {
+    if expected_session.is_none() && paths.tmp.is_file() {
+        let _ = fs::remove_file(&paths.tmp);
+    }
+    if !paths.real.is_file() {
+        cleanup_stale_meta_without_real(paths, expected_session);
+        return;
+    }
+    let meta_file_meta = read_wrapper_meta_file(&paths.meta);
+    let wrapper_bytes = fs::read(&paths.wrapper).ok();
+    let wrapper_meta = wrapper_bytes
+        .as_deref()
+        .and_then(|b| parse_wrapper_metadata(&String::from_utf8_lossy(b)));
+    let wrapper_has_marker = wrapper_bytes
+        .as_deref()
+        .is_some_and(|b| has_michadame_wrapper_marker(&String::from_utf8_lossy(b)));
+
+    if let Some(ref w_meta) = wrapper_meta {
+        restore_from_wrapper_meta(paths, w_meta, meta_file_meta.as_ref(), expected_session);
+    } else if !wrapper_has_marker {
+        restore_when_unmarked(
+            paths,
+            meta_file_meta.as_ref(),
+            wrapper_bytes.is_some(),
+            expected_session,
+        );
+    }
+}
+
 pub fn restore_steam_launch_wrappers_for_session(
     roots: &[PathBuf],
     expected_session: Option<&str>,
 ) {
     for root in roots {
         for sub in ["steamrt64", "ubuntu12_32"] {
-            let dir = root.join(sub);
-            let wrapper = dir.join("steam-launch-wrapper");
-            let real = dir.join("steam-launch-wrapper.real");
-            let meta_path = dir.join(WRAPPER_META_FILENAME);
-            let tmp_path = dir.join(WRAPPER_TMP_FILENAME);
-
-            if expected_session.is_none() && tmp_path.is_file() {
-                let _ = fs::remove_file(&tmp_path);
-            }
-
-            if !real.is_file() {
-                if meta_path.is_file() {
-                    let should_remove = match expected_session {
-                        None => true,
-                        Some(req_session) => fs::read(&meta_path)
-                            .ok()
-                            .and_then(|b| parse_wrapper_metadata(&String::from_utf8_lossy(&b)))
-                            .is_some_and(|m| m.session_id == req_session),
-                    };
-                    if should_remove {
-                        let _ = fs::remove_file(&meta_path);
-                    }
-                }
-                continue;
-            }
-
-            let meta_file_meta = fs::read(&meta_path)
-                .ok()
-                .and_then(|b| parse_wrapper_metadata(&String::from_utf8_lossy(&b)));
-            let wrapper_bytes = fs::read(&wrapper).ok();
-            let wrapper_meta = wrapper_bytes
-                .as_deref()
-                .and_then(|b| parse_wrapper_metadata(&String::from_utf8_lossy(b)));
-            let wrapper_has_marker = wrapper_bytes
-                .as_deref()
-                .is_some_and(|b| has_michadame_wrapper_marker(&String::from_utf8_lossy(b)));
-
-            if let Some(w_meta) = wrapper_meta {
-                if let Some(req_session) = expected_session {
-                    if w_meta.session_id != req_session {
-                        continue;
-                    }
-                }
-                if let Some(ref m_meta) = meta_file_meta {
-                    if m_meta.session_id != w_meta.session_id
-                        || m_meta.real_digest != w_meta.real_digest
-                    {
-                        tracing::warn!(
-                            "Refusing to restore {}: wrapper header and companion metadata disagree",
-                            wrapper.display()
-                        );
-                        continue;
-                    }
-                }
-                let Ok(actual_real_digest) = compute_file_digest(&real) else {
-                    tracing::warn!(
-                        "Refusing to restore {}: failed to digest {}",
-                        wrapper.display(),
-                        real.display()
-                    );
-                    continue;
-                };
-                if actual_real_digest != w_meta.real_digest {
-                    tracing::warn!(
-                        "Refusing to restore {}: {} digest mismatch (expected {}, got {})",
-                        wrapper.display(),
-                        real.display(),
-                        w_meta.real_digest,
-                        actual_real_digest
-                    );
-                    continue;
-                }
-
-                if let Err(e) = fs::rename(&real, &wrapper) {
-                    tracing::warn!(
-                        "Failed to restore {} -> {}: {e}",
-                        real.display(),
-                        wrapper.display()
-                    );
-                } else {
-                    let _ = fs::remove_file(&meta_path);
-                    tracing::info!("Restored original {}", wrapper.display());
-                }
-            } else if !wrapper_has_marker {
-                let Some(m_meta) = meta_file_meta else {
-                    // No Michadame marker in wrapper and no Michadame companion metadata:
-                    // `.real` is an unowned file created outside Michadame. Leave untouched.
-                    continue;
-                };
-                if let Some(req_session) = expected_session {
-                    if m_meta.session_id != req_session {
-                        continue;
-                    }
-                }
-                let Ok(actual_real_digest) = compute_file_digest(&real) else {
-                    continue;
-                };
-                if actual_real_digest != m_meta.real_digest {
-                    continue;
-                }
-
-                if wrapper_bytes.is_some() {
-                    // Steam (or another external update) replaced `steam-launch-wrapper`
-                    // with a new non-wrapper file while Michadame was armed. Preserve the
-                    // updated file and remove our obsolete `.real` backup and metadata.
-                    let _ = fs::remove_file(&real);
-                    let _ = fs::remove_file(&meta_path);
-                    tracing::info!(
-                        "Detected external update to {}; preserved updated file and removed obsolete backup {}",
-                        wrapper.display(),
-                        real.display()
-                    );
-                } else {
-                    // `steam-launch-wrapper` is missing after an interrupted transition;
-                    // restore the verified `.real` backup.
-                    if fs::rename(&real, &wrapper).is_ok() {
-                        let _ = fs::remove_file(&meta_path);
-                        tracing::info!(
-                            "Recovered missing {} from verified backup {}",
-                            wrapper.display(),
-                            real.display()
-                        );
-                    }
-                }
-            }
+            let paths = WrapperDirPaths::new(root.join(sub));
+            restore_wrapper_dir(&paths, expected_session);
         }
     }
 }
 
 fn rollback_armed_dirs(armed_dirs: &[PathBuf]) {
     for dir in armed_dirs.iter().rev() {
-        let wrapper = dir.join("steam-launch-wrapper");
-        let real = dir.join("steam-launch-wrapper.real");
-        let meta_path = dir.join(WRAPPER_META_FILENAME);
-        let tmp_path = dir.join(WRAPPER_TMP_FILENAME);
-        let _ = fs::remove_file(&tmp_path);
-        if real.is_file() {
-            let _ = fs::rename(&real, &wrapper);
+        let paths = WrapperDirPaths::new(dir.clone());
+        let _ = fs::remove_file(&paths.tmp);
+        if paths.real.is_file() {
+            let _ = fs::rename(&paths.real, &paths.wrapper);
         }
-        let _ = fs::remove_file(&meta_path);
+        let _ = fs::remove_file(&paths.meta);
     }
 }
 
@@ -1281,182 +1404,173 @@ pub fn arm_steam_launch_wrapper_in_roots(
     launcher_script: &Path,
     michadame_pid: u32,
 ) -> Result<Vec<PathBuf>> {
-    let session_id = next_wrapper_session_id(michadame_pid);
-    arm_steam_launch_wrapper_in_roots_with_session(
-        roots,
-        appid,
-        launcher_script,
+    let is_non_steam = appid.parse::<u32>().is_ok_and(|id| id >= 0x8000_0000);
+    let request = ArmWrapperRequest {
+        appid: appid.to_string(),
+        target_gameid: target_game_id_for_appid(appid, is_non_steam),
+        launcher_script: launcher_script.to_path_buf(),
         michadame_pid,
-        &session_id,
-    )
+        session_id: next_wrapper_session_id(michadame_pid),
+        mode: WrapperTargetMode::Desktop,
+    };
+    arm_steam_launch_wrapper_in_roots_with_session(roots, &request)
 }
 
 pub fn arm_steam_launch_wrapper_in_roots_with_session(
     roots: &[PathBuf],
-    appid: &str,
-    launcher_script: &Path,
-    michadame_pid: u32,
-    session_id: &str,
+    request: &ArmWrapperRequest,
 ) -> Result<Vec<PathBuf>> {
-    let is_non_steam = appid.parse::<u32>().is_ok_and(|id| id >= 0x8000_0000);
-    let target_gameid = target_game_id_for_appid(appid, is_non_steam);
-    arm_wrapper(
-        roots,
-        appid,
-        &target_gameid,
-        launcher_script,
-        michadame_pid,
-        session_id,
-        false,
-    )
+    arm_wrapper(roots, request)
 }
 
-fn arm_wrapper(
-    roots: &[PathBuf],
-    appid: &str,
-    target_gameid: &str,
-    launcher_script: &Path,
-    michadame_pid: u32,
-    session_id: &str,
-    deck: bool,
-) -> Result<Vec<PathBuf>> {
-    if session_id.trim().is_empty() {
-        anyhow::bail!("Wrapper session ID must not be empty");
+fn check_armable_wrapper_dir(paths: &WrapperDirPaths) -> Result<bool> {
+    match fs::symlink_metadata(&paths.real) {
+        Ok(_) => anyhow::bail!(
+            "Refusing to arm {}: unowned or unrestorable backup {} already exists",
+            paths.wrapper.display(),
+            paths.real.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("Failed to inspect backup path {}", paths.real.display())
+            });
+        }
+    }
+    match fs::metadata(&paths.wrapper) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e)
+            .with_context(|| format!("Failed to inspect wrapper path {}", paths.wrapper.display())),
+    }
+}
+
+fn write_executable_wrapper(tmp_path: &Path, script_content: &str) -> Result<()> {
+    fs::write(tmp_path, script_content.as_bytes()).with_context(|| {
+        format!(
+            "Failed to write temporary wrapper to {}",
+            tmp_path.display()
+        )
+    })?;
+    let mut perms = fs::metadata(tmp_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(tmp_path, perms)?;
+    Ok(())
+}
+
+fn publish_wrapper_in_dir(
+    root: &Path,
+    paths: &WrapperDirPaths,
+    request: &ArmWrapperRequest,
+) -> Result<()> {
+    let orig_bytes = fs::read(&paths.wrapper)
+        .with_context(|| format!("Failed to read {}", paths.wrapper.display()))?;
+    if has_michadame_wrapper_marker(&String::from_utf8_lossy(&orig_bytes)) {
+        anyhow::bail!(
+            "Refusing to arm {}: file is already a Michadame wrapper without a valid backup",
+            paths.wrapper.display()
+        );
     }
 
+    let real_digest = compute_content_digest(&orig_bytes);
+    let meta = WrapperOwnershipMeta {
+        session_id: request.session_id.clone(),
+        real_digest: real_digest.clone(),
+    };
+    let script_content = build_wrapper(&WrapperScriptSpec {
+        steam_root: root.to_path_buf(),
+        appid: request.appid.clone(),
+        target_gameid: request.target_gameid.clone(),
+        launcher_script: request.launcher_script.clone(),
+        michadame_pid: request.michadame_pid,
+        session_id: request.session_id.clone(),
+        real_digest,
+        mode: request.mode,
+    });
+    write_executable_wrapper(&paths.tmp, &script_content)?;
+    fs::write(&paths.meta, format_wrapper_metadata(&meta).as_bytes()).with_context(|| {
+        format!(
+            "Failed to write wrapper metadata to {}",
+            paths.meta.display()
+        )
+    })?;
+    swap_wrapper_files(paths)
+}
+
+fn swap_wrapper_files(paths: &WrapperDirPaths) -> Result<()> {
+    fs::rename(&paths.wrapper, &paths.real).with_context(|| {
+        format!(
+            "Failed to move {} to {}",
+            paths.wrapper.display(),
+            paths.real.display()
+        )
+    })?;
+    if let Err(e) = fs::rename(&paths.tmp, &paths.wrapper) {
+        let _ = fs::rename(&paths.real, &paths.wrapper);
+        let _ = fs::remove_file(&paths.meta);
+        let _ = fs::remove_file(&paths.tmp);
+        return Err(e).with_context(|| {
+            format!(
+                "Failed to publish ephemeral wrapper to {}",
+                paths.wrapper.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn arm_single_wrapper_dir(
+    root: &Path,
+    paths: &WrapperDirPaths,
+    request: &ArmWrapperRequest,
+) -> Result<bool> {
+    if !check_armable_wrapper_dir(paths)? {
+        return Ok(false);
+    }
+    if let Err(e) = publish_wrapper_in_dir(root, paths, request) {
+        let _ = fs::remove_file(&paths.tmp);
+        let _ = fs::remove_file(&paths.meta);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn arm_wrapper(roots: &[PathBuf], request: &ArmWrapperRequest) -> Result<Vec<PathBuf>> {
+    if request.session_id.trim().is_empty() {
+        anyhow::bail!("Wrapper session ID must not be empty");
+    }
     restore_steam_launch_wrappers_in_roots(roots);
 
     let mut armed = Vec::new();
     let mut armed_dirs = Vec::new();
-
     for root in roots {
         for sub in ["steamrt64", "ubuntu12_32"] {
-            let dir = root.join(sub);
-            let wrapper = dir.join("steam-launch-wrapper");
-            let real = dir.join("steam-launch-wrapper.real");
-            let meta_path = dir.join(WRAPPER_META_FILENAME);
-            let tmp_path = dir.join(WRAPPER_TMP_FILENAME);
-
-            match fs::symlink_metadata(&real) {
-                Ok(_) => {
-                    rollback_armed_dirs(&armed_dirs);
-                    anyhow::bail!(
-                        "Refusing to arm {}: unowned or unrestorable backup {} already exists",
-                        wrapper.display(),
-                        real.display()
-                    );
+            let paths = WrapperDirPaths::new(root.join(sub));
+            match arm_single_wrapper_dir(root, &paths, request) {
+                Ok(true) => {
+                    armed_dirs.push(paths.dir);
+                    armed.push(paths.wrapper);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(false) => {}
                 Err(e) => {
                     rollback_armed_dirs(&armed_dirs);
-                    return Err(e).with_context(|| {
-                        format!("Failed to inspect backup path {}", real.display())
-                    });
+                    return Err(e);
                 }
             }
-
-            let wrapper_is_file = match fs::metadata(&wrapper) {
-                Ok(m) => m.is_file(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => {
-                    rollback_armed_dirs(&armed_dirs);
-                    return Err(e).with_context(|| {
-                        format!("Failed to inspect wrapper path {}", wrapper.display())
-                    });
-                }
-            };
-
-            if !wrapper_is_file {
-                continue;
-            }
-
-            let step_result = (|| -> Result<()> {
-                let orig_bytes = fs::read(&wrapper)
-                    .with_context(|| format!("Failed to read {}", wrapper.display()))?;
-                if has_michadame_wrapper_marker(&String::from_utf8_lossy(&orig_bytes)) {
-                    anyhow::bail!(
-                        "Refusing to arm {}: file is already a Michadame wrapper without a valid backup",
-                        wrapper.display()
-                    );
-                }
-
-                let real_digest = compute_content_digest(&orig_bytes);
-                let meta = WrapperOwnershipMeta {
-                    session_id: session_id.to_string(),
-                    real_digest: real_digest.clone(),
-                };
-                let script_content = build_wrapper(
-                    root,
-                    appid,
-                    target_gameid,
-                    launcher_script,
-                    michadame_pid,
-                    session_id,
-                    &real_digest,
-                    deck,
-                );
-
-                fs::write(&tmp_path, script_content.as_bytes()).with_context(|| {
-                    format!(
-                        "Failed to write temporary wrapper to {}",
-                        tmp_path.display()
-                    )
-                })?;
-                let mut perms = fs::metadata(&tmp_path)?.permissions();
-                perms.set_mode(0o755);
-                fs::set_permissions(&tmp_path, perms)?;
-
-                fs::write(&meta_path, format_wrapper_metadata(&meta).as_bytes()).with_context(
-                    || {
-                        format!(
-                            "Failed to write wrapper metadata to {}",
-                            meta_path.display()
-                        )
-                    },
-                )?;
-
-                fs::rename(&wrapper, &real).with_context(|| {
-                    format!("Failed to move {} to {}", wrapper.display(), real.display())
-                })?;
-
-                if let Err(e) = fs::rename(&tmp_path, &wrapper) {
-                    let _ = fs::rename(&real, &wrapper);
-                    let _ = fs::remove_file(&meta_path);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e).with_context(|| {
-                        format!(
-                            "Failed to publish ephemeral wrapper to {}",
-                            wrapper.display()
-                        )
-                    });
-                }
-
-                Ok(())
-            })();
-
-            if let Err(e) = step_result {
-                let _ = fs::remove_file(&tmp_path);
-                let _ = fs::remove_file(&meta_path);
-                rollback_armed_dirs(&armed_dirs);
-                return Err(e);
-            }
-
-            armed_dirs.push(dir);
-            armed.push(wrapper);
         }
     }
     Ok(armed)
 }
 
 pub fn launch_steam_game(game: &SteamGame, launcher_script_str: &str) -> Result<()> {
-    launch_game(game, launcher_script_str, false)
+    launch_game(game, launcher_script_str, WrapperTargetMode::Desktop)
 }
 
 pub fn launch_steam_deck_game(game: &SteamGame, launcher_script: &str) -> Result<()> {
-    launch_game(game, launcher_script, true)
+    launch_game(game, launcher_script, WrapperTargetMode::SteamDeck)
 }
 
-fn launch_game(game: &SteamGame, launcher_script_str: &str, deck: bool) -> Result<()> {
+fn validate_launcher_script(launcher_script_str: &str) -> Result<PathBuf> {
     let trimmed = launcher_script_str.trim();
     if trimmed.is_empty() {
         anyhow::bail!(
@@ -1470,38 +1584,16 @@ fn launch_game(game: &SteamGame, launcher_script_str: &str, deck: bool) -> Resul
             launcher_path.display()
         );
     }
+    Ok(launcher_path)
+}
 
-    let roots = find_steam_roots();
-    if roots.is_empty() {
-        anyhow::bail!("Could not locate local Steam installation directory.");
-    }
-
-    let pid = std::process::id();
-    let session_id = next_wrapper_session_id(pid);
-    let target_gameid = game.launch_game_id();
-    let armed = arm_wrapper(
-        &roots,
-        &game.appid,
-        &target_gameid,
-        &launcher_path,
-        pid,
-        &session_id,
-        deck,
-    )?;
-    if armed.is_empty() {
-        anyhow::bail!("Could not find steam-launch-wrapper in Steam installation.");
-    }
-
+fn spawn_steam_and_schedule_restore(
+    game: &SteamGame,
+    roots: Vec<PathBuf>,
+    session_id: String,
+    mode: WrapperTargetMode,
+) -> Result<()> {
     let args = game.steam_launch_args();
-    tracing::info!(
-        "Launching Steam game '{}' (AppId={}) with args {:?} via wrapper {} (session={})",
-        game.name,
-        game.appid,
-        args,
-        launcher_path.display(),
-        session_id
-    );
-
     if let Err(e) = crate::portable::host_command("steam")
         .args(&args)
         .stdin(Stdio::null())
@@ -1515,15 +1607,52 @@ fn launch_game(game: &SteamGame, launcher_script_str: &str, deck: bool) -> Resul
 
     // Fallback cleanup thread in case Steam never invokes steam-launch-wrapper
     // (e.g. user cancels a pre-launch dialog in Steam).
-    let roots_clone = roots.clone();
+    let timeout_secs = match mode {
+        WrapperTargetMode::SteamDeck => 300,
+        WrapperTargetMode::Desktop => 30,
+    };
     let _ = std::thread::Builder::new()
         .name("steam-wrapper-restore".to_string())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(if deck { 300 } else { 30 }));
-            restore_steam_launch_wrappers_for_session(&roots_clone, Some(&session_id));
+            std::thread::sleep(std::time::Duration::from_secs(timeout_secs));
+            restore_steam_launch_wrappers_for_session(&roots, Some(&session_id));
         });
-
     Ok(())
+}
+
+fn launch_game(game: &SteamGame, launcher_script_str: &str, mode: WrapperTargetMode) -> Result<()> {
+    let launcher_path = validate_launcher_script(launcher_script_str)?;
+    let roots = find_steam_roots();
+    if roots.is_empty() {
+        anyhow::bail!("Could not locate local Steam installation directory.");
+    }
+
+    let pid = std::process::id();
+    let session_id = next_wrapper_session_id(pid);
+    let armed = arm_wrapper(
+        &roots,
+        &ArmWrapperRequest {
+            appid: game.appid.clone(),
+            target_gameid: game.launch_game_id(),
+            launcher_script: launcher_path.clone(),
+            michadame_pid: pid,
+            session_id: session_id.clone(),
+            mode,
+        },
+    )?;
+    if armed.is_empty() {
+        anyhow::bail!("Could not find steam-launch-wrapper in Steam installation.");
+    }
+
+    tracing::info!(
+        "Launching Steam game '{}' (AppId={}) with args {:?} via wrapper {} (session={})",
+        game.name,
+        game.appid,
+        game.steam_launch_args(),
+        launcher_path.display(),
+        session_id
+    );
+    spawn_steam_and_schedule_restore(game, roots, session_id, mode)
 }
 
 #[cfg(test)]
@@ -1548,12 +1677,14 @@ mod tests {
         // This PID cannot identify the viewer; the shared lease must be used.
         arm_wrapper(
             &[root.path().to_path_buf()],
-            "1234",
-            "1234",
-            &launcher,
-            u32::MAX,
-            "namespace-test",
-            true,
+            &ArmWrapperRequest {
+                appid: "1234".to_string(),
+                target_gameid: "1234".to_string(),
+                launcher_script: launcher,
+                michadame_pid: u32::MAX,
+                session_id: "namespace-test".to_string(),
+                mode: WrapperTargetMode::SteamDeck,
+            },
         )
         .unwrap();
         let wrapper = root.path().join("steamrt64/steam-launch-wrapper");
@@ -1615,16 +1746,20 @@ mod tests {
             fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
             fs::write(
                 &wrapper,
-                build_wrapper(
-                    root.path(),
-                    "1234",
-                    "1234",
-                    &launcher,
-                    std::process::id(),
-                    "deck-test",
-                    "unused",
-                    deck,
-                ),
+                build_wrapper(&WrapperScriptSpec {
+                    steam_root: root.path().to_path_buf(),
+                    appid: "1234".to_string(),
+                    target_gameid: "1234".to_string(),
+                    launcher_script: launcher,
+                    michadame_pid: std::process::id(),
+                    session_id: "deck-test".to_string(),
+                    real_digest: "unused".to_string(),
+                    mode: if deck {
+                        WrapperTargetMode::SteamDeck
+                    } else {
+                        WrapperTargetMode::Desktop
+                    },
+                }),
             )
             .unwrap();
             fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1930,15 +2065,35 @@ mod tests {
         assert_ne!(session_a, session_b);
 
         // Launch A arms wrappers with session_a
-        arm_steam_launch_wrapper_in_roots_with_session(&roots, "1001", &launcher, pid, &session_a)
-            .unwrap();
+        arm_steam_launch_wrapper_in_roots_with_session(
+            &roots,
+            &ArmWrapperRequest {
+                appid: "1001".to_string(),
+                target_gameid: "1001".to_string(),
+                launcher_script: launcher.clone(),
+                michadame_pid: pid,
+                session_id: session_a.clone(),
+                mode: WrapperTargetMode::Desktop,
+            },
+        )
+        .unwrap();
         let wrapper_a = fs::read_to_string(rt64.join("steam-launch-wrapper")).unwrap();
         assert!(wrapper_a.contains(&format!("{WRAPPER_SESSION_PREFIX}{session_a}")));
         assert!(wrapper_a.contains("AppId=1001"));
 
         // Launch B arms wrappers with session_b before Launch A's 30s cleanup fires
-        arm_steam_launch_wrapper_in_roots_with_session(&roots, "2002", &launcher, pid, &session_b)
-            .unwrap();
+        arm_steam_launch_wrapper_in_roots_with_session(
+            &roots,
+            &ArmWrapperRequest {
+                appid: "2002".to_string(),
+                target_gameid: "2002".to_string(),
+                launcher_script: launcher,
+                michadame_pid: pid,
+                session_id: session_b.clone(),
+                mode: WrapperTargetMode::Desktop,
+            },
+        )
+        .unwrap();
         let wrapper_b = fs::read_to_string(rt64.join("steam-launch-wrapper")).unwrap();
         assert!(wrapper_b.contains(&format!("{WRAPPER_SESSION_PREFIX}{session_b}")));
         assert!(wrapper_b.contains("AppId=2002"));
@@ -2023,10 +2178,14 @@ mod tests {
         let session_id = next_wrapper_session_id(pid);
         arm_steam_launch_wrapper_in_roots_with_session(
             &roots,
-            "3259780",
-            &launcher,
-            pid,
-            &session_id,
+            &ArmWrapperRequest {
+                appid: "3259780".to_string(),
+                target_gameid: "3259780".to_string(),
+                launcher_script: launcher,
+                michadame_pid: pid,
+                session_id: session_id.clone(),
+                mode: WrapperTargetMode::Desktop,
+            },
         )
         .unwrap();
         assert!(real_path.is_file());
@@ -2227,7 +2386,10 @@ mod tests {
     #[test]
     fn test_parse_shortcuts_vdf_and_launch_args() {
         let exe_for_hash = "\"/usr/bin/flatpak\"";
-        let expected_hash_appid = compute_shortcut_appid(exe_for_hash, "Chiaki");
+        let expected_hash_appid = compute_shortcut_appid(&ShortcutIdentity {
+            exe: exe_for_hash.to_string(),
+            app_name: "Chiaki".to_string(),
+        });
         assert_eq!(expected_hash_appid, 3_189_437_676);
 
         let data = build_shortcuts_vdf(&[
@@ -2431,16 +2593,20 @@ mod tests {
 
                 fs::write(
                     &wrapper,
-                    build_wrapper(
-                        root.path(),
-                        shortcut_appid,
-                        &shortcut_gameid,
-                        &launcher,
-                        std::process::id(),
-                        "non-steam-test",
-                        "unused",
-                        deck,
-                    ),
+                    build_wrapper(&WrapperScriptSpec {
+                        steam_root: root.path().to_path_buf(),
+                        appid: shortcut_appid.to_string(),
+                        target_gameid: shortcut_gameid.clone(),
+                        launcher_script: launcher,
+                        michadame_pid: std::process::id(),
+                        session_id: "non-steam-test".to_string(),
+                        real_digest: "unused".to_string(),
+                        mode: if deck {
+                            WrapperTargetMode::SteamDeck
+                        } else {
+                            WrapperTargetMode::Desktop
+                        },
+                    }),
                 )
                 .unwrap();
                 fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();

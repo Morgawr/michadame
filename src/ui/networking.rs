@@ -3,35 +3,45 @@ use std::thread;
 use std::time::Duration;
 use tungstenite::{client, Message};
 
-pub fn send_ws_command(command: serde_json::Value) {
-    thread::spawn(move || {
-        tracing::debug!("Connecting to WebSocket at ws://127.0.0.1:9002 ...");
-        let addr: SocketAddr = "127.0.0.1:9002".parse().unwrap();
-        let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("Failed to connect to WebSocket TCP socket: {}", e);
-                return;
-            }
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+const WS_ENDPOINT_ADDR: &str = "127.0.0.1:9002";
+const WS_ENDPOINT_URL: &str = "ws://127.0.0.1:9002";
+const WS_TIMEOUT: Duration = Duration::from_secs(2);
 
-        match client("ws://127.0.0.1:9002", stream) {
-            Ok((mut socket, _)) => {
-                tracing::debug!("Connected to WebSocket.");
-                let msg = command.to_string();
-                if let Err(e) = socket.send(Message::Text(msg)) {
-                    tracing::debug!("WebSocket write error: {}", e);
-                    return;
-                }
-                match socket.read() {
-                    Ok(msg) => tracing::debug!("WebSocket received: {}", msg),
-                    Err(e) => tracing::debug!("WebSocket read error: {}", e),
-                }
-                let _ = socket.close(None);
-            }
-            Err(e) => tracing::debug!("Failed to handshake WebSocket: {}", e),
+pub fn send_ws_command(command: serde_json::Value) {
+    thread::spawn(move || send_ws_command_blocking(command));
+}
+
+fn send_ws_command_blocking(command: serde_json::Value) {
+    tracing::debug!("Connecting to WebSocket at {WS_ENDPOINT_URL} ...");
+    let addr: SocketAddr = WS_ENDPOINT_ADDR.parse().unwrap();
+    let stream = match TcpStream::connect_timeout(&addr, WS_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("Failed to connect to WebSocket TCP socket: {}", e);
+            return;
         }
-    });
+    };
+    let _ = stream.set_read_timeout(Some(WS_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WS_TIMEOUT));
+
+    match client(WS_ENDPOINT_URL, stream) {
+        Ok((mut socket, _)) => write_and_read_response(&mut socket, &command),
+        Err(e) => tracing::debug!("Failed to handshake WebSocket: {}", e),
+    }
+}
+
+fn write_and_read_response(
+    socket: &mut tungstenite::WebSocket<TcpStream>,
+    command: &serde_json::Value,
+) {
+    tracing::debug!("Connected to WebSocket.");
+    if let Err(e) = socket.send(Message::Text(command.to_string())) {
+        tracing::debug!("WebSocket write error: {}", e);
+        return;
+    }
+    match socket.read() {
+        Ok(msg) => tracing::debug!("WebSocket received: {}", msg),
+        Err(e) => tracing::debug!("WebSocket read error: {}", e),
+    }
+    let _ = socket.close(None);
 }

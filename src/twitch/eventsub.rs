@@ -23,7 +23,7 @@ const MAX_RECENT_MESSAGE_IDS: usize = 256;
 type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 enum WsStream {
-    Tls(TlsStream),
+    Tls(Box<TlsStream>),
     Plain(TcpStream),
 }
 
@@ -81,22 +81,28 @@ impl Drop for EventSubHandle {
     }
 }
 
+struct EventSubConfig {
+    ws_url: String,
+    subscription_url: String,
+    initial_backoff: Duration,
+}
+
 pub fn spawn(token: StoredToken, ctx: Option<egui::Context>) -> EventSubHandle {
     spawn_with_config(
         token,
         ctx,
-        EVENTSUB_WS_URL.to_string(),
-        SUBSCRIPTION_URL.to_string(),
-        Duration::from_secs(2),
+        EventSubConfig {
+            ws_url: EVENTSUB_WS_URL.to_string(),
+            subscription_url: SUBSCRIPTION_URL.to_string(),
+            initial_backoff: Duration::from_secs(2),
+        },
     )
 }
 
 fn spawn_with_config(
     token: StoredToken,
     ctx: Option<egui::Context>,
-    ws_url: String,
-    subscription_url: String,
-    initial_backoff: Duration,
+    config: EventSubConfig,
 ) -> EventSubHandle {
     let (tx, rx) = crossbeam_channel::unbounded();
     let stop = Arc::new(AtomicBool::new(false));
@@ -107,9 +113,9 @@ fn spawn_with_config(
         stop: stop.clone(),
         event_tx: tx,
         ctx,
-        ws_url,
-        subscription_url,
-        initial_backoff,
+        ws_url: config.ws_url,
+        subscription_url: config.subscription_url,
+        initial_backoff: config.initial_backoff,
         recent_message_ids: VecDeque::new(),
     };
 
@@ -228,6 +234,106 @@ impl Worker {
             }
         }
     }
+}
+
+struct ActiveSession {
+    socket: WebSocket<WsStream>,
+    keepalive_deadline: Duration,
+    last_message_at: Instant,
+    is_reconnect: bool,
+}
+
+fn parse_eventsub_json(text: &str) -> Option<(String, Value)> {
+    let json = serde_json::from_str::<Value>(text).ok()?;
+    let msg_type = json
+        .pointer("/metadata/message_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Some((msg_type, json))
+}
+
+fn read_ws_frame(socket: &mut WebSocket<WsStream>) -> Result<Option<tungstenite::Message>, String> {
+    match socket.read() {
+        Ok(m) => Ok(Some(m)),
+        Err(tungstenite::Error::Io(ref e))
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn interpret_subscription_response(
+    resp: Result<ureq::Response, Box<ureq::Error>>,
+) -> Result<(), String> {
+    let Err(err) = resp else {
+        tracing::info!("Twitch EventSub: subscribed to channel.follow successfully");
+        return Ok(());
+    };
+    match *err {
+        ureq::Error::Status(409, _) => {
+            tracing::info!("Twitch EventSub: channel.follow subscription already exists");
+            Ok(())
+        }
+        ureq::Error::Status(code, resp) => {
+            let err_text = resp.into_string().unwrap_or_default();
+            if code == 403 {
+                tracing::warn!(
+                    "Twitch EventSub: follower alerts require 'moderator:read:followers' scope (HTTP 403: {err_text}). Log out and log in again to grant permissions."
+                );
+            } else {
+                tracing::warn!("Twitch EventSub subscription failed (HTTP {code}): {err_text}");
+            }
+            Err(format!("EventSub subscribe HTTP {code}: {err_text}"))
+        }
+        other => {
+            tracing::warn!("Twitch EventSub subscription request error: {other}");
+            Err(format!("EventSub subscribe request error: {other}"))
+        }
+    }
+}
+
+impl Worker {
+    fn handle_notification(&self, msg_id: String, json: &Value) {
+        let sub_type = json
+            .pointer("/metadata/subscription_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if sub_type != "channel.follow" {
+            return;
+        }
+        let Some(user_name) = json
+            .pointer("/payload/event/user_name")
+            .or_else(|| json.pointer("/payload/event/user_login"))
+            .and_then(|v| v.as_str())
+        else {
+            return;
+        };
+        self.emit(EventSubMsg::Alert(AlertEvent {
+            id: msg_id,
+            kind: AlertKind::Follow {
+                user: user_name.to_string(),
+            },
+        }));
+    }
+
+    fn handle_revocation(&self, json: &Value, raw_text: &str) {
+        let sub_type = json
+            .pointer("/payload/subscription/type")
+            .or_else(|| json.pointer("/metadata/subscription_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let status = json
+            .pointer("/payload/subscription/status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("revoked");
+        let reason = format!("{sub_type} ({status})");
+        tracing::warn!("Twitch EventSub subscription revoked: {reason} ({raw_text})");
+        self.emit(EventSubMsg::Revoked(reason));
+    }
 
     fn handle_notification_or_revocation(&mut self, msg_type: &str, json: &Value, raw_text: &str) {
         let msg_id = json
@@ -242,43 +348,83 @@ impl Worker {
         }
 
         match msg_type {
-            "notification" => {
-                let sub_type = json
-                    .pointer("/metadata/subscription_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
+            "notification" => self.handle_notification(msg_id, json),
+            "revocation" => self.handle_revocation(json, raw_text),
+            _ => {}
+        }
+    }
 
-                if sub_type == "channel.follow" {
-                    if let Some(user_name) = json
-                        .pointer("/payload/event/user_name")
-                        .or_else(|| json.pointer("/payload/event/user_login"))
-                        .and_then(|v| v.as_str())
-                    {
-                        self.emit(EventSubMsg::Alert(AlertEvent {
-                            id: msg_id,
-                            kind: AlertKind::Follow {
-                                user: user_name.to_string(),
-                            },
-                        }));
-                    }
-                }
-            }
-            "revocation" => {
-                let sub_type = json
-                    .pointer("/payload/subscription/type")
-                    .or_else(|| json.pointer("/metadata/subscription_type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let status = json
-                    .pointer("/payload/subscription/status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("revoked");
-                let reason = format!("{sub_type} ({status})");
-                tracing::warn!("Twitch EventSub subscription revoked: {reason} ({raw_text})");
-                self.emit(EventSubMsg::Revoked(reason));
+    fn handle_text_if_event(&mut self, text: &str) {
+        let Some((msg_type, json)) = parse_eventsub_json(text) else {
+            return;
+        };
+        if msg_type == "notification" || msg_type == "revocation" {
+            self.handle_notification_or_revocation(&msg_type, &json, text);
+        }
+    }
+
+    fn poll_old_socket_once(&mut self, old_socket: &mut WebSocket<WsStream>) {
+        let _ = old_socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(5)));
+        let Ok(old_msg) = old_socket.read() else {
+            return;
+        };
+        match old_msg {
+            tungstenite::Message::Text(text) => self.handle_text_if_event(&text),
+            tungstenite::Message::Ping(data) => {
+                let _ = old_socket.send(tungstenite::Message::Pong(data));
             }
             _ => {}
         }
+    }
+
+    fn poll_reconnect_welcome(
+        &mut self,
+        new_socket: &mut WebSocket<WsStream>,
+    ) -> Result<Option<Duration>, String> {
+        let Some(msg) =
+            read_ws_frame(new_socket).map_err(|e| format!("Reconnect socket read error: {e}"))?
+        else {
+            return Ok(None);
+        };
+        match msg {
+            tungstenite::Message::Text(text) => {
+                let Some((msg_type, json)) = parse_eventsub_json(&text) else {
+                    return Ok(None);
+                };
+                match msg_type.as_str() {
+                    "session_welcome" => Ok(Some(parse_keepalive_deadline(&json))),
+                    "notification" | "revocation" => {
+                        self.handle_notification_or_revocation(&msg_type, &json, &text);
+                        Ok(None)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            tungstenite::Message::Ping(data) => {
+                let _ = new_socket.send(tungstenite::Message::Pong(data));
+                Ok(None)
+            }
+            tungstenite::Message::Close(_) => {
+                Err("Reconnect socket closed before session_welcome".to_string())
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn drain_old_socket(&mut self, old_socket: &mut WebSocket<WsStream>) {
+        let _ = old_socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(10)));
+        while let Ok(old_msg) = old_socket.read() {
+            match old_msg {
+                tungstenite::Message::Text(text) => self.handle_text_if_event(&text),
+                tungstenite::Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        let _ = old_socket.close(None);
     }
 
     /// Connects to `reconnect_url` and waits for its `session_welcome` while keeping
@@ -302,171 +448,107 @@ impl Worker {
                 let _ = new_socket.close(None);
                 return Err("Timed out waiting for session_welcome on reconnect_url".to_string());
             }
-
-            // Poll any in-flight messages on old_socket while waiting for welcome on new_socket.
-            let _ = old_socket
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_millis(5)));
-            if let Ok(old_msg) = old_socket.read() {
-                match old_msg {
-                    tungstenite::Message::Text(text) => {
-                        if let Ok(json) = serde_json::from_str::<Value>(&text) {
-                            let msg_type = json
-                                .pointer("/metadata/message_type")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            if msg_type == "notification" || msg_type == "revocation" {
-                                self.handle_notification_or_revocation(msg_type, &json, &text);
-                            }
-                        }
-                    }
-                    tungstenite::Message::Ping(data) => {
-                        let _ = old_socket.send(tungstenite::Message::Pong(data));
-                    }
-                    _ => {}
-                }
-            }
-
-            match new_socket.read() {
-                Ok(tungstenite::Message::Text(text)) => {
-                    if let Ok(json) = serde_json::from_str::<Value>(&text) {
-                        let msg_type = json
-                            .pointer("/metadata/message_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        match msg_type {
-                            "session_welcome" => {
-                                break parse_keepalive_deadline(&json);
-                            }
-                            "notification" | "revocation" => {
-                                self.handle_notification_or_revocation(msg_type, &json, &text);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(tungstenite::Message::Ping(data)) => {
-                    let _ = new_socket.send(tungstenite::Message::Pong(data));
-                }
-                Ok(tungstenite::Message::Close(_)) => {
-                    return Err("Reconnect socket closed before session_welcome".to_string());
-                }
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(ref e))
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(format!("Reconnect socket read error: {e}")),
+            self.poll_old_socket_once(old_socket);
+            if let Some(deadline) = self.poll_reconnect_welcome(&mut new_socket)? {
+                break deadline;
             }
         };
 
-        // Drain any remaining buffered notifications on old_socket before closing it.
-        let _ = old_socket
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(10)));
-        while let Ok(old_msg) = old_socket.read() {
-            match old_msg {
-                tungstenite::Message::Text(text) => {
-                    if let Ok(json) = serde_json::from_str::<Value>(&text) {
-                        let msg_type = json
-                            .pointer("/metadata/message_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        if msg_type == "notification" || msg_type == "revocation" {
-                            self.handle_notification_or_revocation(msg_type, &json, &text);
-                        }
-                    }
-                }
-                tungstenite::Message::Close(_) => break,
-                _ => {}
-            }
-        }
-        let _ = old_socket.close(None);
+        self.drain_old_socket(old_socket);
         Ok((new_socket, new_keepalive_deadline))
     }
 
+    fn handle_session_text(
+        &mut self,
+        session: &mut ActiveSession,
+        text: &str,
+    ) -> Result<(), String> {
+        let Some((msg_type, json)) = parse_eventsub_json(text) else {
+            return Ok(());
+        };
+        match msg_type.as_str() {
+            "session_welcome" => {
+                session.keepalive_deadline = parse_keepalive_deadline(&json);
+                let session_id = json.pointer("/payload/session/id").and_then(|v| v.as_str());
+                if let (false, Some(id)) = (session.is_reconnect, session_id) {
+                    self.subscribe_followers(id)?;
+                }
+            }
+            "session_reconnect" => {
+                if let Some(reconnect_url) = json
+                    .pointer("/payload/session/reconnect_url")
+                    .and_then(|v| v.as_str())
+                {
+                    let (new_socket, new_deadline) =
+                        self.handoff_reconnect(&mut session.socket, reconnect_url)?;
+                    session.socket = new_socket;
+                    session.keepalive_deadline = new_deadline;
+                    session.last_message_at = Instant::now();
+                }
+            }
+            "notification" | "revocation" => {
+                self.handle_notification_or_revocation(&msg_type, &json, text);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_session_message(
+        &mut self,
+        session: &mut ActiveSession,
+        msg: tungstenite::Message,
+    ) -> Result<(), String> {
+        match msg {
+            tungstenite::Message::Text(text) => self.handle_session_text(session, &text),
+            tungstenite::Message::Ping(data) => {
+                let _ = session.socket.send(tungstenite::Message::Pong(data));
+                Ok(())
+            }
+            tungstenite::Message::Close(_) => Err("Connection closed by server".to_string()),
+            _ => Ok(()),
+        }
+    }
+
     fn session(&mut self, url_str: &str, is_reconnect: bool) -> Result<Option<String>, String> {
-        let mut socket = connect_ws(url_str)?;
-        let mut keepalive_deadline = Duration::from_secs_f64(DEFAULT_KEEPALIVE_TIMEOUT_SECS + 2.0);
-        let mut last_message_at = Instant::now();
+        let mut session = ActiveSession {
+            socket: connect_ws(url_str)?,
+            keepalive_deadline: Duration::from_secs_f64(DEFAULT_KEEPALIVE_TIMEOUT_SECS + 2.0),
+            last_message_at: Instant::now(),
+            is_reconnect,
+        };
 
         while !self.stopped() {
-            if last_message_at.elapsed() > keepalive_deadline {
-                let _ = socket.close(None);
+            if session.last_message_at.elapsed() > session.keepalive_deadline {
+                let _ = session.socket.close(None);
                 return Err(format!(
                     "EventSub keepalive timeout exceeded ({:?})",
-                    keepalive_deadline
+                    session.keepalive_deadline
                 ));
             }
-
-            let msg = match socket.read() {
-                Ok(m) => m,
-                Err(tungstenite::Error::Io(ref e))
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(e.to_string()),
+            let Some(msg) = read_ws_frame(&mut session.socket)? else {
+                continue;
             };
-
-            last_message_at = Instant::now();
-
-            match msg {
-                tungstenite::Message::Text(text) => {
-                    if let Ok(json) = serde_json::from_str::<Value>(&text) {
-                        let msg_type = json
-                            .pointer("/metadata/message_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-
-                        match msg_type {
-                            "session_welcome" => {
-                                keepalive_deadline = parse_keepalive_deadline(&json);
-                                if !is_reconnect {
-                                    if let Some(id) =
-                                        json.pointer("/payload/session/id").and_then(|v| v.as_str())
-                                    {
-                                        self.subscribe_followers(id)?;
-                                    }
-                                }
-                            }
-                            "session_keepalive" => {
-                                // keepalive received; `last_message_at` was updated above
-                            }
-                            "session_reconnect" => {
-                                if let Some(reconnect_url) = json
-                                    .pointer("/payload/session/reconnect_url")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    let (new_socket, new_deadline) =
-                                        self.handoff_reconnect(&mut socket, reconnect_url)?;
-                                    socket = new_socket;
-                                    keepalive_deadline = new_deadline;
-                                    last_message_at = Instant::now();
-                                }
-                            }
-                            "notification" | "revocation" => {
-                                self.handle_notification_or_revocation(msg_type, &json, &text);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                tungstenite::Message::Ping(data) => {
-                    let _ = socket.send(tungstenite::Message::Pong(data));
-                }
-                tungstenite::Message::Close(_) => {
-                    return Err("Connection closed by server".to_string());
-                }
-                _ => {}
-            }
+            session.last_message_at = Instant::now();
+            self.handle_session_message(&mut session, msg)?;
         }
 
-        let _ = socket.close(None);
+        let _ = session.socket.close(None);
         Ok(None)
+    }
+
+    fn post_subscription(&self, body_str: &str) -> Result<ureq::Response, Box<ureq::Error>> {
+        super::http_agent()
+            .post(&self.subscription_url)
+            .timeout(Duration::from_secs(15))
+            .set("Client-Id", self.token.effective_client_id())
+            .set(
+                "Authorization",
+                &format!("Bearer {}", self.token.access_token),
+            )
+            .set("Content-Type", "application/json")
+            .send_string(body_str)
+            .map_err(Box::new)
     }
 
     fn subscribe_followers(&mut self, session_id: &str) -> Result<(), String> {
@@ -474,7 +556,6 @@ impl Worker {
             tracing::warn!("Twitch EventSub: cannot subscribe without user_id");
             return Err("Missing user_id on token".to_string());
         }
-
         let body = serde_json::json!({
             "type": "channel.follow",
             "version": "2",
@@ -487,60 +568,57 @@ impl Worker {
                 "session_id": session_id
             }
         });
-
-        let agent = super::http_agent();
-
         let body_str = body.to_string();
-        let sub_url = self.subscription_url.clone();
-        let post_sub = |tok: &StoredToken| {
-            agent
-                .post(&sub_url)
-                .timeout(Duration::from_secs(15))
-                .set("Client-Id", tok.effective_client_id())
-                .set("Authorization", &format!("Bearer {}", tok.access_token))
-                .set("Content-Type", "application/json")
-                .send_string(&body_str)
-        };
-
-        let resp = match post_sub(&self.token) {
-            Err(ureq::Error::Status(401, _)) => {
-                if let Ok(refreshed) = super::auth::force_refresh(&self.token) {
-                    self.token = refreshed.clone();
-                    self.emit(EventSubMsg::TokenRefreshed(refreshed));
-                    post_sub(&self.token)
-                } else {
+        let resp = match self.post_subscription(&body_str) {
+            Err(err) if matches!(*err, ureq::Error::Status(401, _)) => {
+                let Ok(refreshed) = super::auth::force_refresh(&self.token) else {
                     return Err("EventSub subscribe HTTP 401: token expired".to_string());
-                }
+                };
+                self.token = refreshed.clone();
+                self.emit(EventSubMsg::TokenRefreshed(refreshed));
+                self.post_subscription(&body_str)
             }
             other => other,
         };
-
-        match resp {
-            Ok(_) => {
-                tracing::info!("Twitch EventSub: subscribed to channel.follow successfully");
-                Ok(())
-            }
-            Err(ureq::Error::Status(409, _)) => {
-                tracing::info!("Twitch EventSub: channel.follow subscription already exists");
-                Ok(())
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let err_text = resp.into_string().unwrap_or_default();
-                if code == 403 {
-                    tracing::warn!(
-                        "Twitch EventSub: follower alerts require 'moderator:read:followers' scope (HTTP 403: {err_text}). Log out and log in again to grant permissions."
-                    );
-                } else {
-                    tracing::warn!("Twitch EventSub subscription failed (HTTP {code}): {err_text}");
-                }
-                Err(format!("EventSub subscribe HTTP {code}: {err_text}"))
-            }
-            Err(e) => {
-                tracing::warn!("Twitch EventSub subscription request error: {e}");
-                Err(format!("EventSub subscribe request error: {e}"))
-            }
-        }
+        interpret_subscription_response(resp)
     }
+}
+
+fn open_ws_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS lookup failed: {e}"))?
+        .next()
+        .ok_or_else(|| format!("Could not resolve {host}"))?;
+
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("TCP connect failed: {e}"))?;
+    tcp.set_nodelay(true).map_err(|e| e.to_string())?;
+    let read_timeout = if cfg!(test) {
+        Duration::from_millis(25)
+    } else {
+        Duration::from_millis(200)
+    };
+    tcp.set_read_timeout(Some(read_timeout))
+        .map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    Ok(tcp)
+}
+
+fn wrap_ws_stream(mut tcp: TcpStream, host: &str, use_tls: bool) -> Result<WsStream, String> {
+    if !use_tls {
+        return Ok(WsStream::Plain(tcp));
+    }
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| format!("Invalid server name: {e}"))?;
+    let mut conn = rustls::ClientConnection::new(tls_config(), server_name)
+        .map_err(|e| format!("TLS client error: {e}"))?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)
+            .map_err(|e| format!("TLS handshake error: {e}"))?;
+    }
+    Ok(WsStream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
 }
 
 fn connect_ws(url_str: &str) -> Result<WebSocket<WsStream>, String> {
@@ -554,39 +632,8 @@ fn connect_ws(url_str: &str) -> Result<WebSocket<WsStream>, String> {
     let default_port = if use_tls { 443 } else { 80 };
     let port = url.port_or_known_default().unwrap_or(default_port);
 
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS lookup failed: {e}"))?
-        .next()
-        .ok_or_else(|| format!("Could not resolve {host}"))?;
-
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|e| format!("TCP connect failed: {e}"))?;
-    tcp.set_nodelay(true).map_err(|e| e.to_string())?;
-    let read_timeout = if cfg!(test) {
-        Duration::from_millis(25)
-    } else {
-        Duration::from_millis(200)
-    };
-    tcp.set_read_timeout(Some(read_timeout))
-        .map_err(|e| e.to_string())?;
-    tcp.set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
-
-    let stream = if use_tls {
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-            .map_err(|e| format!("Invalid server name: {e}"))?;
-        let mut conn = rustls::ClientConnection::new(tls_config(), server_name)
-            .map_err(|e| format!("TLS client error: {e}"))?;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut tcp)
-                .map_err(|e| format!("TLS handshake error: {e}"))?;
-        }
-        WsStream::Tls(rustls::StreamOwned::new(conn, tcp))
-    } else {
-        WsStream::Plain(tcp)
-    };
-
+    let tcp = open_ws_tcp(host, port)?;
+    let stream = wrap_ws_stream(tcp, host, use_tls)?;
     let (socket, _) =
         tungstenite::client(url, stream).map_err(|e| format!("WebSocket handshake error: {e}"))?;
     Ok(socket)
@@ -734,9 +781,11 @@ mod tests {
         let handle = spawn_with_config(
             sample_token(),
             None,
-            ws_url,
-            sub_url,
-            Duration::from_millis(30),
+            EventSubConfig {
+                ws_url,
+                subscription_url: sub_url,
+                initial_backoff: Duration::from_millis(30),
+            },
         );
 
         let event = handle
@@ -796,9 +845,11 @@ mod tests {
         let handle = spawn_with_config(
             sample_token(),
             None,
-            ws_url,
-            sub_url,
-            Duration::from_millis(30),
+            EventSubConfig {
+                ws_url,
+                subscription_url: sub_url,
+                initial_backoff: Duration::from_millis(30),
+            },
         );
 
         let event = handle
@@ -919,9 +970,11 @@ mod tests {
         let handle = spawn_with_config(
             sample_token(),
             None,
-            ws1_url,
-            sub_url,
-            Duration::from_millis(30),
+            EventSubConfig {
+                ws_url: ws1_url,
+                subscription_url: sub_url,
+                initial_backoff: Duration::from_millis(30),
+            },
         );
 
         let ev1 = handle
@@ -1006,9 +1059,11 @@ mod tests {
         let handle = spawn_with_config(
             sample_token(),
             None,
-            ws_url,
-            sub_url,
-            Duration::from_millis(30),
+            EventSubConfig {
+                ws_url,
+                subscription_url: sub_url,
+                initial_backoff: Duration::from_millis(30),
+            },
         );
 
         let ev = handle

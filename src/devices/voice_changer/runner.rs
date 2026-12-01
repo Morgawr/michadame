@@ -4,11 +4,12 @@ use crate::devices::voice_changer::model_sync::{
     runtime_dylib_path, ORT_LIB_LINKNAME,
 };
 use crate::devices::voice_changer::rmvpe::{
-    decode_rmvpe_salience, shift_and_quantize_f0, RmvpeFrontend, RMVPE_N_MEL,
+    decode_rmvpe_salience, shift_and_quantize_f0, RmvpeFrontend, SalienceDecodeConfig, RMVPE_N_MEL,
 };
 use half::f16;
 use ort::ep::{self, ExecutionProvider};
-use ort::session::{builder::GraphOptimizationLevel, Session};
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
+use ort::session::Session;
 use ort::value::{DynValue, Tensor, TensorElementType, ValueType};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,6 +27,41 @@ fn default_cpu_threads() -> usize {
     (total / 2).clamp(2, 4)
 }
 
+fn ort_library_candidates(vc_dir: &Path, preferred_ep: VcExecutionProvider) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if preferred_ep == VcExecutionProvider::RocmMiGraphX {
+        candidates.push(PathBuf::from("/opt/rocm/lib/libonnxruntime.so"));
+    }
+    candidates.extend([
+        runtime_dylib_path(vc_dir),
+        runtime_dir(vc_dir).join(ORT_LIB_LINKNAME),
+        PathBuf::from("/opt/rocm/lib/libonnxruntime.so"),
+        PathBuf::from("/usr/lib64/libonnxruntime.so"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/libonnxruntime.so"),
+        PathBuf::from("/usr/lib/libonnxruntime.so"),
+    ]);
+    candidates
+}
+
+fn try_init_ort_library(cand: &Path) -> Result<(), String> {
+    let builder = ort::init_from(cand).map_err(|e| format!("{}: {e}", cand.display()))?;
+    let _ = builder.with_name("michadame-vc").commit();
+    if let Ok(env) = ort::environment::Environment::current() {
+        env.set_log_level(ort::logging::LogLevel::Error);
+    }
+    tracing::info!(
+        "Voice Changer initialized ONNX Runtime from {}",
+        cand.display()
+    );
+    Ok(())
+}
+
 /// Ensures `libonnxruntime` is dynamically loaded into `ort` once per process.
 /// Never panics if no library is installed; returns a descriptive `Err` instead,
 /// and allows retrying later after the user finishes a 1-click runtime download.
@@ -40,45 +76,17 @@ pub fn ensure_ort_initialized(
         return Ok(existing.clone());
     }
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
-        if !env_path.trim().is_empty() {
-            candidates.push(PathBuf::from(env_path.trim()));
-        }
-    }
-
-    if preferred_ep == VcExecutionProvider::RocmMiGraphX {
-        candidates.push(PathBuf::from("/opt/rocm/lib/libonnxruntime.so"));
-    }
-
-    candidates.push(runtime_dylib_path(vc_dir));
-    candidates.push(runtime_dir(vc_dir).join(ORT_LIB_LINKNAME));
-    candidates.push(PathBuf::from("/opt/rocm/lib/libonnxruntime.so"));
-    candidates.push(PathBuf::from("/usr/lib64/libonnxruntime.so"));
-    candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libonnxruntime.so"));
-    candidates.push(PathBuf::from("/usr/lib/libonnxruntime.so"));
-
     let mut last_err = String::from("ONNX Runtime library not found");
-    for cand in candidates {
+    for cand in ort_library_candidates(vc_dir, preferred_ep) {
         if !cand.exists() {
             continue;
         }
-        match ort::init_from(&cand) {
-            Ok(builder) => {
-                let _ = builder.with_name("michadame-vc").commit();
-                if let Ok(env) = ort::environment::Environment::current() {
-                    env.set_log_level(ort::logging::LogLevel::Error);
-                }
-                tracing::info!(
-                    "Voice Changer initialized ONNX Runtime from {}",
-                    cand.display()
-                );
+        match try_init_ort_library(&cand) {
+            Ok(()) => {
                 *guard = Some(cand.clone());
                 return Ok(cand);
             }
-            Err(e) => {
-                last_err = format!("{}: {e}", cand.display());
-            }
+            Err(err) => last_err = err,
         }
     }
 
@@ -124,6 +132,66 @@ fn candidate_eps(pref: VcExecutionProvider) -> &'static [EpChoice] {
     }
 }
 
+fn configure_session_builder(
+    choice: EpChoice,
+    cpu_threads: usize,
+) -> Result<SessionBuilder, String> {
+    // Keep GPU session host helper threads minimal (1, non-spinning) so CPU-side Stage 1
+    // ContentVec runs at full AVX2 speed without OpenMP/thread-pool contention.
+    let is_cpu = choice == EpChoice::Cpu;
+    let intra_threads = if is_cpu { cpu_threads } else { 1 };
+    let builder = Session::builder().map_err(|e| format!("ORT SessionBuilder failed: {e}"))?;
+    Ok(builder
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .unwrap_or_else(|e| e.recover())
+        .with_intra_threads(intra_threads)
+        .unwrap_or_else(|e| e.recover())
+        .with_intra_op_spinning(is_cpu)
+        .unwrap_or_else(|e| e.recover())
+        .with_inter_threads(1)
+        .unwrap_or_else(|e| e.recover())
+        .with_inter_op_spinning(false)
+        .unwrap_or_else(|e| e.recover()))
+}
+
+fn register_execution_provider(builder: &mut SessionBuilder, choice: EpChoice) -> bool {
+    match choice {
+        EpChoice::WebGpuVulkan => {
+            let ep =
+                ep::WebGPU::default().with_dawn_backend_type(ep::webgpu::DawnBackendType::Vulkan);
+            ep.is_available().unwrap_or(false) && ep.register(builder).is_ok()
+        }
+        EpChoice::MiGraphX => {
+            let ep = ep::MIGraphX::default();
+            ep.is_available().unwrap_or(false) && ep.register(builder).is_ok()
+        }
+        EpChoice::Rocm => {
+            let ep = ep::ROCm::default();
+            ep.is_available().unwrap_or(false) && ep.register(builder).is_ok()
+        }
+        EpChoice::Cuda => {
+            let ep = ep::CUDA::default();
+            ep.is_available().unwrap_or(false) && ep.register(builder).is_ok()
+        }
+        EpChoice::Cpu => true,
+    }
+}
+
+fn try_build_session_for_ep(
+    model_path: &Path,
+    choice: EpChoice,
+    cpu_threads: usize,
+) -> Result<Option<Session>, String> {
+    let mut builder = configure_session_builder(choice, cpu_threads)?;
+    if !register_execution_provider(&mut builder, choice) {
+        return Ok(None);
+    }
+    builder
+        .commit_from_file(model_path)
+        .map(Some)
+        .map_err(|e| format!("{} failed on {}: {e}", choice.label(), model_path.display()))
+}
+
 fn build_session_with_ep(
     model_path: &Path,
     pref: VcExecutionProvider,
@@ -135,56 +203,12 @@ fn build_session_with_ep(
     let cpu_threads = default_cpu_threads();
     let mut last_err = String::new();
     for &choice in candidate_eps(pref) {
-        // Keep GPU session host helper threads minimal (1, non-spinning) so CPU-side Stage 1
-        // ContentVec runs at full AVX2 speed without OpenMP/thread-pool contention.
-        let is_cpu = choice == EpChoice::Cpu;
-        let intra_threads = if is_cpu { cpu_threads } else { 1 };
-
-        let mut builder =
-            Session::builder().map_err(|e| format!("ORT SessionBuilder failed: {e}"))?;
-        builder = builder
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .unwrap_or_else(|e| e.recover());
-        builder = builder
-            .with_intra_threads(intra_threads)
-            .unwrap_or_else(|e| e.recover())
-            .with_intra_op_spinning(is_cpu)
-            .unwrap_or_else(|e| e.recover())
-            .with_inter_threads(1)
-            .unwrap_or_else(|e| e.recover())
-            .with_inter_op_spinning(false)
-            .unwrap_or_else(|e| e.recover());
-
-        let reg_ok = match choice {
-            EpChoice::WebGpuVulkan => {
-                let ep = ep::WebGPU::default()
-                    .with_dawn_backend_type(ep::webgpu::DawnBackendType::Vulkan);
-                ep.is_available().unwrap_or(false) && ep.register(&mut builder).is_ok()
-            }
-            EpChoice::MiGraphX => {
-                let ep = ep::MIGraphX::default();
-                ep.is_available().unwrap_or(false) && ep.register(&mut builder).is_ok()
-            }
-            EpChoice::Rocm => {
-                let ep = ep::ROCm::default();
-                ep.is_available().unwrap_or(false) && ep.register(&mut builder).is_ok()
-            }
-            EpChoice::Cuda => {
-                let ep = ep::CUDA::default();
-                ep.is_available().unwrap_or(false) && ep.register(&mut builder).is_ok()
-            }
-            EpChoice::Cpu => true,
-        };
-
-        if !reg_ok {
-            continue;
-        }
-
-        match builder.commit_from_file(model_path) {
-            Ok(sess) => return Ok((sess, choice.label())),
-            Err(e) => {
-                last_err = format!("{} failed on {}: {e}", choice.label(), model_path.display());
-                tracing::warn!("{last_err}");
+        match try_build_session_for_ep(model_path, choice, cpu_threads) {
+            Ok(Some(sess)) => return Ok((sess, choice.label())),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!("{err}");
+                last_err = err;
             }
         }
     }
@@ -221,6 +245,68 @@ enum LoadedVoiceKey {
     Custom(PathBuf),
 }
 
+#[derive(Clone, Copy)]
+struct NetGBindings {
+    feats_name: &'static str,
+    len_name: &'static str,
+    sid_name: &'static str,
+    has_pitch: bool,
+    has_rnd: bool,
+    use_f16: bool,
+}
+
+impl NetGSchema {
+    fn bindings(self) -> NetGBindings {
+        match self {
+            Self::VcClient {
+                has_pitch,
+                feats_f16,
+            } => NetGBindings {
+                feats_name: "feats",
+                len_name: "p_len",
+                sid_name: "sid",
+                has_pitch,
+                has_rnd: false,
+                use_f16: feats_f16,
+            },
+            Self::StandardRvc {
+                has_pitch,
+                has_rnd,
+                feats_f16,
+            } => NetGBindings {
+                feats_name: "phone",
+                len_name: "phone_lengths",
+                sid_name: "ds",
+                has_pitch,
+                has_rnd,
+                use_f16: feats_f16,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct GeneratorBuffers {
+    feats: Vec<f32>,
+    pitch: Vec<i64>,
+    pitchf: Vec<f32>,
+    f16_buf: Vec<f16>,
+    rnd_buf: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct FeatsTensorSpec {
+    name: &'static str,
+    t_frames: usize,
+    use_f16: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RndTensorSpec {
+    t_frames: usize,
+    use_f16: bool,
+}
+
 struct VoiceSynthesizer {
     session: Session,
     schema: NetGSchema,
@@ -232,55 +318,7 @@ struct VoiceSynthesizer {
 impl VoiceSynthesizer {
     fn load(path: &Path, pref: VcExecutionProvider) -> Result<(Self, &'static str), String> {
         let (session, ep_label) = build_session_with_ep(path, pref)?;
-
-        let mut input_names = Vec::new();
-        let mut feats_f16 = false;
-        for inp in session.inputs() {
-            let name = inp.name().to_string();
-            if (name == "feats" || name == "phone")
-                && matches!(
-                    inp.dtype(),
-                    ValueType::Tensor {
-                        ty: TensorElementType::Float16,
-                        ..
-                    }
-                )
-            {
-                feats_f16 = true;
-            }
-            input_names.push(name);
-        }
-
-        let has_name = |target: &str| input_names.iter().any(|n| n == target);
-        let schema = if has_name("feats") && has_name("p_len") {
-            NetGSchema::VcClient {
-                has_pitch: has_name("pitch") && has_name("pitchf"),
-                feats_f16,
-            }
-        } else if has_name("phone") && has_name("phone_lengths") {
-            NetGSchema::StandardRvc {
-                has_pitch: has_name("pitch") && has_name("pitchf"),
-                has_rnd: has_name("rnd"),
-                feats_f16,
-            }
-        } else {
-            return Err(format!(
-                "Unsupported RVC ONNX input signature {:?} in {}",
-                input_names,
-                path.display()
-            ));
-        };
-
-        let output_f16 = session.outputs().first().is_some_and(|o| {
-            matches!(
-                o.dtype(),
-                ValueType::Tensor {
-                    ty: TensorElementType::Float16,
-                    ..
-                }
-            )
-        });
-
+        let (schema, output_f16) = inspect_net_g_schema(&session, path)?;
         let sample_rate = detect_model_sample_rate(&session, path);
 
         let mut synth = Self {
@@ -290,199 +328,44 @@ impl VoiceSynthesizer {
             sample_rate,
             upsample_feats_2x: true,
         };
+        synth.warm_up_and_detect_rate();
+        Ok((synth, ep_label))
+    }
 
-        // Warm up GPU compute pipelines across all streaming chunk tail sizes (40/60/80/120 ms)
-        // and auto-detect whether the ONNX graph expects 100 Hz (`upsample_feats_2x = true`)
-        // vs 50 Hz features.
-        let mut f16_scratch = Vec::new();
-        let mut rnd_scratch = Vec::new();
+    /// Warm up GPU compute pipelines across all streaming chunk tail sizes (40/60/80/120 ms)
+    /// and auto-detect whether the ONNX graph expects 100 Hz (`upsample_feats_2x = true`)
+    /// vs 50 Hz features.
+    fn warm_up_and_detect_rate(&mut self) {
+        let mut buffers = GeneratorBuffers::default();
         let mut probe_out = Vec::new();
         for &probe_t in &[18usize, 20, 22, 26] {
-            let dummy_feats = vec![0.0f32; probe_t * CONTENTVEC_DIM];
-            let dummy_pitch = vec![1i64; probe_t];
-            let dummy_pitchf = vec![0.0f32; probe_t];
-            if synth
-                .run_generator(
-                    &dummy_feats,
-                    &dummy_pitch,
-                    &dummy_pitchf,
-                    probe_t,
-                    &mut f16_scratch,
-                    &mut rnd_scratch,
-                    &mut probe_out,
-                )
+            buffers.feats.clear();
+            buffers.feats.resize(probe_t * CONTENTVEC_DIM, 0.0);
+            buffers.pitch.clear();
+            buffers.pitch.resize(probe_t, 1);
+            buffers.pitchf.clear();
+            buffers.pitchf.resize(probe_t, 0.0);
+            if self
+                .run_generator(&mut buffers, probe_t, &mut probe_out)
                 .is_ok()
                 && !probe_out.is_empty()
                 && probe_t == 22
             {
                 let samples_per_frame = probe_out.len() / probe_t;
                 // At 40k/48k, 100 Hz yields 400/480 samples/frame; 50 Hz yields 800/960.
-                let threshold_50hz = (sample_rate as usize) / 70;
-                synth.upsample_feats_2x = samples_per_frame < threshold_50hz;
+                let threshold_50hz = (self.sample_rate as usize) / 70;
+                self.upsample_feats_2x = samples_per_frame < threshold_50hz;
             }
         }
-
-        Ok((synth, ep_label))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_generator(
         &mut self,
-        feats: &[f32],
-        pitch: &[i64],
-        pitchf: &[f32],
+        buffers: &mut GeneratorBuffers,
         t_frames: usize,
-        f16_buf: &mut Vec<f16>,
-        rnd_buf: &mut Vec<f32>,
         audio_out: &mut Vec<f32>,
     ) -> Result<(), String> {
-        let mut inputs: Vec<(&str, DynValue)> = Vec::with_capacity(6);
-        let feat_len = t_frames * CONTENTVEC_DIM;
-
-        match self.schema {
-            NetGSchema::VcClient {
-                has_pitch,
-                feats_f16,
-            } => {
-                if feats_f16 {
-                    f16_buf.clear();
-                    f16_buf.extend(feats[..feat_len].iter().map(|&x| f16::from_f32(x)));
-                    let v = Tensor::from_array((
-                        [1usize, t_frames, CONTENTVEC_DIM],
-                        f16_buf.clone().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("feats f16 tensor error: {e}"))?
-                    .into_dyn();
-                    inputs.push(("feats", v));
-                } else {
-                    let v = Tensor::from_array((
-                        [1usize, t_frames, CONTENTVEC_DIM],
-                        feats[..feat_len].to_vec().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("feats f32 tensor error: {e}"))?
-                    .into_dyn();
-                    inputs.push(("feats", v));
-                }
-
-                let p_len =
-                    Tensor::from_array(([1usize], vec![t_frames as i64].into_boxed_slice()))
-                        .map_err(|e| format!("p_len tensor error: {e}"))?
-                        .into_dyn();
-                inputs.push(("p_len", p_len));
-
-                if has_pitch {
-                    let p = Tensor::from_array((
-                        [1usize, t_frames],
-                        pitch[..t_frames].to_vec().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("pitch tensor error: {e}"))?
-                    .into_dyn();
-                    let pf = Tensor::from_array((
-                        [1usize, t_frames],
-                        pitchf[..t_frames].to_vec().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("pitchf tensor error: {e}"))?
-                    .into_dyn();
-                    inputs.push(("pitch", p));
-                    inputs.push(("pitchf", pf));
-                }
-
-                let sid = Tensor::from_array(([1usize], vec![0i64].into_boxed_slice()))
-                    .map_err(|e| format!("sid tensor error: {e}"))?
-                    .into_dyn();
-                inputs.push(("sid", sid));
-            }
-            NetGSchema::StandardRvc {
-                has_pitch,
-                has_rnd,
-                feats_f16,
-            } => {
-                if feats_f16 {
-                    f16_buf.clear();
-                    f16_buf.extend(feats[..feat_len].iter().map(|&x| f16::from_f32(x)));
-                    let v = Tensor::from_array((
-                        [1usize, t_frames, CONTENTVEC_DIM],
-                        f16_buf.clone().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("phone f16 tensor error: {e}"))?
-                    .into_dyn();
-                    inputs.push(("phone", v));
-                } else {
-                    let v = Tensor::from_array((
-                        [1usize, t_frames, CONTENTVEC_DIM],
-                        feats[..feat_len].to_vec().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("phone f32 tensor error: {e}"))?
-                    .into_dyn();
-                    inputs.push(("phone", v));
-                }
-
-                let p_len =
-                    Tensor::from_array(([1usize], vec![t_frames as i64].into_boxed_slice()))
-                        .map_err(|e| format!("phone_lengths tensor error: {e}"))?
-                        .into_dyn();
-                inputs.push(("phone_lengths", p_len));
-
-                if has_pitch {
-                    let p = Tensor::from_array((
-                        [1usize, t_frames],
-                        pitch[..t_frames].to_vec().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("pitch tensor error: {e}"))?
-                    .into_dyn();
-                    let pf = Tensor::from_array((
-                        [1usize, t_frames],
-                        pitchf[..t_frames].to_vec().into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("pitchf tensor error: {e}"))?
-                    .into_dyn();
-                    inputs.push(("pitch", p));
-                    inputs.push(("pitchf", pf));
-                }
-
-                let ds = Tensor::from_array(([1usize], vec![0i64].into_boxed_slice()))
-                    .map_err(|e| format!("ds tensor error: {e}"))?
-                    .into_dyn();
-                inputs.push(("ds", ds));
-
-                if has_rnd {
-                    let rnd_len = 192 * t_frames;
-                    if rnd_buf.len() < rnd_len {
-                        // Deterministic low-variance pseudo-Gaussian excitation vector
-                        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-                        rnd_buf.resize_with(rnd_len, || {
-                            seed = seed
-                                .wrapping_mul(6364136223846793005)
-                                .wrapping_add(1442695040888963407);
-                            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
-                            (u - 0.5) * 0.6
-                        });
-                    }
-                    if feats_f16 {
-                        let rnd_f16: Vec<f16> = rnd_buf[..rnd_len]
-                            .iter()
-                            .map(|&x| f16::from_f32(x))
-                            .collect();
-                        let rnd_t = Tensor::from_array((
-                            [1usize, 192, t_frames],
-                            rnd_f16.into_boxed_slice(),
-                        ))
-                        .map_err(|e| format!("rnd f16 tensor error: {e}"))?
-                        .into_dyn();
-                        inputs.push(("rnd", rnd_t));
-                    } else {
-                        let rnd_t = Tensor::from_array((
-                            [1usize, 192, t_frames],
-                            rnd_buf[..rnd_len].to_vec().into_boxed_slice(),
-                        ))
-                        .map_err(|e| format!("rnd tensor error: {e}"))?
-                        .into_dyn();
-                        inputs.push(("rnd", rnd_t));
-                    }
-                }
-            }
-        }
-
+        let inputs = build_generator_inputs(self.schema, buffers, t_frames)?;
         let outputs = self
             .session
             .run(inputs)
@@ -491,66 +374,232 @@ impl VoiceSynthesizer {
         if outputs.len() == 0 {
             return Err("RVC generator returned zero outputs".to_string());
         }
-
-        let first = &outputs[0];
-        audio_out.clear();
-        if self.output_f16 {
-            let (_shape, slice) = first
-                .try_extract_tensor::<f16>()
-                .map_err(|e| format!("Failed to extract f16 audio output: {e}"))?;
-            audio_out.reserve(slice.len());
-            for &v in slice {
-                let s = v.to_f32();
-                audio_out.push(if s.is_finite() {
-                    s.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                });
-            }
-        } else {
-            let (_shape, slice) = first
-                .try_extract_tensor::<f32>()
-                .map_err(|e| format!("Failed to extract f32 audio output: {e}"))?;
-            audio_out.reserve(slice.len());
-            for &s in slice {
-                audio_out.push(if s.is_finite() {
-                    s.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                });
-            }
-        }
-
-        Ok(())
+        extract_generator_audio(&outputs[0], self.output_f16, audio_out)
     }
 }
 
-fn detect_model_sample_rate(session: &Session, path: &Path) -> u32 {
-    if let Ok(meta) = session.metadata() {
-        for key in ["sample_rate", "sr", "samplingRate"] {
-            if let Some(val) = meta.custom(key) {
-                if let Ok(sr) = val.trim().parse::<u32>() {
-                    if (16_000..=96_000).contains(&sr) {
-                        return sr;
-                    }
-                }
-            }
+fn is_f16_tensor(dtype: &ValueType) -> bool {
+    matches!(
+        dtype,
+        ValueType::Tensor {
+            ty: TensorElementType::Float16,
+            ..
         }
-        // `VC_CLIENT` stores JSON inside custom key `"metadata"`: `{"samplingRate": 40000, ...}`
-        if let Some(json_str) = meta.custom("metadata") {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                for field in ["samplingRate", "sample_rate", "sr"] {
-                    if let Some(sr) = v.get(field).and_then(|x| x.as_u64()) {
-                        let sr = sr as u32;
-                        if (16_000..=96_000).contains(&sr) {
-                            return sr;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    )
+}
 
+fn inspect_net_g_schema(session: &Session, path: &Path) -> Result<(NetGSchema, bool), String> {
+    let input_names: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
+    let feats_f16 = session
+        .inputs()
+        .iter()
+        .any(|i| (i.name() == "feats" || i.name() == "phone") && is_f16_tensor(i.dtype()));
+    let has = |target: &str| input_names.contains(&target);
+
+    let schema = if has("feats") && has("p_len") {
+        NetGSchema::VcClient {
+            has_pitch: has("pitch") && has("pitchf"),
+            feats_f16,
+        }
+    } else if has("phone") && has("phone_lengths") {
+        NetGSchema::StandardRvc {
+            has_pitch: has("pitch") && has("pitchf"),
+            has_rnd: has("rnd"),
+            feats_f16,
+        }
+    } else {
+        return Err(format!(
+            "Unsupported RVC ONNX input signature {:?} in {}",
+            input_names,
+            path.display()
+        ));
+    };
+
+    let output_f16 = session
+        .outputs()
+        .first()
+        .is_some_and(|o| is_f16_tensor(o.dtype()));
+    Ok((schema, output_f16))
+}
+
+fn build_feats_tensor(
+    spec: FeatsTensorSpec,
+    buffers: &mut GeneratorBuffers,
+) -> Result<(&'static str, DynValue), String> {
+    let feat_len = spec.t_frames * CONTENTVEC_DIM;
+    let shape = [1usize, spec.t_frames, CONTENTVEC_DIM];
+    let val = if spec.use_f16 {
+        buffers.f16_buf.clear();
+        buffers
+            .f16_buf
+            .extend(buffers.feats[..feat_len].iter().map(|&x| f16::from_f32(x)));
+        Tensor::from_array((shape, buffers.f16_buf.clone().into_boxed_slice()))
+            .map_err(|e| format!("{} f16 tensor error: {e}", spec.name))?
+            .into_dyn()
+    } else {
+        Tensor::from_array((shape, buffers.feats[..feat_len].to_vec().into_boxed_slice()))
+            .map_err(|e| format!("{} f32 tensor error: {e}", spec.name))?
+            .into_dyn()
+    };
+    Ok((spec.name, val))
+}
+
+fn build_i64_scalar_tensor(
+    name: &'static str,
+    value: i64,
+) -> Result<(&'static str, DynValue), String> {
+    let tensor = Tensor::from_array(([1usize], vec![value].into_boxed_slice()))
+        .map_err(|e| format!("{name} tensor error: {e}"))?
+        .into_dyn();
+    Ok((name, tensor))
+}
+
+fn push_pitch_tensors(
+    inputs: &mut Vec<(&'static str, DynValue)>,
+    buffers: &GeneratorBuffers,
+    t_frames: usize,
+) -> Result<(), String> {
+    let shape = [1usize, t_frames];
+    let pitch = Tensor::from_array((shape, buffers.pitch[..t_frames].to_vec().into_boxed_slice()))
+        .map_err(|e| format!("pitch tensor error: {e}"))?
+        .into_dyn();
+    let pitchf = Tensor::from_array((
+        shape,
+        buffers.pitchf[..t_frames].to_vec().into_boxed_slice(),
+    ))
+    .map_err(|e| format!("pitchf tensor error: {e}"))?
+    .into_dyn();
+    inputs.push(("pitch", pitch));
+    inputs.push(("pitchf", pitchf));
+    Ok(())
+}
+
+fn ensure_rnd_buffer(rnd_buf: &mut Vec<f32>, rnd_len: usize) {
+    if rnd_buf.len() >= rnd_len {
+        return;
+    }
+    // Deterministic low-variance pseudo-Gaussian excitation vector
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    rnd_buf.resize_with(rnd_len, || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u - 0.5) * 0.6
+    });
+}
+
+fn build_rnd_tensor(
+    spec: RndTensorSpec,
+    rnd_buf: &mut Vec<f32>,
+) -> Result<(&'static str, DynValue), String> {
+    let rnd_len = 192 * spec.t_frames;
+    ensure_rnd_buffer(rnd_buf, rnd_len);
+    let shape = [1usize, 192, spec.t_frames];
+    let val = if spec.use_f16 {
+        let rnd_f16: Vec<f16> = rnd_buf[..rnd_len]
+            .iter()
+            .map(|&x| f16::from_f32(x))
+            .collect();
+        Tensor::from_array((shape, rnd_f16.into_boxed_slice()))
+            .map_err(|e| format!("rnd f16 tensor error: {e}"))?
+            .into_dyn()
+    } else {
+        Tensor::from_array((shape, rnd_buf[..rnd_len].to_vec().into_boxed_slice()))
+            .map_err(|e| format!("rnd tensor error: {e}"))?
+            .into_dyn()
+    };
+    Ok(("rnd", val))
+}
+
+fn build_generator_inputs(
+    schema: NetGSchema,
+    buffers: &mut GeneratorBuffers,
+    t_frames: usize,
+) -> Result<Vec<(&'static str, DynValue)>, String> {
+    let b = schema.bindings();
+    let mut inputs = Vec::with_capacity(6);
+    let feats_spec = FeatsTensorSpec {
+        name: b.feats_name,
+        t_frames,
+        use_f16: b.use_f16,
+    };
+    inputs.push(build_feats_tensor(feats_spec, buffers)?);
+    inputs.push(build_i64_scalar_tensor(b.len_name, t_frames as i64)?);
+    if b.has_pitch {
+        push_pitch_tensors(&mut inputs, buffers, t_frames)?;
+    }
+    inputs.push(build_i64_scalar_tensor(b.sid_name, 0)?);
+    if b.has_rnd {
+        let rnd_spec = RndTensorSpec {
+            t_frames,
+            use_f16: b.use_f16,
+        };
+        inputs.push(build_rnd_tensor(rnd_spec, &mut buffers.rnd_buf)?);
+    }
+    Ok(inputs)
+}
+
+fn sanitize_audio_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn extract_generator_audio(
+    first: &DynValue,
+    output_f16: bool,
+    audio_out: &mut Vec<f32>,
+) -> Result<(), String> {
+    audio_out.clear();
+    if output_f16 {
+        let (_shape, slice) = first
+            .try_extract_tensor::<f16>()
+            .map_err(|e| format!("Failed to extract f16 audio output: {e}"))?;
+        audio_out.reserve(slice.len());
+        audio_out.extend(slice.iter().map(|&v| sanitize_audio_sample(v.to_f32())));
+    } else {
+        let (_shape, slice) = first
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("Failed to extract f32 audio output: {e}"))?;
+        audio_out.reserve(slice.len());
+        audio_out.extend(slice.iter().map(|&s| sanitize_audio_sample(s)));
+    }
+    Ok(())
+}
+
+fn valid_sample_rate(sr: u32) -> Option<u32> {
+    (16_000..=96_000).contains(&sr).then_some(sr)
+}
+
+fn sample_rate_from_metadata_json(json_str: &str) -> Option<u32> {
+    let val = serde_json::from_str::<serde_json::Value>(json_str).ok()?;
+    ["samplingRate", "sample_rate", "sr"]
+        .into_iter()
+        .find_map(|field| {
+            val.get(field)?
+                .as_u64()
+                .and_then(|n| valid_sample_rate(n as u32))
+        })
+}
+
+fn sample_rate_from_session_metadata(session: &Session) -> Option<u32> {
+    let meta = session.metadata().ok()?;
+    let direct = ["sample_rate", "sr", "samplingRate"]
+        .into_iter()
+        .find_map(|key| {
+            meta.custom(key)?
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .and_then(valid_sample_rate)
+        });
+    direct.or_else(|| sample_rate_from_metadata_json(&meta.custom("metadata")?))
+}
+
+fn sample_rate_from_filename(path: &Path) -> u32 {
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -565,6 +614,10 @@ fn detect_model_sample_rate(session: &Session, path: &Path) -> u32 {
     }
 }
 
+fn detect_model_sample_rate(session: &Session, path: &Path) -> u32 {
+    sample_rate_from_session_metadata(session).unwrap_or_else(|| sample_rate_from_filename(path))
+}
+
 /// Tail-sliced phonetic features + RMVPE log-mel spectrogram passed from Stage 1 (`FeatureExtractor`)
 /// to Stage 2 (`VoiceVocoder`) in the pipelined real-time worker.
 #[derive(Clone, Default)]
@@ -575,6 +628,92 @@ pub struct ExtractedFeatures {
     pub n_mel_frames: usize,
     pub t_mel_padded: usize,
     pub tail_audio_16k: Vec<f32>,
+}
+
+impl ExtractedFeatures {
+    fn clear(&mut self) {
+        self.cv_tail_feats.clear();
+        self.tail_cv_frames = 0;
+        self.mel_buf.clear();
+        self.n_mel_frames = 0;
+        self.t_mel_padded = 0;
+        self.tail_audio_16k.clear();
+    }
+}
+
+fn detect_contentvec_schema(session: &Session) -> ContentVecSchema {
+    let has_source = session.inputs().iter().any(|i| i.name() == "source");
+    if has_source {
+        return ContentVecSchema::Source3D;
+    }
+    let has_attention_mask = session
+        .inputs()
+        .iter()
+        .any(|i| i.name() == "attention_mask");
+    ContentVecSchema::InputValues { has_attention_mask }
+}
+
+fn reflect_pad_contentvec(window_16k: &[f32], dst: &mut Vec<f32>) {
+    // Reflect-pad `(40, 40)` around ContentVec's 400-sample receptive field so `N` input
+    // samples at 16 kHz yield `N / 320` exact 50 Hz phonetic frames.
+    dst.clear();
+    dst.reserve(window_16k.len() + 80);
+    let last = window_16k.len() - 1;
+    dst.extend((0..40).map(|i| window_16k[(40 - i).min(last)]));
+    dst.extend_from_slice(window_16k);
+    dst.extend((0..40).map(|i| window_16k[window_16k.len().saturating_sub(2 + i)]));
+}
+
+fn build_attention_mask_tensor(
+    n_samples: usize,
+    attn_mask_buf: &mut Vec<i64>,
+) -> Result<(&'static str, DynValue), String> {
+    if attn_mask_buf.len() < n_samples {
+        attn_mask_buf.resize(n_samples, 1i64);
+    }
+    let mask = Tensor::from_array((
+        [1usize, n_samples],
+        attn_mask_buf[..n_samples].to_vec().into_boxed_slice(),
+    ))
+    .map_err(|e| format!("ContentVec attention_mask error: {e}"))?
+    .into_dyn();
+    Ok(("attention_mask", mask))
+}
+
+fn build_contentvec_inputs(
+    schema: ContentVecSchema,
+    padded: &[f32],
+    attn_mask_buf: &mut Vec<i64>,
+) -> Result<Vec<(&'static str, DynValue)>, String> {
+    let n_samples = padded.len();
+    let mut inputs = Vec::with_capacity(2);
+    match schema {
+        ContentVecSchema::Source3D => {
+            let src =
+                Tensor::from_array(([1usize, 1, n_samples], padded.to_vec().into_boxed_slice()))
+                    .map_err(|e| format!("ContentVec source tensor error: {e}"))?
+                    .into_dyn();
+            inputs.push(("source", src));
+        }
+        ContentVecSchema::InputValues { has_attention_mask } => {
+            let iv = Tensor::from_array(([1usize, n_samples], padded.to_vec().into_boxed_slice()))
+                .map_err(|e| format!("ContentVec input_values error: {e}"))?
+                .into_dyn();
+            inputs.push(("input_values", iv));
+            if has_attention_mask {
+                inputs.push(build_attention_mask_tensor(n_samples, attn_mask_buf)?);
+            }
+        }
+    }
+    Ok(inputs)
+}
+
+fn warm_up_contentvec(session: &mut Session, schema: ContentVecSchema) {
+    let warm_wav = vec![0.0f32; 8_720];
+    let mut mask_buf = Vec::new();
+    if let Ok(inputs) = build_contentvec_inputs(schema, &warm_wav, &mut mask_buf) {
+        let _ = session.run(inputs);
+    }
 }
 
 /// Stage 1 of the real-time RVC pipeline: runs full-context `ContentVec` 768d extraction
@@ -607,54 +746,8 @@ impl FeatureExtractor {
         };
 
         let (mut cv_session, _cv_ep) = build_session_with_ep(&cv_path, cv_ep_pref)?;
-        let cv_schema = {
-            let mut has_source = false;
-            let mut has_attn = false;
-            for inp in cv_session.inputs() {
-                match inp.name() {
-                    "source" => has_source = true,
-                    "attention_mask" => has_attn = true,
-                    _ => {}
-                }
-            }
-            if has_source {
-                ContentVecSchema::Source3D
-            } else {
-                ContentVecSchema::InputValues {
-                    has_attention_mask: has_attn,
-                }
-            }
-        };
-
-        // Warm up ContentVec session once at load time
-        let warm_n = 8_720usize;
-        let warm_wav = vec![0.0f32; warm_n];
-        let mut warm_inputs: Vec<(&str, DynValue)> = Vec::with_capacity(2);
-        match cv_schema {
-            ContentVecSchema::Source3D => {
-                if let Ok(t) =
-                    Tensor::from_array(([1usize, 1, warm_n], warm_wav.into_boxed_slice()))
-                {
-                    warm_inputs.push(("source", t.into_dyn()));
-                    let _ = cv_session.run(warm_inputs);
-                }
-            }
-            ContentVecSchema::InputValues { has_attention_mask } => {
-                if let Ok(iv) = Tensor::from_array(([1usize, warm_n], warm_wav.into_boxed_slice()))
-                {
-                    warm_inputs.push(("input_values", iv.into_dyn()));
-                    if has_attention_mask {
-                        if let Ok(mk) = Tensor::from_array((
-                            [1usize, warm_n],
-                            vec![1i64; warm_n].into_boxed_slice(),
-                        )) {
-                            warm_inputs.push(("attention_mask", mk.into_dyn()));
-                        }
-                    }
-                    let _ = cv_session.run(warm_inputs);
-                }
-            }
-        }
+        let cv_schema = detect_contentvec_schema(&cv_session);
+        warm_up_contentvec(&mut cv_session, cv_schema);
 
         Ok(Self {
             ep_pref,
@@ -671,6 +764,28 @@ impl FeatureExtractor {
         self.ep_pref
     }
 
+    fn run_contentvec(&mut self, window_16k: &[f32]) -> Result<usize, String> {
+        reflect_pad_contentvec(window_16k, &mut self.cv_padded);
+        let cv_inputs =
+            build_contentvec_inputs(self.cv_schema, &self.cv_padded, &mut self.attn_mask_buf)?;
+        let cv_outputs = self
+            .cv_session
+            .run(cv_inputs)
+            .map_err(|e| format!("ContentVec inference failed: {e}"))?;
+        let (shape, slice) = cv_outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("ContentVec output extract error: {e}"))?;
+        let frames = if shape.len() == 3 {
+            shape[1].max(1) as usize
+        } else {
+            slice.len() / CONTENTVEC_DIM
+        };
+        self.cv_full_feats.clear();
+        self.cv_full_feats
+            .extend_from_slice(&slice[..frames * CONTENTVEC_DIM]);
+        Ok(frames)
+    }
+
     /// Runs full-window `ContentVec` for accurate phonetic normalization, then slices only
     /// the last `max_tail_cv_frames` (50 Hz) frames + matching 16 kHz audio tail for `RMVPE`
     /// and `NetG` synthesis.
@@ -681,85 +796,11 @@ impl FeatureExtractor {
         out: &mut ExtractedFeatures,
     ) -> Result<(), String> {
         if window_16k.len() < 640 {
-            out.cv_tail_feats.clear();
-            out.tail_cv_frames = 0;
-            out.mel_buf.clear();
-            out.n_mel_frames = 0;
-            out.t_mel_padded = 0;
-            out.tail_audio_16k.clear();
+            out.clear();
             return Ok(());
         }
 
-        // Reflect-pad `(40, 40)` around ContentVec's 400-sample receptive field so `N` input
-        // samples at 16 kHz yield `N / 320` exact 50 Hz phonetic frames.
-        self.cv_padded.clear();
-        self.cv_padded.reserve(window_16k.len() + 80);
-        for i in 0..40 {
-            let idx = (40 - i).min(window_16k.len() - 1);
-            self.cv_padded.push(window_16k[idx]);
-        }
-        self.cv_padded.extend_from_slice(window_16k);
-        for i in 0..40 {
-            let idx = window_16k.len().saturating_sub(2 + i);
-            self.cv_padded.push(window_16k[idx]);
-        }
-
-        let n_cv_samples = self.cv_padded.len();
-        let mut cv_inputs: Vec<(&str, DynValue)> = Vec::with_capacity(2);
-        match self.cv_schema {
-            ContentVecSchema::Source3D => {
-                let src = Tensor::from_array((
-                    [1usize, 1, n_cv_samples],
-                    self.cv_padded.clone().into_boxed_slice(),
-                ))
-                .map_err(|e| format!("ContentVec source tensor error: {e}"))?
-                .into_dyn();
-                cv_inputs.push(("source", src));
-            }
-            ContentVecSchema::InputValues { has_attention_mask } => {
-                let iv = Tensor::from_array((
-                    [1usize, n_cv_samples],
-                    self.cv_padded.clone().into_boxed_slice(),
-                ))
-                .map_err(|e| format!("ContentVec input_values error: {e}"))?
-                .into_dyn();
-                cv_inputs.push(("input_values", iv));
-                if has_attention_mask {
-                    if self.attn_mask_buf.len() < n_cv_samples {
-                        self.attn_mask_buf.resize(n_cv_samples, 1i64);
-                    }
-                    let mask = Tensor::from_array((
-                        [1usize, n_cv_samples],
-                        self.attn_mask_buf[..n_cv_samples]
-                            .to_vec()
-                            .into_boxed_slice(),
-                    ))
-                    .map_err(|e| format!("ContentVec attention_mask error: {e}"))?
-                    .into_dyn();
-                    cv_inputs.push(("attention_mask", mask));
-                }
-            }
-        }
-
-        let cv_t = {
-            let cv_outputs = self
-                .cv_session
-                .run(cv_inputs)
-                .map_err(|e| format!("ContentVec inference failed: {e}"))?;
-            let (shape, slice) = cv_outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| format!("ContentVec output extract error: {e}"))?;
-            let frames = if shape.len() == 3 {
-                shape[1].max(1) as usize
-            } else {
-                slice.len() / CONTENTVEC_DIM
-            };
-            self.cv_full_feats.clear();
-            self.cv_full_feats
-                .extend_from_slice(&slice[..frames * CONTENTVEC_DIM]);
-            frames
-        };
-
+        let cv_t = self.run_contentvec(window_16k)?;
         let tail_cv = max_tail_cv_frames.clamp(2, cv_t);
         let cv_start = (cv_t - tail_cv) * CONTENTVEC_DIM;
         let cv_end = cv_t * CONTENTVEC_DIM;
@@ -778,9 +819,14 @@ impl FeatureExtractor {
             .compute_log_mel(tail_audio, &mut out.mel_buf);
         out.n_mel_frames = n_mel_frames;
         out.t_mel_padded = t_mel_padded;
-
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+struct F0AlignSpec {
+    target_frames: usize,
+    upsample_2x: bool,
 }
 
 /// Stage 2 of the real-time RVC pipeline: runs GPU-accelerated `RMVPE` F0 decoding (`t_padded = 32`)
@@ -791,12 +837,8 @@ pub struct VoiceVocoder {
     active_ep_label: &'static str,
     rmvpe_session: Session,
     voice: Option<(LoadedVoiceKey, VoiceSynthesizer)>,
-    upsampled_feats: Vec<f32>,
     f0_100hz: Vec<f32>,
-    f0_aligned: Vec<f32>,
-    coarse_pitch: Vec<i64>,
-    f16_buf: Vec<f16>,
-    rnd_buf: Vec<f32>,
+    gen_bufs: GeneratorBuffers,
 }
 
 impl VoiceVocoder {
@@ -820,12 +862,14 @@ impl VoiceVocoder {
             active_ep_label: rm_ep,
             rmvpe_session,
             voice: None,
-            upsampled_feats: Vec::with_capacity(64 * CONTENTVEC_DIM),
             f0_100hz: Vec::with_capacity(64),
-            f0_aligned: Vec::with_capacity(64),
-            coarse_pitch: Vec::with_capacity(64),
-            f16_buf: Vec::new(),
-            rnd_buf: Vec::new(),
+            gen_bufs: GeneratorBuffers {
+                feats: Vec::with_capacity(64 * CONTENTVEC_DIM),
+                pitch: Vec::with_capacity(64),
+                pitchf: Vec::with_capacity(64),
+                f16_buf: Vec::new(),
+                rnd_buf: Vec::new(),
+            },
         })
     }
 
@@ -889,40 +933,29 @@ impl VoiceVocoder {
         Ok(sr)
     }
 
-    /// Synthesizes target voice audio at generator sample rate (`40000` or `48000` Hz)
-    /// from Stage 1's tail-sliced features.
-    pub fn synthesize_tail(
-        &mut self,
-        feats: &ExtractedFeatures,
-        preset: &VoiceChangerPreset,
-        out_gen_audio: &mut Vec<f32>,
-    ) -> Result<u32, String> {
-        let gen_sr = self.ensure_voice_loaded(preset)?;
+    /// Exact nearest-neighbor 2x upsampling (`F.interpolate(scale_factor=2, mode='nearest')`)
+    /// matching RVC v2 `SynthesizerTrnMs768NSFsid` training so plosive consonants stay crisp.
+    fn prepare_upsampled_feats(&mut self, feats: &ExtractedFeatures, upsample_2x: bool) -> usize {
         let tail_cv = feats.tail_cv_frames;
-        if tail_cv < 2 || feats.t_mel_padded == 0 {
-            out_gen_audio.clear();
-            return Ok(gen_sr);
-        }
-
-        let upsample_2x = self.voice.as_ref().is_none_or(|(_, s)| s.upsample_feats_2x);
         let target_frames = if upsample_2x { tail_cv * 2 } else { tail_cv };
-
-        // 1. Exact nearest-neighbor 2x upsampling (`F.interpolate(scale_factor=2, mode='nearest')`)
-        // matching RVC v2 `SynthesizerTrnMs768NSFsid` training so plosive consonants stay crisp.
-        self.upsampled_feats.clear();
+        self.gen_bufs.feats.clear();
         if upsample_2x {
-            self.upsampled_feats.reserve(target_frames * CONTENTVEC_DIM);
-            for i in 0..tail_cv {
-                let cur = &feats.cv_tail_feats[i * CONTENTVEC_DIM..(i + 1) * CONTENTVEC_DIM];
-                self.upsampled_feats.extend_from_slice(cur);
-                self.upsampled_feats.extend_from_slice(cur);
+            self.gen_bufs.feats.reserve(target_frames * CONTENTVEC_DIM);
+            let (frames, _) =
+                feats.cv_tail_feats[..tail_cv * CONTENTVEC_DIM].as_chunks::<CONTENTVEC_DIM>();
+            for frame in frames {
+                self.gen_bufs.feats.extend_from_slice(frame);
+                self.gen_bufs.feats.extend_from_slice(frame);
             }
         } else {
-            self.upsampled_feats
+            self.gen_bufs
+                .feats
                 .extend_from_slice(&feats.cv_tail_feats[..tail_cv * CONTENTVEC_DIM]);
         }
+        target_frames
+    }
 
-        // 2. RMVPE neural F0 decoding (`100 Hz` hop = 160 samples @ 16 kHz, `t_padded = 32`)
+    fn run_rmvpe_f0(&mut self, feats: &ExtractedFeatures, protect: f32) -> Result<(), String> {
         let mel_tensor = Tensor::from_array((
             [1usize, RMVPE_N_MEL, feats.t_mel_padded],
             feats.mel_buf.clone().into_boxed_slice(),
@@ -932,80 +965,102 @@ impl VoiceVocoder {
 
         // `protect` (`0.0..=0.5`) raises unvoiced sibilant/consonant protection threshold
         // (`0.03 .. 0.085`) so breathy `s`/`sh`/`t`/`k`/`h` stay unvoiced instead of whistling.
-        let voicing_threshold = 0.03 + preset.protect.clamp(0.0, 0.5) * 0.11;
-        {
-            let rm_outputs = self
-                .rmvpe_session
-                .run(vec![("input", mel_tensor)])
-                .map_err(|e| format!("RMVPE inference failed: {e}"))?;
-            let (rm_shape, rm_slice) = rm_outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| format!("RMVPE output extract error: {e}"))?;
-            decode_rmvpe_salience(
-                rm_shape,
-                rm_slice,
-                feats.n_mel_frames,
-                voicing_threshold,
-                &mut self.f0_100hz,
-            );
-        }
-
-        // 3. Head-align F0 (`f0_100hz[0..target_frames]`) matching `center=True` STFT frame 0
-        // with upsampled ContentVec frame 0 (avoids 10 ms off-by-one pitch lag from `2*N + 1`).
-        self.f0_aligned.clear();
-        if upsample_2x {
-            let take = target_frames.min(self.f0_100hz.len());
-            self.f0_aligned.extend_from_slice(&self.f0_100hz[..take]);
-            if take < target_frames {
-                self.f0_aligned.resize(target_frames, 0.0);
-            }
-        } else {
-            for i in 0..target_frames {
-                let src_idx = (i * 2).min(self.f0_100hz.len().saturating_sub(1));
-                self.f0_aligned
-                    .push(self.f0_100hz.get(src_idx).copied().unwrap_or(0.0));
-            }
-        }
-
-        // 4. Apply pitch shift + RVC v2 mel-coarse quantization (`1..=255`)
-        shift_and_quantize_f0(
-            &mut self.f0_aligned,
-            preset.pitch_shift_semitones,
-            &mut self.coarse_pitch,
+        let voicing_threshold = 0.03 + protect.clamp(0.0, 0.5) * 0.11;
+        let rm_outputs = self
+            .rmvpe_session
+            .run(vec![("input", mel_tensor)])
+            .map_err(|e| format!("RMVPE inference failed: {e}"))?;
+        let (rm_shape, rm_slice) = rm_outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("RMVPE output extract error: {e}"))?;
+        decode_rmvpe_salience(
+            rm_shape,
+            rm_slice,
+            SalienceDecodeConfig {
+                n_frames: feats.n_mel_frames,
+                threshold: voicing_threshold,
+            },
+            &mut self.f0_100hz,
         );
+        Ok(())
+    }
 
-        // Mild unvoiced consonant feature damping when `protect` is active so high-pitched
-        // models don't inject metallic vocal-cord artifacts into sibilants/breaths.
-        let protect_blend = preset.protect.clamp(0.0, 0.5) * 0.25;
-        if protect_blend > 0.01 && target_frames >= 2 {
-            for t in 1..target_frames {
-                if self.f0_aligned[t] == 0.0 {
-                    let prev_off = (t - 1) * CONTENTVEC_DIM;
-                    let cur_off = t * CONTENTVEC_DIM;
-                    for d in 0..CONTENTVEC_DIM {
-                        let sm = self.upsampled_feats[prev_off + d] * protect_blend
-                            + self.upsampled_feats[cur_off + d] * (1.0 - protect_blend);
-                        self.upsampled_feats[cur_off + d] = sm;
-                    }
-                }
+    /// Head-align F0 (`f0_100hz[0..target_frames]`) matching `center=True` STFT frame 0
+    /// with upsampled ContentVec frame 0 (avoids 10 ms off-by-one pitch lag from `2*N + 1`).
+    fn align_f0_frames(&mut self, spec: F0AlignSpec) {
+        self.gen_bufs.pitchf.clear();
+        if spec.upsample_2x {
+            let take = spec.target_frames.min(self.f0_100hz.len());
+            self.gen_bufs
+                .pitchf
+                .extend_from_slice(&self.f0_100hz[..take]);
+            self.gen_bufs.pitchf.resize(spec.target_frames, 0.0);
+        } else {
+            let last_idx = self.f0_100hz.len().saturating_sub(1);
+            self.gen_bufs
+                .pitchf
+                .extend((0..spec.target_frames).map(|i| {
+                    let src_idx = (i * 2).min(last_idx);
+                    self.f0_100hz.get(src_idx).copied().unwrap_or(0.0)
+                }));
+        }
+    }
+
+    /// Mild unvoiced consonant feature damping when `protect` is active so high-pitched
+    /// models don't inject metallic vocal-cord artifacts into sibilants/breaths.
+    fn damp_unvoiced_features(&mut self, protect: f32) {
+        let blend = protect.clamp(0.0, 0.5) * 0.25;
+        let target_frames = self.gen_bufs.pitchf.len();
+        if blend <= 0.01 || target_frames < 2 {
+            return;
+        }
+        for t in 1..target_frames {
+            if self.gen_bufs.pitchf[t] != 0.0 {
+                continue;
+            }
+            let prev_off = (t - 1) * CONTENTVEC_DIM;
+            let cur_off = t * CONTENTVEC_DIM;
+            for d in 0..CONTENTVEC_DIM {
+                let sm = self.gen_bufs.feats[prev_off + d] * blend
+                    + self.gen_bufs.feats[cur_off + d] * (1.0 - blend);
+                self.gen_bufs.feats[cur_off + d] = sm;
             }
         }
+    }
 
-        // 5. Synthesize target voice waveform on the compact tail (`~18-26` frames)
+    /// Synthesizes target voice audio at generator sample rate (`40000` or `48000` Hz)
+    /// from Stage 1's tail-sliced features.
+    pub fn synthesize_tail(
+        &mut self,
+        feats: &ExtractedFeatures,
+        preset: &VoiceChangerPreset,
+        out_gen_audio: &mut Vec<f32>,
+    ) -> Result<u32, String> {
+        let gen_sr = self.ensure_voice_loaded(preset)?;
+        if feats.tail_cv_frames < 2 || feats.t_mel_padded == 0 {
+            out_gen_audio.clear();
+            return Ok(gen_sr);
+        }
+
+        let upsample_2x = self.voice.as_ref().is_none_or(|(_, s)| s.upsample_feats_2x);
+        let target_frames = self.prepare_upsampled_feats(feats, upsample_2x);
+        self.run_rmvpe_f0(feats, preset.protect)?;
+        self.align_f0_frames(F0AlignSpec {
+            target_frames,
+            upsample_2x,
+        });
+        shift_and_quantize_f0(
+            &mut self.gen_bufs.pitchf,
+            preset.pitch_shift_semitones,
+            &mut self.gen_bufs.pitch,
+        );
+        self.damp_unvoiced_features(preset.protect);
+
         let (_, synth) = self
             .voice
             .as_mut()
             .ok_or_else(|| "Voice synthesizer not loaded".to_string())?;
-        synth.run_generator(
-            &self.upsampled_feats,
-            &self.coarse_pitch,
-            &self.f0_aligned,
-            target_frames,
-            &mut self.f16_buf,
-            &mut self.rnd_buf,
-            out_gen_audio,
-        )?;
-
+        synth.run_generator(&mut self.gen_bufs, target_frames, out_gen_audio)?;
         Ok(gen_sr)
     }
 }
@@ -1069,24 +1124,16 @@ mod tests {
         assert!(synth.upsample_feats_2x);
 
         let t_frames = 22usize;
-        let feats = vec![0.02f32; t_frames * CONTENTVEC_DIM];
-        let mut pitchf = vec![220.0f32; t_frames];
-        let mut pitch = Vec::new();
-        shift_and_quantize_f0(&mut pitchf, 12.0, &mut pitch);
+        let mut buffers = GeneratorBuffers {
+            feats: vec![0.02f32; t_frames * CONTENTVEC_DIM],
+            pitchf: vec![220.0f32; t_frames],
+            ..GeneratorBuffers::default()
+        };
+        shift_and_quantize_f0(&mut buffers.pitchf, 12.0, &mut buffers.pitch);
 
-        let mut f16_buf = Vec::new();
-        let mut rnd_buf = Vec::new();
         let mut audio_out = Vec::new();
         synth
-            .run_generator(
-                &feats,
-                &pitch,
-                &pitchf,
-                t_frames,
-                &mut f16_buf,
-                &mut rnd_buf,
-                &mut audio_out,
-            )
+            .run_generator(&mut buffers, t_frames, &mut audio_out)
             .unwrap();
 
         assert_eq!(audio_out.len(), t_frames * 400);

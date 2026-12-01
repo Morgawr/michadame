@@ -124,6 +124,13 @@ service_entity=urn:service-entity:psn\
     )
 }
 
+fn extract_code_from_parsed_url(parsed: &url::Url) -> Option<String> {
+    parsed.query_pairs().find_map(|(k, v)| {
+        let code = v.trim();
+        (k == "code" && !code.is_empty()).then(|| code.to_string())
+    })
+}
+
 /// Extracts the OAuth `code` query parameter from a pasted redirect URL, or returns the
 /// trimmed raw input if the user pasted just the code itself.
 pub fn extract_redirect_code(input: &str) -> Option<String> {
@@ -132,42 +139,70 @@ pub fn extract_redirect_code(input: &str) -> Option<String> {
         return None;
     }
     if let Ok(parsed) = url::Url::parse(trimmed) {
-        for (k, v) in parsed.query_pairs() {
-            if k == "code" {
-                let code = v.trim();
-                if !code.is_empty() {
-                    return Some(code.to_string());
-                }
-            }
-        }
-        return None;
+        return extract_code_from_parsed_url(&parsed);
     }
     if let Some(idx) = trimmed.find("code=") {
-        let rest = &trimmed[idx + 5..];
-        let code = rest.split('&').next().unwrap_or("").trim();
-        if !code.is_empty() {
-            return Some(code.to_string());
-        }
-        return None;
+        let code = trimmed[idx + 5..].split('&').next().unwrap_or("").trim();
+        return (!code.is_empty()).then(|| code.to_string());
     }
-    if !trimmed.contains(' ') && !trimmed.contains("://") {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
+    (!trimmed.contains(' ') && !trimmed.contains("://")).then(|| trimmed.to_string())
 }
 
-fn basic_auth_header() -> String {
-    let creds = format!("{PSN_CLIENT_ID}:{PSN_CLIENT_SECRET}");
-    format!("Basic {}", base64_encode(creds.as_bytes()))
+#[derive(Clone, Debug)]
+pub struct PsnRedirectExchangeRequest {
+    pub raw_input: String,
+    pub client_duid: String,
 }
 
-fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(20))
-        .timeout_write(Duration::from_secs(15))
-        .build()
+struct OAuthTokenPayload {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at_unix: u64,
+}
+
+struct PsnUserIdentity {
+    user_id: String,
+    online_id: String,
+}
+
+struct PsnHttpClient {
+    agent: ureq::Agent,
+    auth_header: String,
+}
+
+impl PsnHttpClient {
+    fn new() -> Self {
+        let creds = format!("{PSN_CLIENT_ID}:{PSN_CLIENT_SECRET}");
+        let auth_header = format!("Basic {}", base64_encode(creds.as_bytes()));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(20))
+            .timeout_write(Duration::from_secs(15))
+            .build();
+        Self { agent, auth_header }
+    }
+
+    fn post_token_form(&self, form: &[(&str, &str)]) -> Result<serde_json::Value> {
+        parse_ureq_json(
+            self.agent
+                .post(PSN_TOKEN_URL)
+                .set("Authorization", &self.auth_header)
+                .send_form(form),
+        )
+    }
+
+    fn fetch_user_identity(&self, access_token: &str) -> Result<PsnUserIdentity> {
+        let info_url = format!("{PSN_TOKEN_URL}/{access_token}");
+        let user_json = parse_ureq_json(
+            self.agent
+                .get(&info_url)
+                .set("Authorization", &self.auth_header)
+                .set("Accept", "application/json")
+                .call(),
+        )
+        .context("Failed to fetch PSN user_id from token info endpoint")?;
+        parse_psn_user_identity(&user_json)
+    }
 }
 
 fn parse_ureq_json(resp: Result<ureq::Response, ureq::Error>) -> Result<serde_json::Value> {
@@ -195,57 +230,31 @@ fn parse_ureq_json(resp: Result<ureq::Response, ureq::Error>) -> Result<serde_js
     }
 }
 
-/// Exchanges an OAuth redirect code for PSN tokens and fetches the user's Account-ID (Base64).
-pub fn exchange_redirect_code(raw_input: &str, client_duid: &str) -> Result<StoredPsnToken> {
-    let code = extract_redirect_code(raw_input).ok_or_else(|| {
-        anyhow!("Could not find an authorization code in the pasted redirect URL.")
-    })?;
-
-    let agent = http_agent();
-    let auth = basic_auth_header();
-
-    let token_json = parse_ureq_json(
-        agent
-            .post(PSN_TOKEN_URL)
-            .set("Authorization", &auth)
-            .send_form(&[
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("scope", PSN_SCOPES),
-                ("redirect_uri", PSN_REDIRECT_URI),
-            ]),
-    )
-    .context("PSN OAuth token exchange failed")?;
-
-    let access_token = token_json
+fn parse_oauth_token_payload(json: &serde_json::Value) -> Result<OAuthTokenPayload> {
+    let access_token = json
         .get("access_token")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("PSN token response missing access_token"))?
         .to_string();
-    let refresh_token = token_json
+    let refresh_token = json
         .get("refresh_token")
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let expires_in = token_json
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let expires_in = json
         .get("expires_in")
         .and_then(|v| v.as_u64())
         .unwrap_or(3600);
-    let expires_at_unix = unix_now_secs().saturating_add(expires_in);
+    Ok(OAuthTokenPayload {
+        access_token,
+        refresh_token,
+        expires_at_unix: unix_now_secs().saturating_add(expires_in),
+    })
+}
 
-    // Fetch numeric user_id via GET /2.0/oauth/token/{access_token}
-    let info_url = format!("{PSN_TOKEN_URL}/{access_token}");
-    let user_json = parse_ureq_json(
-        agent
-            .get(&info_url)
-            .set("Authorization", &auth)
-            .set("Accept", "application/json")
-            .call(),
-    )
-    .context("Failed to fetch PSN user_id from token info endpoint")?;
-
-    let user_id = user_json
+fn parse_psn_user_identity(json: &serde_json::Value) -> Result<PsnUserIdentity> {
+    let user_id = json
         .get("user_id")
         .and_then(|v| {
             v.as_str()
@@ -254,22 +263,42 @@ pub fn exchange_redirect_code(raw_input: &str, client_duid: &str) -> Result<Stor
         })
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("PSN token info response missing user_id"))?;
-    let online_id = user_json
+    let online_id = json
         .get("online_id")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
+    Ok(PsnUserIdentity { user_id, online_id })
+}
 
-    let account_id_b64 = user_id_to_account_id_b64(&user_id)?;
+/// Exchanges an OAuth redirect code for PSN tokens and fetches the user's Account-ID (Base64).
+pub fn exchange_redirect_code(req: &PsnRedirectExchangeRequest) -> Result<StoredPsnToken> {
+    let code = extract_redirect_code(&req.raw_input).ok_or_else(|| {
+        anyhow!("Could not find an authorization code in the pasted redirect URL.")
+    })?;
+
+    let client = PsnHttpClient::new();
+    let token_json = client
+        .post_token_form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("scope", PSN_SCOPES),
+            ("redirect_uri", PSN_REDIRECT_URI),
+        ])
+        .context("PSN OAuth token exchange failed")?;
+
+    let payload = parse_oauth_token_payload(&token_json)?;
+    let identity = client.fetch_user_identity(&payload.access_token)?;
+    let account_id_b64 = user_id_to_account_id_b64(&identity.user_id)?;
 
     let stored = StoredPsnToken {
-        access_token,
-        refresh_token,
-        expires_at_unix,
+        access_token: payload.access_token,
+        refresh_token: payload.refresh_token.unwrap_or_default(),
+        expires_at_unix: payload.expires_at_unix,
         account_id_b64,
-        user_id,
-        online_id,
-        client_duid: client_duid.to_string(),
+        user_id: identity.user_id,
+        online_id: identity.online_id,
+        client_duid: req.client_duid.clone(),
     };
     let _ = save_stored_token(&stored);
     Ok(stored)
@@ -286,42 +315,23 @@ pub fn ensure_fresh_psn_token(stored: &StoredPsnToken) -> Result<StoredPsnToken>
         ));
     }
 
-    let agent = http_agent();
-    let auth = basic_auth_header();
-    let token_json = parse_ureq_json(
-        agent
-            .post(PSN_TOKEN_URL)
-            .set("Authorization", &auth)
-            .send_form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", &stored.refresh_token),
-                ("scope", PSN_SCOPES),
-                ("redirect_uri", PSN_REDIRECT_URI),
-            ]),
-    )
-    .context("Failed to refresh PSN OAuth token")?;
+    let client = PsnHttpClient::new();
+    let token_json = client
+        .post_token_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &stored.refresh_token),
+            ("scope", PSN_SCOPES),
+            ("redirect_uri", PSN_REDIRECT_URI),
+        ])
+        .context("Failed to refresh PSN OAuth token")?;
 
-    let access_token = token_json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("PSN token refresh response missing access_token"))?
-        .to_string();
-    let refresh_token = token_json
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| stored.refresh_token.clone());
-    let expires_in = token_json
-        .get("expires_in")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3600);
-
+    let payload = parse_oauth_token_payload(&token_json)?;
     let updated = StoredPsnToken {
-        access_token,
-        refresh_token,
-        expires_at_unix: unix_now_secs().saturating_add(expires_in),
+        access_token: payload.access_token,
+        refresh_token: payload
+            .refresh_token
+            .unwrap_or_else(|| stored.refresh_token.clone()),
+        expires_at_unix: payload.expires_at_unix,
         account_id_b64: stored.account_id_b64.clone(),
         user_id: stored.user_id.clone(),
         online_id: stored.online_id.clone(),
@@ -358,7 +368,7 @@ pub fn decode_account_id_b64(b64: &str) -> Result<[u8; 8]> {
 
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -380,18 +390,49 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' | b'-' => Some(62),
-            b'/' | b'_' => Some(63),
-            _ => None,
-        }
-    }
+fn base64_char_val(b: u8) -> Result<u32> {
+    let v = match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'+' | b'-' => 62,
+        b'/' | b'_' => 63,
+        _ => return Err(anyhow!("Invalid Base64 character")),
+    };
+    Ok(v as u32)
+}
 
+enum Base64QuadStep {
+    Continue,
+    Done,
+}
+
+fn decode_base64_quad(quad: [u8; 4], out: &mut Vec<u8>) -> Result<Base64QuadStep> {
+    let v0 = base64_char_val(quad[0])?;
+    let v1 = base64_char_val(quad[1])?;
+    if quad[2] == b'=' {
+        if quad[3] != b'=' {
+            return Err(anyhow!("Invalid Base64 padding"));
+        }
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        return Ok(Base64QuadStep::Done);
+    }
+    let v2 = base64_char_val(quad[2])?;
+    if quad[3] == b'=' {
+        let n = (v0 << 12) | (v1 << 6) | v2;
+        out.push(((n >> 10) & 0xFF) as u8);
+        out.push(((n >> 2) & 0xFF) as u8);
+        return Ok(Base64QuadStep::Done);
+    }
+    let v3 = base64_char_val(quad[3])?;
+    let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out.push(((n >> 16) & 0xFF) as u8);
+    out.push(((n >> 8) & 0xFF) as u8);
+    out.push((n & 0xFF) as u8);
+    Ok(Base64QuadStep::Continue)
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
@@ -401,48 +442,32 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
     }
 
     let mut out = Vec::with_capacity((cleaned.len() * 3) / 4);
-    let mut i = 0usize;
-    while i < cleaned.len() {
-        let c0 = cleaned[i];
-        let c1 = *cleaned
-            .get(i + 1)
-            .ok_or_else(|| anyhow!("Truncated Base64"))?;
-        let c2 = cleaned.get(i + 2).copied().unwrap_or(b'=');
-        let c3 = cleaned.get(i + 3).copied().unwrap_or(b'=');
-
-        let v0 = val(c0).ok_or_else(|| anyhow!("Invalid Base64 character"))? as u32;
-        let v1 = val(c1).ok_or_else(|| anyhow!("Invalid Base64 character"))? as u32;
-
-        if c2 == b'=' {
-            if c3 != b'=' {
-                return Err(anyhow!("Invalid Base64 padding"));
-            }
-            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+    for chunk in cleaned.chunks(4) {
+        let c1 = *chunk.get(1).ok_or_else(|| anyhow!("Truncated Base64"))?;
+        let quad = [
+            chunk[0],
+            c1,
+            chunk.get(2).copied().unwrap_or(b'='),
+            chunk.get(3).copied().unwrap_or(b'='),
+        ];
+        if matches!(decode_base64_quad(quad, &mut out)?, Base64QuadStep::Done) {
             break;
         }
-        let v2 = val(c2).ok_or_else(|| anyhow!("Invalid Base64 character"))? as u32;
-        if c3 == b'=' {
-            let n = (v0 << 12) | (v1 << 6) | v2;
-            out.push(((n >> 10) & 0xFF) as u8);
-            out.push(((n >> 2) & 0xFF) as u8);
-            break;
-        }
-        let v3 = val(c3).ok_or_else(|| anyhow!("Invalid Base64 character"))? as u32;
-        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-        out.push(((n >> 16) & 0xFF) as u8);
-        out.push(((n >> 8) & 0xFF) as u8);
-        out.push((n & 0xFF) as u8);
-        i += 4;
     }
     Ok(out)
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|&b| {
+            [
+                HEX[(b >> 4) as usize] as char,
+                HEX[(b & 0x0F) as usize] as char,
+            ]
+        })
+        .collect()
 }
 
 pub fn hex_decode_fixed<const N: usize>(hex: &str) -> Result<[u8; N]> {
@@ -455,7 +480,7 @@ pub fn hex_decode_fixed<const N: usize>(hex: &str) -> Result<[u8; N]> {
         ));
     }
     let mut out = [0u8; N];
-    for (idx, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair = std::str::from_utf8(chunk).map_err(|_| anyhow!("Invalid hex UTF-8"))?;
         out[idx] =
             u8::from_str_radix(pair, 16).with_context(|| format!("Invalid hex byte '{pair}'"))?;

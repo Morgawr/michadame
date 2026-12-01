@@ -1,5 +1,5 @@
 use super::database::{hiragana_to_katakana, katakana_to_hiragana};
-use super::models::{DictMetadata, TermFrequency};
+use super::models::{DictMetadata, TermFrequency, TermKey};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -9,8 +9,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static FREQ_DB_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+struct MetadataEntry {
+    key: String,
+    value: String,
+}
+
+struct FreqRow {
+    term: String,
+    reading: Option<String>,
+    rank: i64,
+    display_value: Option<String>,
+}
+
+struct FreqRowLocation {
+    bank_name: String,
+    row_idx: usize,
+}
+
 fn next_freq_db_generation() -> u64 {
     FREQ_DB_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn alt_kana_variants(s: &str) -> [Option<String>; 2] {
+    let has_kata = s.chars().any(|c| (0x30A1..=0x30F6).contains(&(c as u32)));
+    let has_hira = s.chars().any(|c| (0x3041..=0x3096).contains(&(c as u32)));
+    let hira = has_kata.then(|| katakana_to_hiragana(s));
+    let kata = has_hira
+        .then(|| hiragana_to_katakana(s))
+        .filter(|k| hira.as_deref() != Some(k.as_str()));
+    [hira, kata]
 }
 
 /// SQLite-backed Yomitan frequency dictionary database.
@@ -85,70 +112,65 @@ impl FreqDatabase {
         Ok(())
     }
 
-    fn persist_metadata_kv(&self, key: &str, value: &str) {
+    fn persist_metadata_kv(&self, entry: &MetadataEntry) {
+        let sql = "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)";
         if self
             .conn
-            .execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
-                params![key, value],
-            )
+            .execute(sql, params![entry.key, entry.value])
             .is_ok()
         {
             return;
         }
-        if let Ok(file) = self.conn.query_row(
+        let Ok(file) = self.conn.query_row(
             "SELECT file FROM pragma_database_list WHERE name = 'main'",
             [],
             |r| r.get::<_, String>(0),
-        ) {
-            if !file.is_empty() {
-                if let Ok(rw_conn) = Connection::open(&file) {
-                    let _ = rw_conn.busy_timeout(std::time::Duration::from_millis(250));
-                    let _ = rw_conn.execute(
-                        "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
-                        params![key, value],
-                    );
-                }
-            }
+        ) else {
+            return;
+        };
+        if file.is_empty() {
+            return;
         }
+        if let Ok(rw_conn) = Connection::open(&file) {
+            let _ = rw_conn.busy_timeout(std::time::Duration::from_millis(250));
+            let _ = rw_conn.execute(sql, params![entry.key, entry.value]);
+        }
+    }
+
+    fn read_metadata_map(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT key, value FROM metadata")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    fn resolve_total_entries(&self, map: &mut HashMap<String, String>) -> usize {
+        if let Some(n) = map
+            .remove("total_entries")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            return n;
+        }
+        let count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM frequencies", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > 0 {
+            self.persist_metadata_kv(&MetadataEntry {
+                key: "total_entries".to_string(),
+                value: count.to_string(),
+            });
+        }
+        count
     }
 
     /// Loads the stored dictionary metadata from the `metadata` table.
     pub fn get_metadata(&self) -> Result<DictMetadata> {
-        let mut map: HashMap<String, String> = HashMap::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare_cached("SELECT key, value FROM metadata")?;
-            let rows = stmt.query_map([], |row| {
-                let key: String = row.get(0)?;
-                let value: String = row.get(1)?;
-                Ok((key, value))
-            })?;
-
-            for r in rows {
-                if let Ok((k, v)) = r {
-                    map.insert(k, v);
-                }
-            }
-        }
-
-        let total_entries = match map
-            .remove("total_entries")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-        {
-            Some(n) => n,
-            None => {
-                let count: usize = self
-                    .conn
-                    .query_row("SELECT COUNT(*) FROM frequencies", [], |r| r.get(0))
-                    .unwrap_or(0);
-                if count > 0 {
-                    self.persist_metadata_kv("total_entries", &count.to_string());
-                }
-                count
-            }
-        };
+        let mut map = self.read_metadata_map()?;
+        let total_entries = self.resolve_total_entries(&mut map);
 
         Ok(DictMetadata {
             title: map
@@ -165,64 +187,56 @@ impl FreqDatabase {
         })
     }
 
+    fn query_with_reading(&self, key: &TermKey) -> Option<TermFrequency> {
+        if let Some(freq) = self.query_single_term_reading(key) {
+            return Some(freq);
+        }
+        let term_alts = alt_kana_variants(&key.term);
+        let reading_alts = alt_kana_variants(&key.reading);
+        if let Some(freq) = reading_alts
+            .iter()
+            .flatten()
+            .find_map(|r| self.query_single_term_reading(&TermKey::new(&key.term, r)))
+        {
+            return Some(freq);
+        }
+        for t_alt in term_alts.iter().flatten() {
+            if let Some(freq) = self.query_single_term_reading(&TermKey::new(t_alt, &key.reading)) {
+                return Some(freq);
+            }
+            if let Some(freq) = reading_alts
+                .iter()
+                .flatten()
+                .find_map(|r| self.query_single_term_reading(&TermKey::new(t_alt, r)))
+            {
+                return Some(freq);
+            }
+        }
+        None
+    }
+
     /// Looks up frequency for a given term and reading.
     ///
     /// If a reading is given, only rows for that reading (or reading-less rows for the term)
     /// count, with kana normalization. It never falls back to a *different* reading of the
     /// same term: e.g. `方`/`さま` must not inherit the rank of `方`/`ほう`.
     /// Without a reading, any reading of the term is accepted.
-    pub fn get_frequency(&self, term: &str, reading: &str) -> Option<TermFrequency> {
-        let clean_reading = reading.trim();
-        let clean_term = term.trim();
-
-        fn alt_kana_variants(s: &str) -> [Option<String>; 2] {
-            let has_kata = s.chars().any(|c| (0x30A1..=0x30F6).contains(&(c as u32)));
-            let has_hira = s.chars().any(|c| (0x3041..=0x3096).contains(&(c as u32)));
-            let hira = has_kata.then(|| katakana_to_hiragana(s));
-            let kata = has_hira
-                .then(|| hiragana_to_katakana(s))
-                .filter(|k| hira.as_deref() != Some(k.as_str()));
-            [hira, kata]
+    pub fn get_frequency(&self, key: &TermKey) -> Option<TermFrequency> {
+        let clean = TermKey::new(key.term.trim(), key.reading.trim());
+        if !clean.reading.is_empty() {
+            return self.query_with_reading(&clean);
         }
-
-        // 1. Specific reading: exact (term, reading) match only, with kana normalization.
-        if !clean_reading.is_empty() {
-            if let Some(freq) = self.query_single_term_reading(clean_term, clean_reading) {
-                return Some(freq);
-            }
-            let term_alts = alt_kana_variants(clean_term);
-            let reading_alts = alt_kana_variants(clean_reading);
-            for r_alt in reading_alts.iter().flatten() {
-                if let Some(freq) = self.query_single_term_reading(clean_term, r_alt) {
-                    return Some(freq);
-                }
-            }
-            for t_alt in term_alts.iter().flatten() {
-                if let Some(freq) = self.query_single_term_reading(t_alt, clean_reading) {
-                    return Some(freq);
-                }
-                for r_alt in reading_alts.iter().flatten() {
-                    if let Some(freq) = self.query_single_term_reading(t_alt, r_alt) {
-                        return Some(freq);
-                    }
-                }
-            }
-            return None;
-        }
-
-        // 2. No reading given: accept any reading of the term.
-        if let Some(freq) = self.query_term_any_reading(clean_term) {
+        if let Some(freq) = self.query_term_any_reading(&clean.term) {
             return Some(freq);
         }
-        let term_alts = alt_kana_variants(clean_term);
-        term_alts
+        alt_kana_variants(&clean.term)
             .iter()
             .flatten()
             .find_map(|t_alt| self.query_term_any_reading(t_alt))
     }
 
-    fn query_single_term_reading(&self, term: &str, reading: &str) -> Option<TermFrequency> {
-        let has_kanji = crate::dict::database::contains_kanji(term);
+    fn query_single_term_reading(&self, key: &TermKey) -> Option<TermFrequency> {
+        let has_kanji = crate::dict::database::contains_kanji(&key.term);
         let query = if has_kanji {
             "SELECT rank, display_value FROM frequencies
              WHERE term = ?1 AND (reading = ?2 OR reading IS NULL OR reading = '')
@@ -239,18 +253,15 @@ impl FreqDatabase {
              LIMIT 1"
         };
         let mut stmt = self.conn.prepare_cached(query).ok()?;
-
-        let mut rows = stmt.query(params![term, reading]).ok()?;
-        if let Ok(Some(row)) = rows.next() {
-            let rank: i64 = row.get(0).ok()?;
-            let display_value: Option<String> = row.get(1).ok();
-            return Some(TermFrequency {
-                dictionary: "Jiten".to_string(),
-                rank,
-                display_value,
-            });
-        }
-        None
+        let mut rows = stmt.query(params![key.term, key.reading]).ok()?;
+        let Ok(Some(row)) = rows.next() else {
+            return None;
+        };
+        Some(TermFrequency {
+            dictionary: "Jiten".to_string(),
+            rank: row.get(0).ok()?,
+            display_value: row.get(1).ok(),
+        })
     }
 
     fn query_term_any_reading(&self, term: &str) -> Option<TermFrequency> {
@@ -269,18 +280,15 @@ impl FreqDatabase {
              LIMIT 1"
         };
         let mut stmt = self.conn.prepare_cached(query).ok()?;
-
         let mut rows = stmt.query(params![term]).ok()?;
-        if let Ok(Some(row)) = rows.next() {
-            let rank: i64 = row.get(0).ok()?;
-            let display_value: Option<String> = row.get(1).ok();
-            return Some(TermFrequency {
-                dictionary: "Jiten".to_string(),
-                rank,
-                display_value,
-            });
-        }
-        None
+        let Ok(Some(row)) = rows.next() else {
+            return None;
+        };
+        Some(TermFrequency {
+            dictionary: "Jiten".to_string(),
+            rank: row.get(0).ok()?,
+            display_value: row.get(1).ok(),
+        })
     }
 
     /// Alias for [`Self::build_from_zip`] that validates and imports a Yomitan frequency archive.
@@ -315,259 +323,308 @@ impl FreqDatabase {
             let _ = std::fs::remove_file(&tmp_db_path);
         }
 
-        let result = (|| -> Result<(DictMetadata, usize)> {
-            let mut conn = Connection::open(&tmp_db_path)
-                .context("Failed to open temporary frequency database")?;
-
-            // High performance bulk-load pragmas
-            conn.execute_batch(
-                "
-                PRAGMA synchronous = OFF;
-                PRAGMA journal_mode = MEMORY;
-                PRAGMA temp_store = MEMORY;
-                PRAGMA cache_size = -128000;
-                ",
-            )?;
-
-            Self::init_tables(&conn)?;
-
-            // 1. Read and strictly validate index.json
-            progress_cb("Reading frequency dictionary metadata...", 0.05);
-            let meta: DictMetadata = {
-                let mut index_file = archive
-                    .by_name("index.json")
-                    .context("Missing index.json in frequency dictionary archive")?;
-                let val: serde_json::Value = serde_json::from_reader(&mut index_file)
-                    .context("Failed to parse index.json in frequency dictionary archive")?;
-                let obj = val
-                    .as_object()
-                    .context("index.json root must be a JSON object")?;
-
-                let title = obj
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("index.json missing non-empty 'title' field")?
-                    .to_string();
-
-                if let Some(format_val) = obj.get("format").or_else(|| obj.get("version")) {
-                    let format_num = format_val
-                        .as_u64()
-                        .context("index.json 'format'/'version' must be a positive integer")?;
-                    if !(1..=3).contains(&format_num) {
-                        anyhow::bail!(
-                            "Unsupported Yomitan frequency dictionary format version: {format_num}"
-                        );
-                    }
+        let (mut meta, total_inserted) =
+            match build_temp_freq_db(&mut archive, &tmp_db_path, &mut progress_cb) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_db_path);
+                    return Err(err);
                 }
-
-                {
-                    let tx = conn.transaction()?;
-                    {
-                        let mut stmt =
-                            tx.prepare("INSERT INTO metadata (key, value) VALUES (?1, ?2)")?;
-                        for (k, v) in obj {
-                            let v_str = if let Some(s) = v.as_str() {
-                                s.to_string()
-                            } else {
-                                v.to_string()
-                            };
-                            stmt.execute(params![k, v_str])?;
-                        }
-                    }
-                    tx.commit()?;
-                }
-                let mut meta: DictMetadata = serde_json::from_value(val)
-                    .context("Failed to deserialize frequency dictionary metadata")?;
-                meta.title = title;
-                meta
             };
 
-            // 2. Discover term_meta_bank_*.json files
-            let mut meta_bank_names = Vec::new();
-            for i in 0..archive.len() {
-                let file = archive.by_index(i)?;
-                let name = file.name().to_string();
-                if name.ends_with(".json") && name.contains("term_meta_bank_") {
-                    meta_bank_names.push(name);
-                }
-            }
-            meta_bank_names.sort();
-
-            let total_banks = meta_bank_names.len();
-            if total_banks == 0 {
-                anyhow::bail!("No term meta bank files found in frequency dictionary archive");
-            }
-
-            // 3. Process each meta bank in bulk transactions
-            let mut total_inserted = 0;
-            let mut insert_batch: Vec<(String, Option<String>, i64, Option<String>)> =
-                Vec::with_capacity(10000);
-
-            for (idx, name) in meta_bank_names.iter().enumerate() {
-                let progress = 0.05 + 0.85 * (idx as f32 / total_banks as f32);
-                progress_cb(
-                    &format!("Importing frequency bank {}/{}...", idx + 1, total_banks),
-                    progress,
-                );
-
-                let mut file = archive.by_name(name)?;
-                let bank_entries: serde_json::Value = serde_json::from_reader(&mut file)
-                    .with_context(|| format!("Failed to parse JSON in {name}"))?;
-
-                let arr = bank_entries
-                    .as_array()
-                    .with_context(|| format!("Invalid {name}: root JSON value must be an array"))?;
-                if arr.is_empty() {
-                    anyhow::bail!("Frequency meta bank {name} is empty");
-                }
-
-                for (row_idx, item) in arr.iter().enumerate() {
-                    let row_arr = item.as_array().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Invalid frequency row #{row_idx} in {name}: expected JSON array"
-                        )
-                    })?;
-                    if row_arr.len() < 3 {
-                        anyhow::bail!(
-                            "Invalid frequency row #{row_idx} in {name}: expected at least 3 elements, got {}",
-                            row_arr.len()
-                        );
-                    }
-                    let term = row_arr[0]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Invalid frequency row #{row_idx} in {name}: term must be a non-empty string"
-                            )
-                        })?;
-                    let mode = row_arr[1].as_str().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Invalid frequency row #{row_idx} in {name}: mode must be a string"
-                        )
-                    })?;
-
-                    if mode == "freq" {
-                        let (_, reading, rank, display_value) =
-                            parse_frequency_entry(item).ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Invalid frequency row #{row_idx} in {name}: malformed frequency payload for term '{term}'"
-                                )
-                            })?;
-                        insert_batch.push((term.to_string(), reading, rank, display_value));
-                        total_inserted += 1;
-
-                        if insert_batch.len() >= 10000 {
-                            let tx = conn.transaction()?;
-                            {
-                                let mut stmt = tx.prepare(
-                                    "INSERT INTO frequencies (term, reading, rank, display_value)
-                                     VALUES (?1, ?2, ?3, ?4)",
-                                )?;
-                                for row in insert_batch.drain(..) {
-                                    stmt.execute(params![row.0, row.1, row.2, row.3])?;
-                                }
-                            }
-                            tx.commit()?;
-                        }
-                    }
-                }
-            }
-
-            // Flush remainder
-            if !insert_batch.is_empty() {
-                let tx = conn.transaction()?;
-                {
-                    let mut stmt = tx.prepare(
-                        "INSERT INTO frequencies (term, reading, rank, display_value)
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )?;
-                    for row in insert_batch.drain(..) {
-                        stmt.execute(params![row.0, row.1, row.2, row.3])?;
-                    }
-                }
-                tx.commit()?;
-            }
-
-            if total_inserted == 0 {
-                anyhow::bail!(
-                    "Frequency dictionary archive contained zero valid frequency entries"
-                );
-            }
-
-            conn.execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES ('total_entries', ?1)",
-                params![total_inserted.to_string()],
-            )?;
-
-            // 4. Build indexes
-            progress_cb("Building frequency indexes...", 0.93);
-            Self::init_indexes(&conn)?;
-
-            // 5. Structural verification before replacing live DB
-            let row_count: usize = conn
-                .query_row("SELECT COUNT(*) FROM frequencies", [], |r| r.get(0))
-                .context("Failed to verify imported frequency row count")?;
-            if row_count == 0 || row_count != total_inserted {
-                anyhow::bail!(
-                    "Imported frequency count mismatch: expected {total_inserted}, found {row_count}"
-                );
-            }
-
-            let integrity: String = conn
-                .query_row("PRAGMA quick_check", [], |r| r.get(0))
-                .context("Failed to run PRAGMA quick_check on temporary frequency database")?;
-            if !integrity.eq_ignore_ascii_case("ok") {
-                anyhow::bail!("Temporary frequency database failed integrity check: {integrity}");
-            }
-
-            conn.cache_flush()?;
-            conn.close()
-                .map_err(|(_, e)| e)
-                .context("Failed to close temporary frequency database cleanly")?;
-
-            Ok((meta, total_inserted))
-        })();
-
-        let (mut meta, total_inserted) = match result {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp_db_path);
-                return Err(err);
-            }
-        };
-
-        // Atomically replace target database
         progress_cb("Finalizing frequency dictionary...", 0.98);
-        if let Some(parent) = db_path.as_ref().parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                let _ = std::fs::remove_file(&tmp_db_path);
-                return Err(e.into());
-            }
-        }
-        if let Err(e) = std::fs::rename(&tmp_db_path, db_path.as_ref()) {
-            let _ = std::fs::remove_file(&tmp_db_path);
-            return Err(e).context("Failed to atomically move new frequency database into place");
-        }
-
-        // Verify the newly placed frequency database can be opened and queried
-        let verified_db = Self::open(db_path.as_ref())
-            .context("Failed to reopen newly built frequency database for verification")?;
-        let verified_meta = verified_db
-            .get_metadata()
-            .context("Failed to read metadata from newly built frequency database")?;
-        if verified_meta.total_entries == 0 {
-            anyhow::bail!("Newly built frequency database reported zero entries after replacement");
-        }
-
+        publish_temp_freq_db(&tmp_db_path, db_path.as_ref())?;
         meta.total_entries = total_inserted;
         progress_cb("Frequency dictionary ready!", 1.0);
-
         Ok(meta)
     }
+}
+
+fn read_and_store_freq_index(
+    archive: &mut zip::ZipArchive<File>,
+    conn: &mut Connection,
+) -> Result<DictMetadata> {
+    let mut index_file = archive
+        .by_name("index.json")
+        .context("Missing index.json in frequency dictionary archive")?;
+    let val: serde_json::Value = serde_json::from_reader(&mut index_file)
+        .context("Failed to parse index.json in frequency dictionary archive")?;
+    let obj = val
+        .as_object()
+        .context("index.json root must be a JSON object")?;
+    let title = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("index.json missing non-empty 'title' field")?
+        .to_string();
+
+    validate_freq_index_format(obj)?;
+    store_freq_metadata_obj(conn, obj)?;
+
+    let mut meta: DictMetadata = serde_json::from_value(val)
+        .context("Failed to deserialize frequency dictionary metadata")?;
+    meta.title = title;
+    Ok(meta)
+}
+
+fn validate_freq_index_format(obj: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let Some(format_val) = obj.get("format").or_else(|| obj.get("version")) else {
+        return Ok(());
+    };
+    let format_num = format_val
+        .as_u64()
+        .context("index.json 'format'/'version' must be a positive integer")?;
+    if !(1..=3).contains(&format_num) {
+        anyhow::bail!("Unsupported Yomitan frequency dictionary format version: {format_num}");
+    }
+    Ok(())
+}
+
+fn store_freq_metadata_obj(
+    conn: &mut Connection,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare("INSERT INTO metadata (key, value) VALUES (?1, ?2)")?;
+        for (k, v) in obj {
+            let v_str = v
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string());
+            stmt.execute(params![k, v_str])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn discover_meta_bank_names(archive: &mut zip::ZipArchive<File>) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        let name = archive.by_index(i)?.name().to_string();
+        if name.ends_with(".json") && name.contains("term_meta_bank_") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    if names.is_empty() {
+        anyhow::bail!("No term meta bank files found in frequency dictionary archive");
+    }
+    Ok(names)
+}
+
+fn flush_freq_batch(conn: &mut Connection, batch: &mut Vec<FreqRow>) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO frequencies (term, reading, rank, display_value) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for row in batch.drain(..) {
+            stmt.execute(params![row.term, row.reading, row.rank, row.display_value])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn require_freq_row_header<'a>(
+    item: &'a serde_json::Value,
+    loc: &FreqRowLocation,
+) -> Result<(&'a str, &'a str)> {
+    let row_arr = item.as_array().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid frequency row #{} in {}: expected JSON array",
+            loc.row_idx,
+            loc.bank_name
+        )
+    })?;
+    if row_arr.len() < 3 {
+        anyhow::bail!(
+            "Invalid frequency row #{} in {}: expected at least 3 elements, got {}",
+            loc.row_idx,
+            loc.bank_name,
+            row_arr.len()
+        );
+    }
+    let term = row_arr[0]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid frequency row #{} in {}: term must be a non-empty string",
+                loc.row_idx,
+                loc.bank_name
+            )
+        })?;
+    let mode = row_arr[1].as_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid frequency row #{} in {}: mode must be a string",
+            loc.row_idx,
+            loc.bank_name
+        )
+    })?;
+    Ok((term, mode))
+}
+
+fn parse_validated_freq_row(
+    item: &serde_json::Value,
+    loc: &FreqRowLocation,
+) -> Result<Option<FreqRow>> {
+    let (term, mode) = require_freq_row_header(item, loc)?;
+    if mode != "freq" {
+        return Ok(None);
+    }
+    let (_, reading, rank, display_value) = parse_frequency_entry(item).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid frequency row #{} in {}: malformed frequency payload for term '{term}'",
+            loc.row_idx,
+            loc.bank_name
+        )
+    })?;
+    Ok(Some(FreqRow {
+        term: term.to_string(),
+        reading,
+        rank,
+        display_value,
+    }))
+}
+
+fn import_single_freq_bank(
+    archive: &mut zip::ZipArchive<File>,
+    conn: &mut Connection,
+    bank_name: &str,
+    batch: &mut Vec<FreqRow>,
+) -> Result<usize> {
+    let mut file = archive.by_name(bank_name)?;
+    let bank_entries: serde_json::Value = serde_json::from_reader(&mut file)
+        .with_context(|| format!("Failed to parse JSON in {bank_name}"))?;
+    let arr = bank_entries
+        .as_array()
+        .with_context(|| format!("Invalid {bank_name}: root JSON value must be an array"))?;
+    if arr.is_empty() {
+        anyhow::bail!("Frequency meta bank {bank_name} is empty");
+    }
+
+    let mut inserted = 0usize;
+    for (row_idx, item) in arr.iter().enumerate() {
+        let loc = FreqRowLocation {
+            bank_name: bank_name.to_string(),
+            row_idx,
+        };
+        if let Some(row) = parse_validated_freq_row(item, &loc)? {
+            batch.push(row);
+            inserted += 1;
+            if batch.len() >= 10000 {
+                flush_freq_batch(conn, batch)?;
+            }
+        }
+    }
+    Ok(inserted)
+}
+
+fn verify_temp_freq_db(conn: &Connection, total_inserted: usize) -> Result<()> {
+    let row_count: usize = conn
+        .query_row("SELECT COUNT(*) FROM frequencies", [], |r| r.get(0))
+        .context("Failed to verify imported frequency row count")?;
+    if row_count == 0 || row_count != total_inserted {
+        anyhow::bail!(
+            "Imported frequency count mismatch: expected {total_inserted}, found {row_count}"
+        );
+    }
+    let integrity: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .context("Failed to run PRAGMA quick_check on temporary frequency database")?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        anyhow::bail!("Temporary frequency database failed integrity check: {integrity}");
+    }
+    Ok(())
+}
+
+fn import_all_freq_banks(
+    archive: &mut zip::ZipArchive<File>,
+    conn: &mut Connection,
+    bank_names: &[String],
+    progress_cb: &mut dyn FnMut(&str, f32),
+) -> Result<usize> {
+    let mut total_inserted = 0usize;
+    let mut batch = Vec::with_capacity(10000);
+    for (idx, name) in bank_names.iter().enumerate() {
+        let progress = 0.05 + 0.85 * (idx as f32 / bank_names.len() as f32);
+        progress_cb(
+            &format!(
+                "Importing frequency bank {}/{}...",
+                idx + 1,
+                bank_names.len()
+            ),
+            progress,
+        );
+        total_inserted += import_single_freq_bank(archive, conn, name, &mut batch)?;
+    }
+    if !batch.is_empty() {
+        flush_freq_batch(conn, &mut batch)?;
+    }
+    if total_inserted == 0 {
+        anyhow::bail!("Frequency dictionary archive contained zero valid frequency entries");
+    }
+    Ok(total_inserted)
+}
+
+fn build_temp_freq_db(
+    archive: &mut zip::ZipArchive<File>,
+    tmp_db_path: &Path,
+    progress_cb: &mut dyn FnMut(&str, f32),
+) -> Result<(DictMetadata, usize)> {
+    let mut conn =
+        Connection::open(tmp_db_path).context("Failed to open temporary frequency database")?;
+    conn.execute_batch(
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY;
+         PRAGMA temp_store = MEMORY; PRAGMA cache_size = -128000;",
+    )?;
+    FreqDatabase::init_tables(&conn)?;
+
+    progress_cb("Reading frequency dictionary metadata...", 0.05);
+    let meta = read_and_store_freq_index(archive, &mut conn)?;
+    let bank_names = discover_meta_bank_names(archive)?;
+    let total_inserted = import_all_freq_banks(archive, &mut conn, &bank_names, progress_cb)?;
+
+    conn.execute(
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('total_entries', ?1)",
+        params![total_inserted.to_string()],
+    )?;
+    progress_cb("Building frequency indexes...", 0.93);
+    FreqDatabase::init_indexes(&conn)?;
+    verify_temp_freq_db(&conn, total_inserted)?;
+    conn.cache_flush()?;
+    conn.close()
+        .map_err(|(_, e)| e)
+        .context("Failed to close temporary frequency database cleanly")?;
+    Ok((meta, total_inserted))
+}
+
+fn publish_temp_freq_db(tmp_db_path: &Path, db_path: &Path) -> Result<()> {
+    if let Some(parent) = db_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            let _ = std::fs::remove_file(tmp_db_path);
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = std::fs::rename(tmp_db_path, db_path) {
+        let _ = std::fs::remove_file(tmp_db_path);
+        return Err(e).context("Failed to atomically move new frequency database into place");
+    }
+    let verified_db = FreqDatabase::open(db_path)
+        .context("Failed to reopen newly built frequency database for verification")?;
+    let verified_meta = verified_db
+        .get_metadata()
+        .context("Failed to read metadata from newly built frequency database")?;
+    if verified_meta.total_entries == 0 {
+        anyhow::bail!("Newly built frequency database reported zero entries after replacement");
+    }
+    Ok(())
 }
 
 fn parse_freq_value_object(
@@ -581,11 +638,7 @@ fn parse_freq_value_object(
         Some(serde_json::Value::Null) | None => None,
         Some(v) => {
             let s = v.as_str()?.trim();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
+            (!s.is_empty()).then(|| s.to_string())
         }
     };
     if rank_opt.is_none() && display_value.is_none() {
@@ -594,55 +647,40 @@ fn parse_freq_value_object(
     Some((rank_opt.unwrap_or(0), display_value))
 }
 
+fn parse_freq_object_payload(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(Option<String>, i64, Option<String>)> {
+    let Some(reading_val) = obj.get("reading") else {
+        let (rank, display_value) = parse_freq_value_object(obj)?;
+        return Some((None, rank, display_value));
+    };
+    let reading = Some(reading_val.as_str()?.to_string());
+    let freq_val = obj.get("frequency")?;
+    if let Some(num) = freq_val.as_i64() {
+        return Some((reading, num, None));
+    }
+    let (rank, display_value) = parse_freq_value_object(freq_val.as_object()?)?;
+    Some((reading, rank, display_value))
+}
+
 /// Parses an entry from Yomitan frequency meta bank.
-/// Supported patterns:
-/// - [term, "freq", { "value": rank, "displayValue": "..." }]
-/// - [term, "freq", { "reading": "...", "frequency": { "value": rank, "displayValue": "..." } }]
-/// - [term, "freq", { "reading": "...", "frequency": rank }]
-/// - [term, "freq", rank]
 fn parse_frequency_entry(
     item: &serde_json::Value,
 ) -> Option<(String, Option<String>, i64, Option<String>)> {
     let arr = item.as_array()?;
-    if arr.len() < 3 {
+    if arr.len() < 3 || arr[1].as_str()? != "freq" {
         return None;
     }
-
     let term = arr[0].as_str()?.trim();
     if term.is_empty() {
         return None;
     }
-    let term = term.to_string();
-    let mode = arr[1].as_str()?;
-    if mode != "freq" {
-        return None;
-    }
-
     let meta = &arr[2];
     if let Some(num) = meta.as_i64() {
-        return Some((term, None, num, None));
+        return Some((term.to_string(), None, num, None));
     }
-
-    if let Some(obj) = meta.as_object() {
-        if let Some(reading_val) = obj.get("reading") {
-            let reading_str = reading_val.as_str()?;
-            let reading = Some(reading_str.to_string());
-            let freq_val = obj.get("frequency")?;
-            if let Some(num) = freq_val.as_i64() {
-                return Some((term, reading, num, None));
-            }
-            if let Some(fobj) = freq_val.as_object() {
-                let (rank, display_value) = parse_freq_value_object(fobj)?;
-                return Some((term, reading, rank, display_value));
-            }
-            return None;
-        } else {
-            let (rank, display_value) = parse_freq_value_object(obj)?;
-            return Some((term, None, rank, display_value));
-        }
-    }
-
-    None
+    let (reading, rank, display_value) = parse_freq_object_payload(meta.as_object()?)?;
+    Some((term.to_string(), reading, rank, display_value))
 }
 
 #[cfg(test)]
@@ -668,29 +706,31 @@ mod tests {
             .unwrap();
 
         // 1. Exact reading match
-        let f_watashi = db.get_frequency("私", "わたし").unwrap();
+        let f_watashi = db.get_frequency(&TermKey::new("私", "わたし")).unwrap();
         assert_eq!(f_watashi.rank, 23);
         assert_eq!(f_watashi.display_value.as_deref(), Some("23㋕"));
         assert_eq!(f_watashi.display_text(), "Jiten: 23㋕");
 
-        let f_watakushi = db.get_frequency("私", "わたくし").unwrap();
+        let f_watakushi = db.get_frequency(&TermKey::new("私", "わたくし")).unwrap();
         assert_eq!(f_watakushi.rank, 850);
 
         // 2. Reading with kana normalization (Katakana -> Hiragana)
-        let f_watashi_kata = db.get_frequency("私", "ワタシ").unwrap();
+        let f_watashi_kata = db.get_frequency(&TermKey::new("私", "ワタシ")).unwrap();
         assert_eq!(f_watashi_kata.rank, 23);
 
         // 3. A different reading of the same term must NOT inherit its rank
         //    (e.g. 方/さま must not get 方/ほう's rank).
-        assert!(db.get_frequency("私", "あたし").is_none());
+        assert!(db.get_frequency(&TermKey::new("私", "あたし")).is_none());
 
         // 4. Term without reading
-        let f_suru = db.get_frequency("する", "").unwrap();
+        let f_suru = db.get_frequency(&TermKey::new("する", "")).unwrap();
         assert_eq!(f_suru.rank, 10);
         assert_eq!(f_suru.display_value.as_deref(), Some("10㋕"));
 
         // 5. Unranked word
-        assert!(db.get_frequency("存在しない単語", "").is_none());
+        assert!(db
+            .get_frequency(&TermKey::new("存在しない単語", ""))
+            .is_none());
     }
 
     #[test]
@@ -760,7 +800,7 @@ mod tests {
         let mut progress_calls = 0;
         let meta = FreqDatabase::build_from_zip(&zip_path, &db_path, |_msg, prog| {
             progress_calls += 1;
-            assert!(prog >= 0.0 && prog <= 1.0);
+            assert!((0.0..=1.0).contains(&prog));
         })
         .unwrap();
 
@@ -771,11 +811,11 @@ mod tests {
 
         // Open read-only and query entries
         let db = FreqDatabase::open(&db_path).unwrap();
-        let f1 = db.get_frequency("私", "わたし").unwrap();
+        let f1 = db.get_frequency(&TermKey::new("私", "わたし")).unwrap();
         assert_eq!(f1.rank, 23);
         assert_eq!(f1.display_value.as_deref(), Some("23㋕"));
 
-        let f2 = db.get_frequency("食べる", "").unwrap();
+        let f2 = db.get_frequency(&TermKey::new("食べる", "")).unwrap();
         assert_eq!(f2.rank, 150);
         assert_eq!(f2.display_value.as_deref(), Some("150㋕"));
     }
@@ -800,25 +840,25 @@ mod tests {
             .unwrap();
 
         // Kanji term 秋 with reading あき must get 3170 (not 16132㋕)
-        let f_aki = db.get_frequency("秋", "あき").unwrap();
+        let f_aki = db.get_frequency(&TermKey::new("秋", "あき")).unwrap();
         assert_eq!(f_aki.rank, 3170);
         assert_eq!(f_aki.display_value.as_deref(), Some("3170"));
         assert!(!f_aki.is_kana_freq());
 
         // Kanji term 秋 with reading とき must get 280329 (not 368㋕)
-        let f_toki = db.get_frequency("秋", "とき").unwrap();
+        let f_toki = db.get_frequency(&TermKey::new("秋", "とき")).unwrap();
         assert_eq!(f_toki.rank, 280329);
         assert_eq!(f_toki.display_value.as_deref(), Some("280329"));
         assert!(!f_toki.is_kana_freq());
 
         // Kana term とき must get 368㋕
-        let f_kana_toki = db.get_frequency("とき", "").unwrap();
+        let f_kana_toki = db.get_frequency(&TermKey::new("とき", "")).unwrap();
         assert_eq!(f_kana_toki.rank, 368);
         assert_eq!(f_kana_toki.display_value.as_deref(), Some("368㋕"));
         assert!(f_kana_toki.is_kana_freq());
 
         // Kana term あき must get 16132㋕
-        let f_kana_aki = db.get_frequency("あき", "").unwrap();
+        let f_kana_aki = db.get_frequency(&TermKey::new("あき", "")).unwrap();
         assert_eq!(f_kana_aki.rank, 16132);
         assert_eq!(f_kana_aki.display_value.as_deref(), Some("16132㋕"));
         assert!(f_kana_aki.is_kana_freq());
@@ -871,7 +911,7 @@ mod tests {
             assert_eq!(meta.title, "Seeded Jiten");
             assert_eq!(meta.revision, "2026.01.01");
             assert_eq!(meta.total_entries, 1);
-            let f = db.get_frequency("食べる", "たべる").unwrap();
+            let f = db.get_frequency(&TermKey::new("食べる", "たべる")).unwrap();
             assert_eq!(f.rank, 150);
             assert_eq!(f.display_value.as_deref(), Some("150㋕"));
         };
@@ -955,8 +995,12 @@ mod tests {
 
         let db_after = FreqDatabase::open(&db_path).unwrap();
         assert!(db_after.generation > gen_before);
-        assert!(db_after.get_frequency("食べる", "たべる").is_none());
-        let f_new = db_after.get_frequency("走る", "はしる").unwrap();
+        assert!(db_after
+            .get_frequency(&TermKey::new("食べる", "たべる"))
+            .is_none());
+        let f_new = db_after
+            .get_frequency(&TermKey::new("走る", "はしる"))
+            .unwrap();
         assert_eq!(f_new.rank, 88);
     }
 

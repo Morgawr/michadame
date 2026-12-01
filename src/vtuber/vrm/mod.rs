@@ -1,20 +1,81 @@
 pub mod loader;
 pub mod springbone;
 
-use crate::vtuber::rig::{
-    ArkitBlendshape, EvaluatedAvatarPose, VrmPresetExpression, ARKIT_BLENDSHAPE_COUNT,
-};
+use crate::vtuber::rig::{ArkitBlendshape, EvaluatedAvatarPose, VrmPresetExpression};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Quat, Vec3};
 use loader::{
-    compute_bust_camera_matrices, AlphaModeKind, DecodedRgbaTexture, ExpressionBinding,
-    LoadedVrmAsset, MorphDeltaArrayCpu, OutlineModeKind, VrmVertex, MAX_JOINTS_PER_PRIMITIVE,
+    compute_bust_camera_matrices, AlphaModeKind, BustCameraParams, DecodedRgbaTexture,
+    ExpressionBinding, LoadedVrmAsset, MorphDeltaArrayCpu, MtoonMaterialDef, OutlineModeKind,
+    VrmPrimitiveCpu, VrmVertex, MAX_JOINTS_PER_PRIMITIVE,
 };
 use springbone::SpringBoneWorld;
 
 const VS_VRM_SKIN_SRC: &str = include_str!("shaders/vs_vrm_skin.glsl");
 const FS_MTOON_SRC: &str = include_str!("shaders/fs_mtoon.glsl");
 const MAX_ACTIVE_MORPHS_PER_DRAW: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelDims {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AvatarDrawFrame {
+    pub dt: f32,
+    pub viewport: PixelDims,
+    pub camera_zoom: f32,
+    pub camera_offset_y: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GlShaderSources {
+    pub vertex: &'static str,
+    pub fragment: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum ShaderStage {
+    Vertex,
+    Fragment,
+}
+
+impl ShaderStage {
+    fn gl_enum(self) -> u32 {
+        match self {
+            Self::Vertex => glow::VERTEX_SHADER,
+            Self::Fragment => glow::FRAGMENT_SHADER,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vertex => "Vertex",
+            Self::Fragment => "Fragment",
+        }
+    }
+}
+
+const MOUTH_VOWEL_SLOTS: [VrmPresetExpression; 5] = [
+    VrmPresetExpression::Aa,
+    VrmPresetExpression::Ih,
+    VrmPresetExpression::Ou,
+    VrmPresetExpression::Ee,
+    VrmPresetExpression::Oh,
+];
+
+const EYE_LOOK_SLOTS: [VrmPresetExpression; 4] = [
+    VrmPresetExpression::LookUp,
+    VrmPresetExpression::LookDown,
+    VrmPresetExpression::LookLeft,
+    VrmPresetExpression::LookRight,
+];
+
+struct EmotionSuppression {
+    blink: bool,
+    mouth: bool,
+}
 
 /// CPU-side skeletal, morph-target, and secondary physics (SpringBone) evaluator for a loaded VRM.
 pub struct VrmAvatarCpuAnimator {
@@ -31,26 +92,10 @@ pub struct VrmAvatarCpuAnimator {
 
 impl VrmAvatarCpuAnimator {
     pub fn new(asset: LoadedVrmAsset) -> Self {
-        let local_rotations: Vec<Quat> = asset.nodes.iter().map(|n| n.rest_rotation).collect();
-        let local_translations: Vec<Vec3> =
-            asset.nodes.iter().map(|n| n.rest_translation).collect();
-        let world_matrices: Vec<Mat4> = asset.nodes.iter().map(|n| n.rest_world_matrix).collect();
-
-        let max_mesh_idx = asset
-            .primitives
-            .iter()
-            .map(|p| p.mesh_idx)
-            .max()
-            .unwrap_or(0);
-        let mut mesh_target_counts = vec![0usize; max_mesh_idx + 1];
-        for prim in &asset.primitives {
-            mesh_target_counts[prim.mesh_idx] =
-                mesh_target_counts[prim.mesh_idx].max(prim.morph_target_count);
-        }
-        let mesh_morph_weights = mesh_target_counts
-            .into_iter()
-            .map(|cnt| vec![0.0f32; cnt])
-            .collect();
+        let local_rotations = asset.nodes.iter().map(|n| n.rest_rotation).collect();
+        let local_translations = asset.nodes.iter().map(|n| n.rest_translation).collect();
+        let world_matrices = asset.nodes.iter().map(|n| n.rest_world_matrix).collect();
+        let mesh_morph_weights = init_mesh_morph_weights(&asset);
         let primitive_active_morphs = vec![Vec::new(); asset.primitives.len()];
 
         let rest_left_arm_dir = compute_rest_arm_world_dir(
@@ -65,7 +110,6 @@ impl VrmAvatarCpuAnimator {
             asset.humanoid.right_lower_arm,
             Vec3::NEG_X,
         );
-
         let spring_world =
             SpringBoneWorld::new(asset.spring_colliders.clone(), asset.spring_links.clone());
 
@@ -85,28 +129,46 @@ impl VrmAvatarCpuAnimator {
     /// Evaluates humanoid bone transforms, world matrices, SpringBone hair/cloth physics,
     /// and per-primitive morph target weights for the current display frame.
     pub fn animate(&mut self, dt: f32, pose: &EvaluatedAvatarPose) {
-        // 1. Reset local TRS to rest pose
+        self.reset_local_pose();
+        self.apply_hips_offset(pose.hips_offset);
+        self.apply_upper_body_rotations(pose);
+        self.apply_arm_relaxation(pose);
+        self.update_world_matrices();
+        self.spring_world.step(
+            dt,
+            self.asset.root_transform,
+            &mut self.local_rotations,
+            &mut self.world_matrices,
+        );
+        self.evaluate_expressions(pose);
+    }
+
+    fn reset_local_pose(&mut self) {
         for (i, node) in self.asset.nodes.iter().enumerate() {
             self.local_rotations[i] = node.rest_rotation;
             self.local_translations[i] = node.rest_translation;
         }
+    }
 
-        // 2. Apply character-space hips translation
-        if let Some(hips_idx) = self.asset.humanoid.hips {
-            if let Some(hips_node) = self.asset.nodes.get(hips_idx) {
-                let parent_world = hips_node
-                    .parent
-                    .and_then(|p| self.asset.nodes.get(p))
-                    .map(|p| p.rest_world_matrix)
-                    .unwrap_or(self.asset.root_transform);
-                let local_offset = parent_world.inverse().transform_vector3(pose.hips_offset);
-                if local_offset.is_finite() {
-                    self.local_translations[hips_idx] = hips_node.rest_translation + local_offset;
-                }
-            }
+    fn apply_hips_offset(&mut self, hips_offset: Vec3) {
+        let Some(hips_idx) = self.asset.humanoid.hips else {
+            return;
+        };
+        let Some(hips_node) = self.asset.nodes.get(hips_idx) else {
+            return;
+        };
+        let parent_world = hips_node
+            .parent
+            .and_then(|p| self.asset.nodes.get(p))
+            .map(|p| p.rest_world_matrix)
+            .unwrap_or(self.asset.root_transform);
+        let local_offset = parent_world.inverse().transform_vector3(hips_offset);
+        if local_offset.is_finite() {
+            self.local_translations[hips_idx] = hips_node.rest_translation + local_offset;
         }
+    }
 
-        // 3. Apply character-space bone rotations
+    fn apply_upper_body_rotations(&mut self, pose: &EvaluatedAvatarPose) {
         let h = self.asset.humanoid;
         self.apply_char_bone_rot(h.spine, pose.spine_rot);
         self.apply_char_bone_rot(h.chest, pose.chest_rot);
@@ -117,9 +179,10 @@ impl VrmAvatarCpuAnimator {
         self.apply_char_bone_rot(h.right_eye, pose.right_eye_rot);
         self.apply_char_bone_rot(h.left_shoulder, pose.left_shoulder_rot);
         self.apply_char_bone_rot(h.right_shoulder, pose.right_shoulder_rot);
+    }
 
-        // Relax T-pose upper arms down into a natural VTuber stance without over-rotating
-        // models that were already authored in an A-pose.
+    fn apply_arm_relaxation(&mut self, pose: &EvaluatedAvatarPose) {
+        let h = self.asset.humanoid;
         let relax = pose.arm_relax_angle.clamp(0.0, 1.35);
         let desired_y = -relax.sin();
         if self.rest_left_arm_dir.y > desired_y + 0.05 {
@@ -140,8 +203,9 @@ impl VrmAvatarCpuAnimator {
             self.apply_char_bone_rot(h.left_lower_arm, bend_l);
             self.apply_char_bone_rot(h.right_lower_arm, bend_r);
         }
+    }
 
-        // 4. Forward kinematics in topological order
+    fn update_world_matrices(&mut self) {
         for &idx in &self.asset.topological_order {
             let node = &self.asset.nodes[idx];
             let local = Mat4::from_scale_rotation_translation(
@@ -155,17 +219,6 @@ impl VrmAvatarCpuAnimator {
                 .unwrap_or(self.asset.root_transform);
             self.world_matrices[idx] = parent_m * local;
         }
-
-        // 5. Step Verlet SpringBone secondary hair/ribbon/clothing physics
-        self.spring_world.step(
-            dt,
-            self.asset.root_transform,
-            &mut self.local_rotations,
-            &mut self.world_matrices,
-        );
-
-        // 6. Evaluate facial expressions & morph target weights
-        self.evaluate_expressions(pose);
     }
 
     fn apply_char_bone_rot(&mut self, bone_opt: Option<usize>, r_char: Quat) {
@@ -184,10 +237,7 @@ impl VrmAvatarCpuAnimator {
         for weights in &mut self.mesh_morph_weights {
             weights.fill(0.0);
         }
-
         let arkit_binds = &self.asset.arkit_expressions;
-        let preset_binds = &self.asset.preset_expressions;
-
         let has_arkit_blink = !arkit_binds[ArkitBlendshape::EyeBlinkLeft as usize]
             .binds
             .is_empty()
@@ -198,19 +248,37 @@ impl VrmAvatarCpuAnimator {
             .binds
             .is_empty();
 
-        // Apply custom ARKit 52 clips if present on the VRM ("Perfect Sync" models)
-        if self.asset.has_any_arkit_binds {
-            for i in 0..ARKIT_BLENDSHAPE_COUNT {
-                let w = pose.arkit[i];
-                if w > 0.002 {
-                    apply_expression_binding(&arkit_binds[i], w, &mut self.mesh_morph_weights);
-                }
+        self.apply_arkit_expressions(pose);
+        let suppressed = self.apply_emotion_presets(pose);
+
+        if !has_arkit_blink && !suppressed.blink {
+            self.apply_fallback_blinks(pose);
+        }
+        if !has_arkit_mouth && !suppressed.mouth {
+            self.apply_preset_slots(pose, &MOUTH_VOWEL_SLOTS);
+        }
+        if self.asset.humanoid.left_eye.is_none() && self.asset.humanoid.right_eye.is_none() {
+            self.apply_preset_slots(pose, &EYE_LOOK_SLOTS);
+        }
+        self.clamp_and_rebuild_active_morphs();
+    }
+
+    fn apply_arkit_expressions(&mut self, pose: &EvaluatedAvatarPose) {
+        if !self.asset.has_any_arkit_binds {
+            return;
+        }
+        for (binding, &w) in self.asset.arkit_expressions.iter().zip(&pose.arkit) {
+            if w > 0.002 {
+                apply_expression_binding(binding, w, &mut self.mesh_morph_weights);
             }
         }
+    }
 
-        // Check if active emotion presets override blink or mouth
-        let mut blink_suppressed = false;
-        let mut mouth_suppressed = false;
+    fn apply_emotion_presets(&mut self, pose: &EvaluatedAvatarPose) -> EmotionSuppression {
+        let mut suppressed = EmotionSuppression {
+            blink: false,
+            mouth: false,
+        };
         let emotion_slots = [
             VrmPresetExpression::Happy,
             VrmPresetExpression::Angry,
@@ -222,113 +290,112 @@ impl VrmAvatarCpuAnimator {
         for slot in emotion_slots {
             let idx = slot as usize;
             let w = pose.vrm_presets[idx];
-            if w > 0.01 && !preset_binds[idx].binds.is_empty() {
-                // Avoid double-driving smile/brow if ARKit mouth/brow already drives this model
-                if self.asset.has_any_arkit_binds
-                    && matches!(
-                        slot,
-                        VrmPresetExpression::Relaxed | VrmPresetExpression::Surprised
-                    )
-                {
-                    continue;
-                }
-                apply_expression_binding(&preset_binds[idx], w, &mut self.mesh_morph_weights);
-                if w > 0.25 {
-                    blink_suppressed |= preset_binds[idx].override_blink;
-                    mouth_suppressed |= preset_binds[idx].override_mouth;
-                }
+            let bind = &self.asset.preset_expressions[idx];
+            let skip_for_arkit = self.asset.has_any_arkit_binds
+                && matches!(
+                    slot,
+                    VrmPresetExpression::Relaxed | VrmPresetExpression::Surprised
+                );
+            if w <= 0.01 || bind.binds.is_empty() || skip_for_arkit {
+                continue;
+            }
+            apply_expression_binding(bind, w, &mut self.mesh_morph_weights);
+            if w > 0.25 {
+                suppressed.blink |= bind.override_blink;
+                suppressed.mouth |= bind.override_mouth;
             }
         }
+        suppressed
+    }
 
-        // Fallback VRM Preset Blinks (mutually exclusive between split L/R vs unified Blink so
-        // models defining both `Blink` and `BlinkLeft`/`BlinkRight` never double-deform eyelids)
-        if !has_arkit_blink && !blink_suppressed {
-            let bl_bind = &preset_binds[VrmPresetExpression::BlinkLeft as usize];
-            let br_bind = &preset_binds[VrmPresetExpression::BlinkRight as usize];
-            let unified_bind = &preset_binds[VrmPresetExpression::Blink as usize];
+    fn apply_fallback_blinks(&mut self, pose: &EvaluatedAvatarPose) {
+        let presets = &self.asset.preset_expressions;
+        let bl_bind = &presets[VrmPresetExpression::BlinkLeft as usize];
+        let br_bind = &presets[VrmPresetExpression::BlinkRight as usize];
+        let unified_bind = &presets[VrmPresetExpression::Blink as usize];
 
-            if !bl_bind.binds.is_empty() && !br_bind.binds.is_empty() {
-                let wl = pose.vrm_presets[VrmPresetExpression::BlinkLeft as usize];
-                let wr = pose.vrm_presets[VrmPresetExpression::BlinkRight as usize];
-                if wl > 0.002 {
-                    apply_expression_binding(bl_bind, wl, &mut self.mesh_morph_weights);
-                }
-                if wr > 0.002 {
-                    apply_expression_binding(br_bind, wr, &mut self.mesh_morph_weights);
-                }
-            } else if !unified_bind.binds.is_empty() {
-                let w = 0.5
-                    * (pose.vrm_presets[VrmPresetExpression::BlinkLeft as usize]
-                        + pose.vrm_presets[VrmPresetExpression::BlinkRight as usize]);
-                if w > 0.002 {
-                    apply_expression_binding(unified_bind, w, &mut self.mesh_morph_weights);
-                }
+        let wl = pose.vrm_presets[VrmPresetExpression::BlinkLeft as usize];
+        let wr = pose.vrm_presets[VrmPresetExpression::BlinkRight as usize];
+        if !bl_bind.binds.is_empty() && !br_bind.binds.is_empty() {
+            if wl > 0.002 {
+                apply_expression_binding(bl_bind, wl, &mut self.mesh_morph_weights);
+            }
+            if wr > 0.002 {
+                apply_expression_binding(br_bind, wr, &mut self.mesh_morph_weights);
+            }
+        } else if !unified_bind.binds.is_empty() && 0.5 * (wl + wr) > 0.002 {
+            apply_expression_binding(unified_bind, 0.5 * (wl + wr), &mut self.mesh_morph_weights);
+        }
+    }
+
+    fn apply_preset_slots(&mut self, pose: &EvaluatedAvatarPose, slots: &[VrmPresetExpression]) {
+        for &slot in slots {
+            let idx = slot as usize;
+            let w = pose.vrm_presets[idx];
+            if w > 0.002 {
+                apply_expression_binding(
+                    &self.asset.preset_expressions[idx],
+                    w,
+                    &mut self.mesh_morph_weights,
+                );
             }
         }
+    }
 
-        // Fallback VRM Preset Mouth vowels (`Aa`, `Ih`, `Ou`, `Ee`, `Oh`)
-        if !has_arkit_mouth && !mouth_suppressed {
-            for slot in [
-                VrmPresetExpression::Aa,
-                VrmPresetExpression::Ih,
-                VrmPresetExpression::Ou,
-                VrmPresetExpression::Ee,
-                VrmPresetExpression::Oh,
-            ] {
-                let idx = slot as usize;
-                let w = pose.vrm_presets[idx];
-                if w > 0.002 {
-                    apply_expression_binding(&preset_binds[idx], w, &mut self.mesh_morph_weights);
-                }
-            }
-        }
-
-        // Eye look morph targets (used by VRMs whose eye gaze is morph-driven instead of bone-driven)
-        if self.asset.humanoid.left_eye.is_none() && self.asset.humanoid.right_eye.is_none() {
-            for slot in [
-                VrmPresetExpression::LookUp,
-                VrmPresetExpression::LookDown,
-                VrmPresetExpression::LookLeft,
-                VrmPresetExpression::LookRight,
-            ] {
-                let idx = slot as usize;
-                let w = pose.vrm_presets[idx];
-                if w > 0.002 {
-                    apply_expression_binding(&preset_binds[idx], w, &mut self.mesh_morph_weights);
-                }
-            }
-        }
-
-        // Clamp final accumulated morph weights and build compact active lists per primitive
+    fn clamp_and_rebuild_active_morphs(&mut self) {
         for weights in &mut self.mesh_morph_weights {
             for w in weights.iter_mut() {
                 *w = w.clamp(0.0, 1.0);
             }
         }
-
         for (prim_idx, prim) in self.asset.primitives.iter().enumerate() {
             let active = &mut self.primitive_active_morphs[prim_idx];
             active.clear();
-            if prim.morph_target_count == 0 {
+            let Some(mesh_weights) = self.mesh_morph_weights.get(prim.mesh_idx) else {
                 continue;
-            }
-            if let Some(mesh_weights) = self.mesh_morph_weights.get(prim.mesh_idx) {
-                for (t_idx, &w) in mesh_weights
-                    .iter()
-                    .take(prim.morph_target_count)
-                    .enumerate()
-                {
-                    if w > 0.002 {
-                        active.push((t_idx as i32, w));
-                    }
-                }
-                if active.len() > MAX_ACTIVE_MORPHS_PER_DRAW {
-                    active
-                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                    active.truncate(MAX_ACTIVE_MORPHS_PER_DRAW);
-                }
-            }
+            };
+            collect_active_morphs(mesh_weights, prim.morph_target_count, active);
         }
+    }
+}
+
+fn init_mesh_morph_weights(asset: &LoadedVrmAsset) -> Vec<Vec<f32>> {
+    let max_mesh_idx = asset
+        .primitives
+        .iter()
+        .map(|p| p.mesh_idx)
+        .max()
+        .unwrap_or(0);
+    let mut mesh_target_counts = vec![0usize; max_mesh_idx + 1];
+    for prim in &asset.primitives {
+        mesh_target_counts[prim.mesh_idx] =
+            mesh_target_counts[prim.mesh_idx].max(prim.morph_target_count);
+    }
+    mesh_target_counts
+        .into_iter()
+        .map(|cnt| vec![0.0f32; cnt])
+        .collect()
+}
+
+fn collect_active_morphs(
+    mesh_weights: &[f32],
+    morph_target_count: usize,
+    active: &mut Vec<(i32, f32)>,
+) {
+    if morph_target_count == 0 {
+        return;
+    }
+    active.extend(
+        mesh_weights
+            .iter()
+            .take(morph_target_count)
+            .enumerate()
+            .filter(|(_, &w)| w > 0.002)
+            .map(|(idx, &w)| (idx as i32, w)),
+    );
+    if active.len() > MAX_ACTIVE_MORPHS_PER_DRAW {
+        active.sort_by(|a, b| b.1.total_cmp(&a.1));
+        active.truncate(MAX_ACTIVE_MORPHS_PER_DRAW);
     }
 }
 
@@ -338,17 +405,20 @@ fn compute_rest_arm_world_dir(
     lower_opt: Option<usize>,
     fallback: Vec3,
 ) -> Vec3 {
-    if let (Some(u), Some(l)) = (upper_opt, lower_opt) {
-        if let (Some(un), Some(ln)) = (asset.nodes.get(u), asset.nodes.get(l)) {
-            let p_u = un.rest_world_matrix.transform_point3(Vec3::ZERO);
-            let p_l = ln.rest_world_matrix.transform_point3(Vec3::ZERO);
-            let d = p_l - p_u;
-            if d.length_squared() > 1e-5 {
-                return d.normalize();
-            }
-        }
+    let (Some(u), Some(l)) = (upper_opt, lower_opt) else {
+        return fallback;
+    };
+    let (Some(un), Some(ln)) = (asset.nodes.get(u), asset.nodes.get(l)) else {
+        return fallback;
+    };
+    let p_u = un.rest_world_matrix.transform_point3(Vec3::ZERO);
+    let p_l = ln.rest_world_matrix.transform_point3(Vec3::ZERO);
+    let d = p_l - p_u;
+    if d.length_squared() > 1e-5 {
+        d.normalize()
+    } else {
+        fallback
     }
-    fallback
 }
 
 fn apply_expression_binding(
@@ -389,8 +459,7 @@ struct GpuVrmPrimitive {
     morph_tex_width: i32,
 }
 
-struct MtoonShaderProgram {
-    program: glow::Program,
+struct MtoonVertexUniforms {
     u_view_proj: Option<glow::UniformLocation>,
     u_view_mat: Option<glow::UniformLocation>,
     u_node_world: Option<glow::UniformLocation>,
@@ -405,6 +474,9 @@ struct MtoonShaderProgram {
     u_outline_mode: Option<glow::UniformLocation>,
     u_outline_width: Option<glow::UniformLocation>,
     u_viewport_size: Option<glow::UniformLocation>,
+}
+
+struct MtoonMaterialUniforms {
     u_main_tex: Option<glow::UniformLocation>,
     u_shade_tex: Option<glow::UniformLocation>,
     u_matcap_tex: Option<glow::UniformLocation>,
@@ -427,15 +499,39 @@ struct MtoonShaderProgram {
     u_camera_pos: Option<glow::UniformLocation>,
 }
 
+struct MtoonShaderProgram {
+    program: glow::Program,
+    vert: MtoonVertexUniforms,
+    mat: MtoonMaterialUniforms,
+}
+
 impl MtoonShaderProgram {
     unsafe fn compile(gl: &glow::Context) -> Result<Self, String> {
-        let program = compile_gl_program(gl, VS_VRM_SKIN_SRC, FS_MTOON_SRC)?;
+        let program = compile_gl_program(
+            gl,
+            GlShaderSources {
+                vertex: VS_VRM_SKIN_SRC,
+                fragment: FS_MTOON_SRC,
+            },
+        )?;
+        Ok(Self {
+            program,
+            vert: MtoonVertexUniforms::resolve(gl, program),
+            mat: MtoonMaterialUniforms::resolve(gl, program),
+        })
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_program(self.program);
+    }
+}
+
+impl MtoonVertexUniforms {
+    unsafe fn resolve(gl: &glow::Context, program: glow::Program) -> Self {
         let loc = |name: &str| gl.get_uniform_location(program, name);
         let arr_loc =
             |base: &str, zero: &str| gl.get_uniform_location(program, zero).or_else(|| loc(base));
-
-        Ok(Self {
-            program,
+        Self {
             u_view_proj: loc("u_view_proj"),
             u_view_mat: loc("u_view_mat"),
             u_node_world: loc("u_node_world"),
@@ -450,6 +546,14 @@ impl MtoonShaderProgram {
             u_outline_mode: loc("u_outline_mode"),
             u_outline_width: loc("u_outline_width"),
             u_viewport_size: loc("u_viewport_size"),
+        }
+    }
+}
+
+impl MtoonMaterialUniforms {
+    unsafe fn resolve(gl: &glow::Context, program: glow::Program) -> Self {
+        let loc = |name: &str| gl.get_uniform_location(program, name);
+        Self {
             u_main_tex: loc("u_main_tex"),
             u_shade_tex: loc("u_shade_tex"),
             u_matcap_tex: loc("u_matcap_tex"),
@@ -470,11 +574,7 @@ impl MtoonShaderProgram {
             u_outline_lighting_mix: loc("u_outline_lighting_mix"),
             u_light_dir: loc("u_light_dir"),
             u_camera_pos: loc("u_camera_pos"),
-        })
-    }
-
-    unsafe fn destroy(&self, gl: &glow::Context) {
-        gl.delete_program(self.program);
+        }
     }
 }
 
@@ -496,100 +596,22 @@ pub struct GpuVrmAvatar {
 impl GpuVrmAvatar {
     pub unsafe fn upload(gl: &glow::Context, mut asset: LoadedVrmAsset) -> Result<Self, String> {
         let shader = MtoonShaderProgram::compile(gl)?;
-
         gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
 
-        let white_tex = upload_rgba_2d_texture(gl, 1, 1, &[255, 255, 255, 255], false)?;
-        let black_tex = upload_rgba_2d_texture(gl, 1, 1, &[0, 0, 0, 255], false)?;
-        let dummy_morph_array = upload_morph_array_texture(
-            gl,
-            &MorphDeltaArrayCpu {
-                width: 2,
-                height: 1,
-                layers: 1,
-                data: vec![0.0; 8],
-            },
-        )?;
-
-        let mut textures = Vec::with_capacity(asset.textures.len());
-        // Take decoded RGBA byte buffers out of `asset` as we upload them so we don't duplicate
-        // tens of megabytes of uncompressed texture memory in RAM.
-        let cpu_textures = std::mem::take(&mut asset.textures);
-        for tex in cpu_textures {
-            let gl_tex = upload_decoded_texture(gl, &tex)?;
-            textures.push(gl_tex);
-        }
-
-        let mut primitives = Vec::with_capacity(asset.primitives.len());
-        for prim in &mut asset.primitives {
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| format!("Failed to create VRM VAO: {e}"))?;
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| format!("Failed to create VRM VBO: {e}"))?;
-            let ibo = gl
-                .create_buffer()
-                .map_err(|e| format!("Failed to create VRM IBO: {e}"))?;
-
-            gl.bind_vertex_array(Some(vao));
-
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&prim.vertices),
-                glow::STATIC_DRAW,
-            );
-
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            gl.buffer_data_u8_slice(
-                glow::ELEMENT_ARRAY_BUFFER,
-                bytemuck::cast_slice(&prim.indices),
-                glow::STATIC_DRAW,
-            );
-
-            let stride = std::mem::size_of::<VrmVertex>() as i32;
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
-            gl.enable_vertex_attrib_array(2);
-            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 24);
-            gl.enable_vertex_attrib_array(3);
-            gl.vertex_attrib_pointer_i32(3, 4, glow::UNSIGNED_SHORT, stride, 32);
-            gl.enable_vertex_attrib_array(4);
-            gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 40);
-
-            gl.bind_vertex_array(None);
-
-            let index_count = prim.indices.len() as i32;
-            // Free CPU vertex/index arrays once uploaded to VRAM
-            prim.vertices = Vec::new();
-            prim.indices = Vec::new();
-
-            let (morph_tex_array, morph_tex_width) = if let Some(morph_cpu) = prim.morphs.take() {
-                let w = morph_cpu.width as i32;
-                let tex = upload_morph_array_texture(gl, &morph_cpu)?;
-                (Some(tex), w)
-            } else {
-                (None, 0)
-            };
-
-            primitives.push(GpuVrmPrimitive {
-                vao,
-                vbo,
-                ibo,
-                index_count,
-                morph_tex_array,
-                morph_tex_width,
-            });
-        }
-
-        let animator = VrmAvatarCpuAnimator::new(asset);
+        let (white_tex, black_tex, dummy_morph_array) = create_fallback_gpu_textures(gl)?;
+        let textures = std::mem::take(&mut asset.textures)
+            .into_iter()
+            .map(|tex| upload_decoded_texture(gl, &tex))
+            .collect::<Result<Vec<_>, _>>()?;
+        let primitives = asset
+            .primitives
+            .iter_mut()
+            .map(|prim| upload_vrm_primitive(gl, prim))
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
-            animator,
+            animator: VrmAvatarCpuAnimator::new(asset),
             shader,
             textures,
             white_tex,
@@ -605,48 +627,11 @@ impl GpuVrmAvatar {
     pub unsafe fn animate_and_draw(
         &mut self,
         gl: &glow::Context,
-        dt: f32,
         pose: &EvaluatedAvatarPose,
-        viewport_w: u32,
-        viewport_h: u32,
-        camera_zoom: f32,
-        camera_offset_y: f32,
+        frame: AvatarDrawFrame,
     ) {
-        self.animator.animate(dt, pose);
-
-        let aspect = viewport_w.max(1) as f32 / viewport_h.max(1) as f32;
-        let (view, proj, cam_pos) = compute_bust_camera_matrices(
-            &self.animator.asset.framing,
-            aspect,
-            camera_zoom,
-            camera_offset_y,
-        );
-        let view_proj = proj * view;
-        // Soft studio key light from slightly above-front-right
-        let light_dir = Vec3::new(0.28, 0.44, 0.85).normalize();
-
-        let s = &self.shader;
-        gl.use_program(Some(s.program));
-
-        gl.uniform_matrix_4_f32_slice(s.u_view_proj.as_ref(), false, &view_proj.to_cols_array());
-        gl.uniform_matrix_4_f32_slice(s.u_view_mat.as_ref(), false, &view.to_cols_array());
-        gl.uniform_2_f32(
-            s.u_viewport_size.as_ref(),
-            viewport_w as f32,
-            viewport_h as f32,
-        );
-        gl.uniform_3_f32(
-            s.u_light_dir.as_ref(),
-            light_dir.x,
-            light_dir.y,
-            light_dir.z,
-        );
-        gl.uniform_3_f32(s.u_camera_pos.as_ref(), cam_pos.x, cam_pos.y, cam_pos.z);
-
-        gl.uniform_1_i32(s.u_main_tex.as_ref(), 0);
-        gl.uniform_1_i32(s.u_shade_tex.as_ref(), 1);
-        gl.uniform_1_i32(s.u_matcap_tex.as_ref(), 2);
-        gl.uniform_1_i32(s.u_morph_deltas.as_ref(), 3);
+        self.animator.animate(frame.dt, pose);
+        self.upload_frame_uniforms(gl, frame);
 
         gl.enable(glow::DEPTH_TEST);
         gl.depth_func(glow::LEQUAL);
@@ -655,163 +640,201 @@ impl GpuVrmAvatar {
         let draw_count = self.animator.asset.draw_order.len();
         for order_i in 0..draw_count {
             let prim_idx = self.animator.asset.draw_order[order_i];
-            let gpu_prim = &self.primitives[prim_idx];
-            if gpu_prim.index_count <= 0 {
-                continue;
-            }
-            let cpu_prim = &self.animator.asset.primitives[prim_idx];
-            let mat = &self.animator.asset.materials[cpu_prim.material_idx];
+            self.draw_primitive(gl, prim_idx);
+        }
+        gl.bind_vertex_array(None);
+    }
 
-            gl.bind_vertex_array(Some(gpu_prim.vao));
+    unsafe fn upload_frame_uniforms(&self, gl: &glow::Context, frame: AvatarDrawFrame) {
+        let aspect = frame.viewport.width.max(1) as f32 / frame.viewport.height.max(1) as f32;
+        let (view, proj, cam_pos) = compute_bust_camera_matrices(
+            &self.animator.asset.framing,
+            BustCameraParams {
+                aspect,
+                zoom: frame.camera_zoom,
+                offset_y: frame.camera_offset_y,
+            },
+        );
+        let view_proj = proj * view;
+        let light_dir = Vec3::new(0.28, 0.44, 0.85).normalize();
 
-            // Upload node world matrix & skinning palette
-            let node_world = self
+        let s = &self.shader;
+        gl.use_program(Some(s.program));
+        gl.uniform_matrix_4_f32_slice(
+            s.vert.u_view_proj.as_ref(),
+            false,
+            &view_proj.to_cols_array(),
+        );
+        gl.uniform_matrix_4_f32_slice(s.vert.u_view_mat.as_ref(), false, &view.to_cols_array());
+        gl.uniform_2_f32(
+            s.vert.u_viewport_size.as_ref(),
+            frame.viewport.width as f32,
+            frame.viewport.height as f32,
+        );
+        gl.uniform_3_f32(
+            s.mat.u_light_dir.as_ref(),
+            light_dir.x,
+            light_dir.y,
+            light_dir.z,
+        );
+        gl.uniform_3_f32(s.mat.u_camera_pos.as_ref(), cam_pos.x, cam_pos.y, cam_pos.z);
+        gl.uniform_1_i32(s.mat.u_main_tex.as_ref(), 0);
+        gl.uniform_1_i32(s.mat.u_shade_tex.as_ref(), 1);
+        gl.uniform_1_i32(s.mat.u_matcap_tex.as_ref(), 2);
+        gl.uniform_1_i32(s.vert.u_morph_deltas.as_ref(), 3);
+    }
+
+    unsafe fn draw_primitive(&mut self, gl: &glow::Context, prim_idx: usize) {
+        let index_count = self.primitives[prim_idx].index_count;
+        if index_count <= 0 {
+            return;
+        }
+        gl.bind_vertex_array(Some(self.primitives[prim_idx].vao));
+        self.upload_primitive_skin(gl, prim_idx);
+        self.bind_primitive_morphs(gl, prim_idx);
+
+        let mat_idx = self.animator.asset.primitives[prim_idx].material_idx;
+        let mat = &self.animator.asset.materials[mat_idx];
+        self.bind_material_textures_and_uniforms(gl, mat);
+        configure_material_render_state(gl, mat);
+
+        let s = &self.shader;
+        gl.uniform_1_i32(s.vert.u_outline_mode.as_ref(), 0);
+        gl.uniform_1_f32(s.vert.u_outline_width.as_ref(), 0.0);
+        gl.uniform_1_i32(s.mat.u_is_outline_pass.as_ref(), 0);
+        gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_INT, 0);
+
+        self.draw_outline_if_enabled(gl, mat, index_count);
+    }
+
+    unsafe fn upload_primitive_skin(&mut self, gl: &glow::Context, prim_idx: usize) {
+        let cpu_prim = &self.animator.asset.primitives[prim_idx];
+        let s = &self.shader.vert;
+        let node_world = self
+            .animator
+            .world_matrices
+            .get(cpu_prim.node_idx)
+            .copied()
+            .unwrap_or(Mat4::IDENTITY);
+        gl.uniform_matrix_4_f32_slice(s.u_node_world.as_ref(), false, &node_world.to_cols_array());
+
+        if cpu_prim.joint_nodes.is_empty() {
+            gl.uniform_1_i32(s.u_has_skin.as_ref(), 0);
+            return;
+        }
+        gl.uniform_1_i32(s.u_has_skin.as_ref(), 1);
+        self.joint_palette_scratch.clear();
+        for &(j_node, ibm) in &cpu_prim.joint_nodes {
+            let jm = self
                 .animator
                 .world_matrices
-                .get(cpu_prim.node_idx)
+                .get(j_node)
                 .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            gl.uniform_matrix_4_f32_slice(
-                s.u_node_world.as_ref(),
-                false,
-                &node_world.to_cols_array(),
-            );
+                .unwrap_or(Mat4::IDENTITY)
+                * ibm;
+            self.joint_palette_scratch
+                .extend_from_slice(&jm.to_cols_array());
+        }
+        gl.uniform_matrix_4_f32_slice(
+            s.u_joint_matrices.as_ref(),
+            false,
+            &self.joint_palette_scratch,
+        );
+    }
 
-            if !cpu_prim.joint_nodes.is_empty() {
-                gl.uniform_1_i32(s.u_has_skin.as_ref(), 1);
-                self.joint_palette_scratch.clear();
-                for &(j_node, ibm) in &cpu_prim.joint_nodes {
-                    let jm = self
-                        .animator
-                        .world_matrices
-                        .get(j_node)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY)
-                        * ibm;
-                    self.joint_palette_scratch
-                        .extend_from_slice(&jm.to_cols_array());
-                }
-                gl.uniform_matrix_4_f32_slice(
-                    s.u_joint_matrices.as_ref(),
-                    false,
-                    &self.joint_palette_scratch,
-                );
-            } else {
-                gl.uniform_1_i32(s.u_has_skin.as_ref(), 0);
-            }
+    unsafe fn bind_primitive_morphs(&mut self, gl: &glow::Context, prim_idx: usize) {
+        let s = &self.shader.vert;
+        let gpu_prim = &self.primitives[prim_idx];
+        gl.active_texture(glow::TEXTURE3);
+        let Some(morph_tex) = gpu_prim.morph_tex_array else {
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.dummy_morph_array));
+            gl.uniform_1_i32(s.u_has_morphs.as_ref(), 0);
+            gl.uniform_1_i32(s.u_active_morph_count.as_ref(), 0);
+            return;
+        };
 
-            // Upload morph target weights & bind morph texture array on unit 3
-            gl.active_texture(glow::TEXTURE3);
-            if let Some(morph_tex) = gpu_prim.morph_tex_array {
-                let active = &self.animator.primitive_active_morphs[prim_idx];
-                gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(morph_tex));
-                if !active.is_empty() {
-                    let count = active.len().min(MAX_ACTIVE_MORPHS_PER_DRAW);
-                    for (k, &(idx, w)) in active.iter().take(count).enumerate() {
-                        self.morph_indices_scratch[k] = idx;
-                        self.morph_weights_scratch[k] = w;
-                    }
-                    gl.uniform_1_i32(s.u_has_morphs.as_ref(), 1);
-                    gl.uniform_1_i32(s.u_morph_tex_width.as_ref(), gpu_prim.morph_tex_width);
-                    gl.uniform_1_i32(s.u_active_morph_count.as_ref(), count as i32);
-                    gl.uniform_1_i32_slice(
-                        s.u_active_morph_indices.as_ref(),
-                        &self.morph_indices_scratch[..count],
-                    );
-                    gl.uniform_1_f32_slice(
-                        s.u_active_morph_weights.as_ref(),
-                        &self.morph_weights_scratch[..count],
-                    );
-                } else {
-                    gl.uniform_1_i32(s.u_has_morphs.as_ref(), 0);
-                    gl.uniform_1_i32(s.u_active_morph_count.as_ref(), 0);
-                }
-            } else {
-                gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.dummy_morph_array));
-                gl.uniform_1_i32(s.u_has_morphs.as_ref(), 0);
-                gl.uniform_1_i32(s.u_active_morph_count.as_ref(), 0);
-            }
-
-            // Bind MToon material textures
-            let main_gl_tex = mat
-                .main_tex
-                .and_then(|i| self.textures.get(i).copied())
-                .unwrap_or(self.white_tex);
-            let shade_gl_tex = mat
-                .shade_tex
-                .or(mat.main_tex)
-                .and_then(|i| self.textures.get(i).copied())
-                .unwrap_or(main_gl_tex);
-            let matcap_gl_tex = mat
-                .matcap_tex
-                .and_then(|i| self.textures.get(i).copied())
-                .unwrap_or(self.black_tex);
-
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(main_gl_tex));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(shade_gl_tex));
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, Some(matcap_gl_tex));
-
-            gl.uniform_4_f32_slice(s.u_base_color.as_ref(), &mat.base_color);
-            gl.uniform_3_f32_slice(s.u_shade_color.as_ref(), &mat.shade_color);
-            gl.uniform_4_f32_slice(s.u_uv_transform.as_ref(), &mat.uv_transform);
-            gl.uniform_1_f32(s.u_shading_shift.as_ref(), mat.shading_shift);
-            gl.uniform_1_f32(s.u_shading_toony.as_ref(), mat.shading_toony);
-            gl.uniform_3_f32_slice(s.u_rim_color.as_ref(), &mat.rim_color);
-            gl.uniform_1_f32(s.u_rim_fresnel_power.as_ref(), mat.rim_fresnel_power);
-            gl.uniform_1_f32(s.u_rim_lift.as_ref(), mat.rim_lift);
-            gl.uniform_3_f32_slice(s.u_matcap_factor.as_ref(), &mat.matcap_factor);
-            gl.uniform_1_i32(s.u_has_matcap.as_ref(), i32::from(mat.matcap_tex.is_some()));
-            gl.uniform_1_i32(s.u_alpha_mode.as_ref(), mat.alpha_mode as i32);
-            gl.uniform_1_f32(s.u_alpha_cutoff.as_ref(), mat.alpha_cutoff);
-
-            // Render state per alpha mode
-            if mat.alpha_mode == AlphaModeKind::Blend {
-                gl.enable(glow::BLEND);
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                );
-                gl.depth_mask(mat.z_write);
-            } else {
-                gl.disable(glow::BLEND);
-                gl.depth_mask(true);
-            }
-
-            if mat.double_sided {
-                gl.disable(glow::CULL_FACE);
-            } else {
-                gl.enable(glow::CULL_FACE);
-                gl.cull_face(glow::BACK);
-            }
-
-            // Pass 1: Primary MToon cel-shaded surface
-            gl.uniform_1_i32(s.u_outline_mode.as_ref(), 0);
-            gl.uniform_1_f32(s.u_outline_width.as_ref(), 0.0);
-            gl.uniform_1_i32(s.u_is_outline_pass.as_ref(), 0);
-            gl.draw_elements(glow::TRIANGLES, gpu_prim.index_count, glow::UNSIGNED_INT, 0);
-
-            // Pass 2: Inverted-hull anime outline (front-face culled)
-            if mat.outline_mode != OutlineModeKind::None
-                && mat.outline_width > 1e-5
-                && mat.outline_color[3] > 0.01
-            {
-                gl.enable(glow::CULL_FACE);
-                gl.cull_face(glow::FRONT);
-                gl.uniform_1_i32(s.u_outline_mode.as_ref(), mat.outline_mode as i32);
-                gl.uniform_1_f32(s.u_outline_width.as_ref(), mat.outline_width);
-                gl.uniform_1_i32(s.u_is_outline_pass.as_ref(), 1);
-                gl.uniform_4_f32_slice(s.u_outline_color.as_ref(), &mat.outline_color);
-                gl.uniform_1_f32(s.u_outline_lighting_mix.as_ref(), mat.outline_lighting_mix);
-                gl.draw_elements(glow::TRIANGLES, gpu_prim.index_count, glow::UNSIGNED_INT, 0);
-            }
+        gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(morph_tex));
+        let active = &self.animator.primitive_active_morphs[prim_idx];
+        if active.is_empty() {
+            gl.uniform_1_i32(s.u_has_morphs.as_ref(), 0);
+            gl.uniform_1_i32(s.u_active_morph_count.as_ref(), 0);
+            return;
         }
 
-        gl.bind_vertex_array(None);
+        let count = active.len().min(MAX_ACTIVE_MORPHS_PER_DRAW);
+        for (k, &(idx, w)) in active.iter().take(count).enumerate() {
+            self.morph_indices_scratch[k] = idx;
+            self.morph_weights_scratch[k] = w;
+        }
+        gl.uniform_1_i32(s.u_has_morphs.as_ref(), 1);
+        gl.uniform_1_i32(s.u_morph_tex_width.as_ref(), gpu_prim.morph_tex_width);
+        gl.uniform_1_i32(s.u_active_morph_count.as_ref(), count as i32);
+        gl.uniform_1_i32_slice(
+            s.u_active_morph_indices.as_ref(),
+            &self.morph_indices_scratch[..count],
+        );
+        gl.uniform_1_f32_slice(
+            s.u_active_morph_weights.as_ref(),
+            &self.morph_weights_scratch[..count],
+        );
+    }
+
+    unsafe fn bind_material_textures_and_uniforms(
+        &self,
+        gl: &glow::Context,
+        mat: &MtoonMaterialDef,
+    ) {
+        self.bind_material_textures(gl, mat);
+        upload_material_uniforms(gl, &self.shader.mat, mat);
+    }
+
+    unsafe fn bind_material_textures(&self, gl: &glow::Context, mat: &MtoonMaterialDef) {
+        let main_gl_tex = mat
+            .main_tex
+            .and_then(|i| self.textures.get(i).copied())
+            .unwrap_or(self.white_tex);
+        let shade_gl_tex = mat
+            .shade_tex
+            .or(mat.main_tex)
+            .and_then(|i| self.textures.get(i).copied())
+            .unwrap_or(main_gl_tex);
+        let matcap_gl_tex = mat
+            .matcap_tex
+            .and_then(|i| self.textures.get(i).copied())
+            .unwrap_or(self.black_tex);
+
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(main_gl_tex));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(shade_gl_tex));
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(matcap_gl_tex));
+    }
+
+    unsafe fn draw_outline_if_enabled(
+        &self,
+        gl: &glow::Context,
+        mat: &MtoonMaterialDef,
+        index_count: i32,
+    ) {
+        if mat.outline_mode == OutlineModeKind::None
+            || mat.outline_width <= 1e-5
+            || mat.outline_color[3] <= 0.01
+        {
+            return;
+        }
+        let s = &self.shader;
+        gl.enable(glow::CULL_FACE);
+        gl.cull_face(glow::FRONT);
+        gl.uniform_1_i32(s.vert.u_outline_mode.as_ref(), mat.outline_mode as i32);
+        gl.uniform_1_f32(s.vert.u_outline_width.as_ref(), mat.outline_width);
+        gl.uniform_1_i32(s.mat.u_is_outline_pass.as_ref(), 1);
+        gl.uniform_4_f32_slice(s.mat.u_outline_color.as_ref(), &mat.outline_color);
+        gl.uniform_1_f32(
+            s.mat.u_outline_lighting_mix.as_ref(),
+            mat.outline_lighting_mix,
+        );
+        gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_INT, 0);
     }
 
     pub unsafe fn destroy(&mut self, gl: &glow::Context) {
@@ -833,33 +856,178 @@ impl GpuVrmAvatar {
     }
 }
 
+unsafe fn upload_material_uniforms(
+    gl: &glow::Context,
+    m: &MtoonMaterialUniforms,
+    mat: &MtoonMaterialDef,
+) {
+    gl.uniform_4_f32_slice(m.u_base_color.as_ref(), &mat.base_color);
+    gl.uniform_3_f32_slice(m.u_shade_color.as_ref(), &mat.shade_color);
+    gl.uniform_4_f32_slice(m.u_uv_transform.as_ref(), &mat.uv_transform);
+    gl.uniform_1_f32(m.u_shading_shift.as_ref(), mat.shading_shift);
+    gl.uniform_1_f32(m.u_shading_toony.as_ref(), mat.shading_toony);
+    gl.uniform_3_f32_slice(m.u_rim_color.as_ref(), &mat.rim_color);
+    gl.uniform_1_f32(m.u_rim_fresnel_power.as_ref(), mat.rim_fresnel_power);
+    gl.uniform_1_f32(m.u_rim_lift.as_ref(), mat.rim_lift);
+    gl.uniform_3_f32_slice(m.u_matcap_factor.as_ref(), &mat.matcap_factor);
+    gl.uniform_1_i32(m.u_has_matcap.as_ref(), i32::from(mat.matcap_tex.is_some()));
+    gl.uniform_1_i32(m.u_alpha_mode.as_ref(), mat.alpha_mode as i32);
+    gl.uniform_1_f32(m.u_alpha_cutoff.as_ref(), mat.alpha_cutoff);
+}
+
+unsafe fn create_fallback_gpu_textures(
+    gl: &glow::Context,
+) -> Result<(glow::Texture, glow::Texture, glow::Texture), String> {
+    let white = DecodedRgbaTexture {
+        width: 1,
+        height: 1,
+        rgba: vec![255, 255, 255, 255],
+    };
+    let black = DecodedRgbaTexture {
+        width: 1,
+        height: 1,
+        rgba: vec![0, 0, 0, 255],
+    };
+    let white_tex = upload_rgba_2d_texture(gl, &white, false)?;
+    let black_tex = upload_rgba_2d_texture(gl, &black, false)?;
+    let dummy_morph = upload_morph_array_texture(gl, &dummy_morph_cpu())?;
+    Ok((white_tex, black_tex, dummy_morph))
+}
+
+fn dummy_morph_cpu() -> MorphDeltaArrayCpu {
+    MorphDeltaArrayCpu {
+        width: 2,
+        height: 1,
+        layers: 1,
+        data: vec![0.0; 8],
+    }
+}
+
+unsafe fn upload_primitive_buffers(
+    gl: &glow::Context,
+    prim: &VrmPrimitiveCpu,
+) -> Result<(glow::VertexArray, glow::Buffer, glow::Buffer), String> {
+    let vao = gl
+        .create_vertex_array()
+        .map_err(|e| format!("Failed to create VRM VAO: {e}"))?;
+    let vbo = gl
+        .create_buffer()
+        .map_err(|e| format!("Failed to create VRM VBO: {e}"))?;
+    let ibo = gl
+        .create_buffer()
+        .map_err(|e| format!("Failed to create VRM IBO: {e}"))?;
+
+    gl.bind_vertex_array(Some(vao));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+    gl.buffer_data_u8_slice(
+        glow::ARRAY_BUFFER,
+        bytemuck::cast_slice(&prim.vertices),
+        glow::STATIC_DRAW,
+    );
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
+    gl.buffer_data_u8_slice(
+        glow::ELEMENT_ARRAY_BUFFER,
+        bytemuck::cast_slice(&prim.indices),
+        glow::STATIC_DRAW,
+    );
+    configure_vrm_vertex_attribs(gl);
+    gl.bind_vertex_array(None);
+    Ok((vao, vbo, ibo))
+}
+
+unsafe fn upload_vrm_primitive(
+    gl: &glow::Context,
+    prim: &mut VrmPrimitiveCpu,
+) -> Result<GpuVrmPrimitive, String> {
+    let (vao, vbo, ibo) = upload_primitive_buffers(gl, prim)?;
+    let index_count = prim.indices.len() as i32;
+    prim.vertices = Vec::new();
+    prim.indices = Vec::new();
+
+    let (morph_tex_array, morph_tex_width) = match prim.morphs.take() {
+        Some(morph_cpu) => (
+            Some(upload_morph_array_texture(gl, &morph_cpu)?),
+            morph_cpu.width as i32,
+        ),
+        None => (None, 0),
+    };
+
+    Ok(GpuVrmPrimitive {
+        vao,
+        vbo,
+        ibo,
+        index_count,
+        morph_tex_array,
+        morph_tex_width,
+    })
+}
+
+unsafe fn configure_vrm_vertex_attribs(gl: &glow::Context) {
+    let stride = std::mem::size_of::<VrmVertex>() as i32;
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+    gl.enable_vertex_attrib_array(1);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 24);
+    gl.enable_vertex_attrib_array(3);
+    gl.vertex_attrib_pointer_i32(3, 4, glow::UNSIGNED_SHORT, stride, 32);
+    gl.enable_vertex_attrib_array(4);
+    gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 40);
+}
+
+unsafe fn configure_material_render_state(gl: &glow::Context, mat: &MtoonMaterialDef) {
+    if mat.alpha_mode == AlphaModeKind::Blend {
+        gl.enable(glow::BLEND);
+        gl.blend_func_separate(
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+        );
+        gl.depth_mask(mat.z_write);
+    } else {
+        gl.disable(glow::BLEND);
+        gl.depth_mask(true);
+    }
+    if mat.double_sided {
+        gl.disable(glow::CULL_FACE);
+    } else {
+        gl.enable(glow::CULL_FACE);
+        gl.cull_face(glow::BACK);
+    }
+}
+
+unsafe fn compile_shader_stage(
+    gl: &glow::Context,
+    stage: ShaderStage,
+    src: &str,
+) -> Result<glow::Shader, String> {
+    let shader = gl
+        .create_shader(stage.gl_enum())
+        .map_err(|e| format!("Failed to create {} shader: {e}", stage.label()))?;
+    gl.shader_source(shader, src);
+    gl.compile_shader(shader);
+    if !gl.get_shader_compile_status(shader) {
+        let log = gl.get_shader_info_log(shader);
+        gl.delete_shader(shader);
+        return Err(format!("{} shader compile error: {log}", stage.label()));
+    }
+    Ok(shader)
+}
+
 pub(crate) unsafe fn compile_gl_program(
     gl: &glow::Context,
-    vs_src: &str,
-    fs_src: &str,
+    sources: GlShaderSources,
 ) -> Result<glow::Program, String> {
-    let vs = gl
-        .create_shader(glow::VERTEX_SHADER)
-        .map_err(|e| format!("Failed to create vertex shader: {e}"))?;
-    gl.shader_source(vs, vs_src);
-    gl.compile_shader(vs);
-    if !gl.get_shader_compile_status(vs) {
-        let log = gl.get_shader_info_log(vs);
-        gl.delete_shader(vs);
-        return Err(format!("Vertex shader compile error: {log}"));
-    }
-
-    let fs = gl
-        .create_shader(glow::FRAGMENT_SHADER)
-        .map_err(|e| format!("Failed to create fragment shader: {e}"))?;
-    gl.shader_source(fs, fs_src);
-    gl.compile_shader(fs);
-    if !gl.get_shader_compile_status(fs) {
-        let log = gl.get_shader_info_log(fs);
-        gl.delete_shader(vs);
-        gl.delete_shader(fs);
-        return Err(format!("Fragment shader compile error: {log}"));
-    }
+    let vs = compile_shader_stage(gl, ShaderStage::Vertex, sources.vertex)?;
+    let fs = match compile_shader_stage(gl, ShaderStage::Fragment, sources.fragment) {
+        Ok(fs) => fs,
+        Err(e) => {
+            gl.delete_shader(vs);
+            return Err(e);
+        }
+    };
 
     let prog = gl
         .create_program()
@@ -884,14 +1052,12 @@ pub(crate) unsafe fn upload_decoded_texture(
     gl: &glow::Context,
     tex: &DecodedRgbaTexture,
 ) -> Result<glow::Texture, String> {
-    upload_rgba_2d_texture(gl, tex.width, tex.height, &tex.rgba, true)
+    upload_rgba_2d_texture(gl, tex, true)
 }
 
 pub(crate) unsafe fn upload_rgba_2d_texture(
     gl: &glow::Context,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
+    tex: &DecodedRgbaTexture,
     mipmaps: bool,
 ) -> Result<glow::Texture, String> {
     let gl_tex = gl
@@ -902,29 +1068,22 @@ pub(crate) unsafe fn upload_rgba_2d_texture(
         glow::TEXTURE_2D,
         0,
         glow::RGBA8 as i32,
-        width as i32,
-        height as i32,
+        tex.width as i32,
+        tex.height as i32,
         0,
         glow::RGBA,
         glow::UNSIGNED_BYTE,
-        Some(rgba),
+        Some(&tex.rgba),
     );
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
-    if mipmaps && width > 1 && height > 1 {
+    let min_filter = if mipmaps && tex.width > 1 && tex.height > 1 {
         gl.generate_mipmap(glow::TEXTURE_2D);
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            glow::LINEAR_MIPMAP_LINEAR as i32,
-        );
+        glow::LINEAR_MIPMAP_LINEAR as i32
     } else {
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            glow::LINEAR as i32,
-        );
-    }
+        glow::LINEAR as i32
+    };
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_filter);
     gl.tex_parameter_i32(
         glow::TEXTURE_2D,
         glow::TEXTURE_MAG_FILTER,
@@ -942,26 +1101,14 @@ unsafe fn upload_morph_array_texture(
         .create_texture()
         .map_err(|e| format!("Failed to create morph 2D array texture: {e}"))?;
     gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(tex));
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D_ARRAY,
-        glow::TEXTURE_MIN_FILTER,
-        glow::NEAREST as i32,
-    );
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D_ARRAY,
-        glow::TEXTURE_MAG_FILTER,
-        glow::NEAREST as i32,
-    );
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D_ARRAY,
-        glow::TEXTURE_WRAP_S,
-        glow::CLAMP_TO_EDGE as i32,
-    );
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D_ARRAY,
-        glow::TEXTURE_WRAP_T,
-        glow::CLAMP_TO_EDGE as i32,
-    );
+    for (param, val) in [
+        (glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32),
+        (glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32),
+        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
+        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
+    ] {
+        gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, param, val);
+    }
     gl.tex_image_3d(
         glow::TEXTURE_2D_ARRAY,
         0,
@@ -990,8 +1137,10 @@ mod tests {
         let asset = load_vrm_from_bytes(&glb).expect("load synthetic vrm");
         let mut animator = VrmAvatarCpuAnimator::new(asset);
 
-        let mut pose = EvaluatedAvatarPose::default();
-        pose.head_rot = Quat::from_rotation_y(0.35);
+        let mut pose = EvaluatedAvatarPose {
+            head_rot: Quat::from_rotation_y(0.35),
+            ..EvaluatedAvatarPose::default()
+        };
         pose.vrm_presets[VrmPresetExpression::Aa as usize] = 0.80;
 
         animator.animate(1.0 / 60.0, &pose);

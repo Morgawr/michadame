@@ -19,39 +19,78 @@ const MIN_WEBCAM_SCALE_DIM: u32 = 64;
 static WEBCAM_TARGET_WIDTH: AtomicU32 = AtomicU32::new(DEFAULT_WEBCAM_MAX_WIDTH);
 static WEBCAM_TARGET_HEIGHT: AtomicU32 = AtomicU32::new(DEFAULT_WEBCAM_MAX_HEIGHT);
 
-pub fn set_webcam_target_dimensions(width: u32, height: u32) {
-    let qw = width
-        .div_ceil(32)
-        .saturating_mul(32)
-        .clamp(MIN_WEBCAM_SCALE_DIM, DEFAULT_WEBCAM_MAX_WIDTH);
-    let qh = height
-        .div_ceil(32)
-        .saturating_mul(32)
-        .clamp(MIN_WEBCAM_SCALE_DIM, DEFAULT_WEBCAM_MAX_HEIGHT);
-    WEBCAM_TARGET_WIDTH.store(qw, Ordering::Relaxed);
-    WEBCAM_TARGET_HEIGHT.store(qh, Ordering::Relaxed);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebcamDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WebcamDimensions {
+    fn quantize_target(self) -> Self {
+        let width = self
+            .width
+            .div_ceil(32)
+            .saturating_mul(32)
+            .clamp(MIN_WEBCAM_SCALE_DIM, DEFAULT_WEBCAM_MAX_WIDTH);
+        let height = self
+            .height
+            .div_ceil(32)
+            .saturating_mul(32)
+            .clamp(MIN_WEBCAM_SCALE_DIM, DEFAULT_WEBCAM_MAX_HEIGHT);
+        Self { width, height }
+    }
+}
+
+pub fn set_webcam_target_dimensions(dims: WebcamDimensions) {
+    let quantized = dims.quantize_target();
+    WEBCAM_TARGET_WIDTH.store(quantized.width, Ordering::Relaxed);
+    WEBCAM_TARGET_HEIGHT.store(quantized.height, Ordering::Relaxed);
+}
+
+fn current_webcam_target_dimensions() -> WebcamDimensions {
+    WebcamDimensions {
+        width: WEBCAM_TARGET_WIDTH.load(Ordering::Relaxed),
+        height: WEBCAM_TARGET_HEIGHT.load(Ordering::Relaxed),
+    }
 }
 
 pub(crate) fn compute_bounded_pip_dimensions(
-    src_w: u32,
-    src_h: u32,
-    max_w: u32,
-    max_h: u32,
-) -> (u32, u32) {
-    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
-        return (src_w, src_h);
+    src: WebcamDimensions,
+    max: WebcamDimensions,
+) -> WebcamDimensions {
+    if src.width == 0 || src.height == 0 || max.width == 0 || max.height == 0 {
+        return src;
     }
-    if src_w <= max_w && src_h <= max_h {
-        return (src_w, src_h);
+    if src.width <= max.width && src.height <= max.height {
+        return src;
     }
-    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
-    let out_w = (((src_w as f64 * scale).round() as u32) & !1)
+    let scale = (max.width as f64 / src.width as f64).min(max.height as f64 / src.height as f64);
+    let width = (((src.width as f64 * scale).round() as u32) & !1)
         .max(2)
-        .min(src_w);
-    let out_h = (((src_h as f64 * scale).round() as u32) & !1)
+        .min(src.width);
+    let height = (((src.height as f64 * scale).round() as u32) & !1)
         .max(2)
-        .min(src_h);
-    (out_w, out_h)
+        .min(src.height);
+    WebcamDimensions { width, height }
+}
+
+pub struct WebcamStreamConfig {
+    pub device: String,
+    pub format: VideoFormat,
+    pub resolution: (u32, u32),
+    pub framerate: u32,
+}
+
+pub struct WebcamFrameChannels {
+    pub sender: crossbeam_channel::Sender<Arc<WebcamFrame>>,
+    pub drop_rx: crossbeam_channel::Receiver<Arc<WebcamFrame>>,
+}
+
+pub struct WebcamStreamParams {
+    pub config: WebcamStreamConfig,
+    pub channels: WebcamFrameChannels,
+    pub request_repaint: Arc<dyn Fn() + Send + Sync>,
+    pub prev_thread: Option<thread::JoinHandle<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,31 +180,36 @@ fn setup_webcam_ffmpeg_options(
     crate::video::decoder::setup_v4l2_ffmpeg_options(format, resolution, framerate, false).1
 }
 
-fn open_webcam_input(
-    device: &str,
-    options: ffmpeg_next::Dictionary<'_>,
+fn alloc_interruptible_context(
     interrupt_state: &mut WebcamInterruptState,
-) -> Result<ffmpeg_next::format::context::Input> {
-    use ffmpeg_next::sys::{
-        av_find_input_format, avformat_alloc_context, avformat_close_input, avformat_open_input,
-        AVIOInterruptCB,
-    };
-
-    let device_c = CString::new(device).context("Webcam device path contains a NUL byte")?;
+) -> Result<*mut ffmpeg_next::sys::AVFormatContext> {
+    use ffmpeg_next::sys::{avformat_alloc_context, AVIOInterruptCB};
 
     unsafe {
-        let mut context = avformat_alloc_context();
+        let context = avformat_alloc_context();
         if context.is_null() {
             return Err(anyhow!(
                 "FFmpeg could not allocate input context for webcam"
             ));
         }
-
         (*context).interrupt_callback = AVIOInterruptCB {
             callback: Some(webcam_interrupt_callback),
             opaque: interrupt_state as *mut WebcamInterruptState as *mut c_void,
         };
+        Ok(context)
+    }
+}
 
+fn open_webcam_input(
+    device: &str,
+    options: ffmpeg_next::Dictionary<'_>,
+    interrupt_state: &mut WebcamInterruptState,
+) -> Result<ffmpeg_next::format::context::Input> {
+    use ffmpeg_next::sys::{av_find_input_format, avformat_close_input, avformat_open_input};
+
+    let device_c = CString::new(device).context("Webcam device path contains a NUL byte")?;
+    unsafe {
+        let mut context = alloc_interruptible_context(interrupt_state)?;
         let input_fmt = av_find_input_format(c"v4l2".as_ptr());
         let mut options_ptr = options.disown();
         let open_result =
@@ -208,52 +252,54 @@ pub(crate) fn send_latest_webcam_frame(
     }
 }
 
-pub fn start_webcam_stream(
-    device: &str,
-    format: VideoFormat,
-    resolution: (u32, u32),
-    framerate: u32,
-    frame_sender: crossbeam_channel::Sender<Arc<WebcamFrame>>,
-    frame_drop_rx: crossbeam_channel::Receiver<Arc<WebcamFrame>>,
+struct WebcamWorkerContext {
+    config: WebcamStreamConfig,
+    channels: WebcamFrameChannels,
     request_repaint: Arc<dyn Fn() + Send + Sync>,
-    prev_thread: Option<thread::JoinHandle<()>>,
-) -> Result<WebcamStreamHandle> {
-    let stop_requested = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop_requested);
-    let device_str = device.to_string();
-    let device_clone = device_str.clone();
+    stop_requested: Arc<AtomicBool>,
+}
 
-    let format_fourcc = format.fourcc.clone();
-    let thread_handle = thread::Builder::new()
+fn spawn_webcam_worker_thread(
+    worker_ctx: WebcamWorkerContext,
+    prev_thread: Option<thread::JoinHandle<()>>,
+) -> Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
         .name("webcam-capture".to_string())
         .spawn(move || {
             if let Some(prev) = prev_thread {
                 let _ = prev.join();
             }
-            if stop_clone.load(Ordering::Relaxed) {
+            if worker_ctx.stop_requested.load(Ordering::Relaxed) {
                 return;
             }
-            if let Err(e) = run_webcam_worker(
-                &device_clone,
-                &format,
-                resolution,
-                framerate,
-                &frame_sender,
-                &frame_drop_rx,
-                &request_repaint,
-                &stop_clone,
-            ) {
+            if let Err(e) = run_webcam_worker(&worker_ctx) {
                 tracing::error!(
                     "Webcam capture worker for {} exited with error: {:#}",
-                    device_clone,
+                    worker_ctx.config.device,
                     e
                 );
             }
         })
-        .context("Failed to spawn webcam capture thread")?;
+        .context("Failed to spawn webcam capture thread")
+}
+
+pub fn start_webcam_stream(params: WebcamStreamParams) -> Result<WebcamStreamHandle> {
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let device = params.config.device.clone();
+    let format_fourcc = params.config.format.fourcc.clone();
+    let resolution = params.config.resolution;
+    let framerate = params.config.framerate;
+
+    let worker_ctx = WebcamWorkerContext {
+        config: params.config,
+        channels: params.channels,
+        request_repaint: params.request_repaint,
+        stop_requested: Arc::clone(&stop_requested),
+    };
+    let thread_handle = spawn_webcam_worker_thread(worker_ctx, params.prev_thread)?;
 
     Ok(WebcamStreamHandle {
-        device: device_str,
+        device,
         format_fourcc,
         resolution,
         framerate,
@@ -262,32 +308,23 @@ pub fn start_webcam_stream(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_webcam_worker(
-    device: &str,
-    format: &VideoFormat,
-    resolution: (u32, u32),
-    framerate: u32,
-    frame_sender: &crossbeam_channel::Sender<Arc<WebcamFrame>>,
-    frame_drop_rx: &crossbeam_channel::Receiver<Arc<WebcamFrame>>,
-    request_repaint: &Arc<dyn Fn() + Send + Sync>,
-    stop_requested: &Arc<AtomicBool>,
-) -> Result<()> {
-    ffmpeg_next::init().context("Failed to initialize FFmpeg")?;
-
-    let mut interrupt_state = Box::new(WebcamInterruptState::new(Arc::clone(stop_requested)));
+fn open_webcam_with_retries(
+    config: &WebcamStreamConfig,
+    stop_requested: &AtomicBool,
+    interrupt_state: &mut WebcamInterruptState,
+) -> Result<Option<ffmpeg_next::format::context::Input>> {
     let mut open_attempt = 1;
-
-    let mut ictx = loop {
+    loop {
         if stop_requested.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(None);
         }
         interrupt_state.mark_progress();
-        let options = setup_webcam_ffmpeg_options(format, resolution, framerate);
+        let options =
+            setup_webcam_ffmpeg_options(&config.format, config.resolution, config.framerate);
 
-        match open_webcam_input(device, options, &mut interrupt_state) {
-            Ok(input) => break input,
-            Err(_) if stop_requested.load(Ordering::Relaxed) => return Ok(()),
+        match open_webcam_input(&config.device, options, interrupt_state) {
+            Ok(input) => return Ok(Some(input)),
+            Err(_) if stop_requested.load(Ordering::Relaxed) => return Ok(None),
             Err(e) if open_attempt < WEBCAM_OPEN_ATTEMPTS => {
                 tracing::warn!(
                     "Webcam open attempt {} failed: {}; retrying...",
@@ -299,8 +336,12 @@ fn run_webcam_worker(
             }
             Err(e) => return Err(e).context("Failed to open webcam after retries"),
         }
-    };
+    }
+}
 
+fn create_webcam_decoder(
+    ictx: &ffmpeg_next::format::context::Input,
+) -> Result<(usize, ffmpeg_next::decoder::Video)> {
     let input_stream = ictx
         .streams()
         .best(ffmpeg_next::media::Type::Video)
@@ -317,116 +358,161 @@ fn run_webcam_worker(
     unsafe {
         (*codec_ctx.as_mut_ptr()).flags |= ffmpeg_next::sys::AV_CODEC_FLAG_LOW_DELAY as libc::c_int;
     }
-    let mut decoder = codec_ctx
+    let decoder = codec_ctx
         .decoder()
         .video()
         .context("Failed to create webcam video decoder")?;
+    Ok((video_stream_index, decoder))
+}
 
-    let mut scaler: Option<ffmpeg_next::software::scaling::context::Context> = None;
-    let mut decoded_frame = ffmpeg_next::frame::Video::empty();
-    let mut rgba_frame = ffmpeg_next::frame::Video::empty();
+enum PacketReadOutcome {
+    Packet(ffmpeg_next::Packet),
+    Retry,
+    Stop,
+}
 
-    while !stop_requested.load(Ordering::Relaxed) {
-        interrupt_state.mark_progress();
-        let mut packet = ffmpeg_next::Packet::empty();
-        match packet.read(&mut ictx) {
-            Ok(()) => {}
-            Err(ffmpeg_next::Error::Eof) => break,
-            Err(_) if stop_requested.load(Ordering::Relaxed) => break,
-            Err(ffmpeg_next::Error::Other { errno }) if errno == libc::EAGAIN => {
-                thread::sleep(Duration::from_millis(2));
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!("Webcam packet read error: {}", e);
-                break;
-            }
+fn read_next_webcam_packet(
+    ictx: &mut ffmpeg_next::format::context::Input,
+    stop_requested: &AtomicBool,
+) -> PacketReadOutcome {
+    let mut packet = ffmpeg_next::Packet::empty();
+    match packet.read(ictx) {
+        Ok(()) => PacketReadOutcome::Packet(packet),
+        Err(ffmpeg_next::Error::Eof) => PacketReadOutcome::Stop,
+        Err(_) if stop_requested.load(Ordering::Relaxed) => PacketReadOutcome::Stop,
+        Err(ffmpeg_next::Error::Other { errno }) if errno == libc::EAGAIN => {
+            thread::sleep(Duration::from_millis(2));
+            PacketReadOutcome::Retry
         }
-
-        if crate::video::decoder::should_skip_v4l2_packet(&packet, video_stream_index) {
-            continue;
+        Err(e) => {
+            tracing::warn!("Webcam packet read error: {}", e);
+            PacketReadOutcome::Stop
         }
+    }
+}
 
-        if decoder.send_packet(&packet).is_ok() {
-            while decoder.receive_frame(&mut decoded_frame).is_ok() {
-                if stop_requested.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
+fn copy_rgba_plane_tight(rgba_frame: &ffmpeg_next::frame::Video) -> Option<Vec<u8>> {
+    let width = rgba_frame.width() as usize;
+    let height = rgba_frame.height() as usize;
+    let stride = rgba_frame.stride(0);
+    let row_bytes = width * 4;
+    let total_bytes = row_bytes * height;
+    let plane_data = rgba_frame.data(0);
 
-                if decoded_frame.width() == 0
-                    || decoded_frame.height() == 0
-                    || decoded_frame.format() == ffmpeg_next::format::Pixel::None
-                {
-                    continue;
-                }
+    let mut tight_rgba = checkout_frame_buffer(total_bytes);
+    if stride == row_bytes {
+        tight_rgba.copy_from_slice(plane_data.get(..total_bytes)?);
+        return Some(tight_rgba);
+    }
+    for y in 0..height {
+        let start = y * stride;
+        let row = plane_data.get(start..start + row_bytes)?;
+        let dst_start = y * row_bytes;
+        tight_rgba[dst_start..dst_start + row_bytes].copy_from_slice(row);
+    }
+    Some(tight_rgba)
+}
 
-                let (dst_w, dst_h) = compute_bounded_pip_dimensions(
-                    decoded_frame.width(),
-                    decoded_frame.height(),
-                    WEBCAM_TARGET_WIDTH.load(Ordering::Relaxed),
-                    WEBCAM_TARGET_HEIGHT.load(Ordering::Relaxed),
-                );
-                if scale_webcam_frame_to_rgba(
-                    &decoded_frame,
-                    dst_w,
-                    dst_h,
-                    &mut scaler,
-                    &mut rgba_frame,
-                ) {
-                    let w = rgba_frame.width();
-                    let h = rgba_frame.height();
-                    let stride = rgba_frame.stride(0);
-                    let row_bytes = (w * 4) as usize;
-                    let total_bytes = row_bytes * h as usize;
-                    let plane_data = rgba_frame.data(0);
+struct WebcamFramePipeline {
+    scaler: Option<ffmpeg_next::software::scaling::context::Context>,
+    decoded_frame: ffmpeg_next::frame::Video,
+    rgba_frame: ffmpeg_next::frame::Video,
+}
 
-                    let mut tight_rgba = checkout_frame_buffer(total_bytes);
-                    if stride == row_bytes {
-                        let Some(src) = plane_data.get(..total_bytes) else {
-                            continue;
-                        };
-                        tight_rgba.copy_from_slice(src);
-                    } else {
-                        let mut copy_ok = true;
-                        for y in 0..h as usize {
-                            let start = y * stride;
-                            let end = start + row_bytes;
-                            if let Some(row) = plane_data.get(start..end) {
-                                let dst_start = y * row_bytes;
-                                tight_rgba[dst_start..dst_start + row_bytes].copy_from_slice(row);
-                            } else {
-                                copy_ok = false;
-                                break;
-                            }
-                        }
-                        if !copy_ok {
-                            continue;
-                        }
-                    }
-
-                    let frame = Arc::new(WebcamFrame {
-                        width: w,
-                        height: h,
-                        rgba: tight_rgba,
-                    });
-
-                    // Drain stale queued frame if full so UI always displays the newest frame
-                    if !send_latest_webcam_frame(frame_sender, frame_drop_rx, frame) {
-                        return Ok(());
-                    }
-                    request_repaint();
-                }
-            }
+impl WebcamFramePipeline {
+    fn new() -> Self {
+        Self {
+            scaler: None,
+            decoded_frame: ffmpeg_next::frame::Video::empty(),
+            rgba_frame: ffmpeg_next::frame::Video::empty(),
         }
     }
 
+    fn publish_decoded_frame(&mut self, ctx: &WebcamWorkerContext) -> bool {
+        let src = WebcamDimensions {
+            width: self.decoded_frame.width(),
+            height: self.decoded_frame.height(),
+        };
+        if src.width == 0
+            || src.height == 0
+            || self.decoded_frame.format() == ffmpeg_next::format::Pixel::None
+        {
+            return true;
+        }
+        let target = compute_bounded_pip_dimensions(src, current_webcam_target_dimensions());
+        if !scale_webcam_frame_to_rgba(
+            &self.decoded_frame,
+            target,
+            &mut self.scaler,
+            &mut self.rgba_frame,
+        ) {
+            return true;
+        }
+        let Some(rgba) = copy_rgba_plane_tight(&self.rgba_frame) else {
+            return true;
+        };
+        let frame = Arc::new(WebcamFrame {
+            width: self.rgba_frame.width(),
+            height: self.rgba_frame.height(),
+            rgba,
+        });
+        // Drain stale queued frame if full so UI always displays the newest frame
+        if !send_latest_webcam_frame(&ctx.channels.sender, &ctx.channels.drop_rx, frame) {
+            return false;
+        }
+        (ctx.request_repaint)();
+        true
+    }
+
+    fn decode_and_publish(
+        &mut self,
+        decoder: &mut ffmpeg_next::decoder::Video,
+        packet: &ffmpeg_next::Packet,
+        ctx: &WebcamWorkerContext,
+    ) -> bool {
+        if decoder.send_packet(packet).is_err() {
+            return true;
+        }
+        while decoder.receive_frame(&mut self.decoded_frame).is_ok() {
+            if ctx.stop_requested.load(Ordering::Relaxed) || !self.publish_decoded_frame(ctx) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn run_webcam_worker(ctx: &WebcamWorkerContext) -> Result<()> {
+    ffmpeg_next::init().context("Failed to initialize FFmpeg")?;
+    let mut interrupt_state = Box::new(WebcamInterruptState::new(Arc::clone(&ctx.stop_requested)));
+    let Some(mut ictx) =
+        open_webcam_with_retries(&ctx.config, &ctx.stop_requested, &mut interrupt_state)?
+    else {
+        return Ok(());
+    };
+    let (video_stream_index, mut decoder) = create_webcam_decoder(&ictx)?;
+    let mut pipeline = WebcamFramePipeline::new();
+
+    while !ctx.stop_requested.load(Ordering::Relaxed) {
+        interrupt_state.mark_progress();
+        let packet = match read_next_webcam_packet(&mut ictx, &ctx.stop_requested) {
+            PacketReadOutcome::Packet(packet) => packet,
+            PacketReadOutcome::Retry => continue,
+            PacketReadOutcome::Stop => break,
+        };
+        if crate::video::decoder::should_skip_v4l2_packet(&packet, video_stream_index) {
+            continue;
+        }
+        if !pipeline.decode_and_publish(&mut decoder, &packet, ctx) {
+            break;
+        }
+    }
     Ok(())
 }
 
-fn scale_webcam_frame_to_rgba(
+fn ensure_webcam_scaler(
     decoded_frame: &ffmpeg_next::frame::Video,
-    dst_w: u32,
-    dst_h: u32,
+    target: WebcamDimensions,
     scaler: &mut Option<ffmpeg_next::software::scaling::context::Context>,
     rgba_frame: &mut ffmpeg_next::frame::Video,
 ) -> bool {
@@ -434,40 +520,51 @@ fn scale_webcam_frame_to_rgba(
         decoded_frame.width() != s.input().width
             || decoded_frame.height() != s.input().height
             || decoded_frame.format() != s.input().format
-            || dst_w != s.output().width
-            || dst_h != s.output().height
+            || target.width != s.output().width
+            || target.height != s.output().height
     });
-    if needs_reinit {
-        match ffmpeg_next::software::scaling::context::Context::get(
-            decoded_frame.format(),
-            decoded_frame.width(),
-            decoded_frame.height(),
-            ffmpeg_next::format::Pixel::RGBA,
-            dst_w,
-            dst_h,
-            ffmpeg_next::software::scaling::flag::Flags::FAST_BILINEAR,
-        ) {
-            Ok(new_scaler) => {
-                *scaler = Some(new_scaler);
-                // Reset `rgba_frame` so `ffmpeg_next::software::scaling::Context::run` allocates
-                // a fresh buffer matching `(dst_w, dst_h)` instead of failing with `OutputChanged`.
-                *rgba_frame = ffmpeg_next::frame::Video::empty();
-            }
-            Err(e) => {
-                tracing::warn!("Failed to create scaler for webcam RGBA conversion: {}", e);
-                return false;
-            }
+    if !needs_reinit {
+        return true;
+    }
+    match ffmpeg_next::software::scaling::context::Context::get(
+        decoded_frame.format(),
+        decoded_frame.width(),
+        decoded_frame.height(),
+        ffmpeg_next::format::Pixel::RGBA,
+        target.width,
+        target.height,
+        ffmpeg_next::software::scaling::flag::Flags::FAST_BILINEAR,
+    ) {
+        Ok(new_scaler) => {
+            *scaler = Some(new_scaler);
+            // Reset `rgba_frame` so `ffmpeg_next::software::scaling::Context::run` allocates
+            // a fresh buffer matching `target` instead of failing with `OutputChanged`.
+            *rgba_frame = ffmpeg_next::frame::Video::empty();
+            true
+        }
+        Err(e) => {
+            tracing::warn!("Failed to create scaler for webcam RGBA conversion: {}", e);
+            false
         }
     }
+}
 
+fn scale_webcam_frame_to_rgba(
+    decoded_frame: &ffmpeg_next::frame::Video,
+    target: WebcamDimensions,
+    scaler: &mut Option<ffmpeg_next::software::scaling::context::Context>,
+    rgba_frame: &mut ffmpeg_next::frame::Video,
+) -> bool {
+    if !ensure_webcam_scaler(decoded_frame, target, scaler, rgba_frame) {
+        return false;
+    }
     if rgba_frame.width() != 0
-        && (rgba_frame.width() != dst_w
-            || rgba_frame.height() != dst_h
+        && (rgba_frame.width() != target.width
+            || rgba_frame.height() != target.height
             || rgba_frame.format() != ffmpeg_next::format::Pixel::RGBA)
     {
         *rgba_frame = ffmpeg_next::frame::Video::empty();
     }
-
     let Some(ref mut active_scaler) = scaler else {
         return false;
     };
@@ -577,17 +674,56 @@ mod tests {
     #[test]
     fn test_compute_bounded_pip_dimensions_caps_4k_without_upscaling_small_inputs() {
         assert_eq!(
-            compute_bounded_pip_dimensions(640, 480, 960, 540),
-            (640, 480)
+            compute_bounded_pip_dimensions(
+                WebcamDimensions {
+                    width: 640,
+                    height: 480,
+                },
+                WebcamDimensions {
+                    width: 960,
+                    height: 540,
+                },
+            ),
+            WebcamDimensions {
+                width: 640,
+                height: 480,
+            }
         );
         assert_eq!(
-            compute_bounded_pip_dimensions(3840, 2160, 960, 540),
-            (960, 540)
+            compute_bounded_pip_dimensions(
+                WebcamDimensions {
+                    width: 3840,
+                    height: 2160,
+                },
+                WebcamDimensions {
+                    width: 960,
+                    height: 540,
+                },
+            ),
+            WebcamDimensions {
+                width: 960,
+                height: 540,
+            }
         );
-        let (w, h) = compute_bounded_pip_dimensions(1920, 1080, 320, 180);
-        assert_eq!((w, h), (320, 180));
-        assert_eq!(w % 2, 0);
-        assert_eq!(h % 2, 0);
+        let dims = compute_bounded_pip_dimensions(
+            WebcamDimensions {
+                width: 1920,
+                height: 1080,
+            },
+            WebcamDimensions {
+                width: 320,
+                height: 180,
+            },
+        );
+        assert_eq!(
+            dims,
+            WebcamDimensions {
+                width: 320,
+                height: 180,
+            }
+        );
+        assert_eq!(dims.width % 2, 0);
+        assert_eq!(dims.height % 2, 0);
     }
 
     #[test]
@@ -624,8 +760,10 @@ mod tests {
         // Initial PiP target dimensions (e.g. cutout = 0)
         assert!(scale_webcam_frame_to_rgba(
             &src,
-            480,
-            270,
+            WebcamDimensions {
+                width: 480,
+                height: 270,
+            },
             &mut scaler,
             &mut rgba_frame,
         ));
@@ -633,7 +771,15 @@ mod tests {
 
         // User increases Cut Out (which increases desired_tex_w / desired_tex_h -> new dst_w/dst_h)
         assert!(
-            scale_webcam_frame_to_rgba(&src, 640, 360, &mut scaler, &mut rgba_frame),
+            scale_webcam_frame_to_rgba(
+                &src,
+                WebcamDimensions {
+                    width: 640,
+                    height: 360,
+                },
+                &mut scaler,
+                &mut rgba_frame,
+            ),
             "changing target dimensions when applying Cut Out must not fail with OutputChanged"
         );
         assert_eq!((rgba_frame.width(), rgba_frame.height()), (640, 360));
@@ -641,8 +787,10 @@ mod tests {
         // User shrinks overlay -> smaller dst_w/dst_h
         assert!(scale_webcam_frame_to_rgba(
             &src,
-            320,
-            180,
+            WebcamDimensions {
+                width: 320,
+                height: 180,
+            },
             &mut scaler,
             &mut rgba_frame,
         ));

@@ -9,6 +9,7 @@ pub use database::{BankDatabase, BankEntryMeta, CustomNameEntry, NewBankEntry, N
 
 use crate::dict::TermEntry;
 use crossbeam_channel::{Receiver, Sender};
+use database::BankMetaKey;
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -42,6 +43,77 @@ pub fn next_mine_request_id() -> i64 {
 struct PendingClip {
     url: String,
     queued_at: Instant,
+}
+
+/// Raw top-left-origin RGBA screenshot buffer ready for JPEG encoding.
+#[derive(Clone, Debug)]
+pub struct RawScreenshot {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Default)]
+struct EncodedScreenshot {
+    screenshot: Option<Vec<u8>>,
+    thumbnail: Option<Vec<u8>>,
+}
+
+/// User-supplied fields for creating a new custom name entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomNameInput {
+    pub kanji: String,
+    pub furigana: String,
+    pub source_tag: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// Entry identifier and creation timestamp used to look up or cache a friendly date string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryDateKey {
+    pub entry_id: i64,
+    pub created_at: i64,
+}
+
+trait HeadwordLookup {
+    fn term(&self) -> &str;
+    fn reading(&self) -> &str;
+}
+
+impl HeadwordLookup for TermEntry {
+    fn term(&self) -> &str {
+        &self.term
+    }
+
+    fn reading(&self) -> &str {
+        &self.reading
+    }
+}
+
+impl HeadwordLookup for MineRequest {
+    fn term(&self) -> &str {
+        &self.term
+    }
+
+    fn reading(&self) -> &str {
+        &self.reading
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RequestEntryLink {
+    request_id: i64,
+    entry_id: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalDateTime {
+    year: i32,
+    month: i32,
+    day: i32,
+    yday: i32,
+    hour: i32,
+    minute: i32,
 }
 
 /// Identifies a mined word in a specific sentence, used to avoid duplicates and to show the
@@ -103,32 +175,36 @@ pub fn strip_example_sentences(value: &mut serde_json::Value) {
     strip_example_sentences_depth(value, 0);
 }
 
+fn is_example_sentence(v: &serde_json::Value) -> bool {
+    v.get("data")
+        .and_then(|d| d.get("content"))
+        .and_then(|c| c.as_str())
+        == Some("example-sentence")
+}
+
+fn strip_example_content(map: &mut serde_json::Map<String, serde_json::Value>, depth: usize) {
+    let Some(content) = map.get_mut("content") else {
+        return;
+    };
+    if is_example_sentence(content) {
+        *content = serde_json::Value::Array(Vec::new());
+    } else {
+        strip_example_sentences_depth(content, depth + 1);
+    }
+}
+
 fn strip_example_sentences_depth(value: &mut serde_json::Value, depth: usize) {
     if depth > 64 {
         return;
     }
-    fn is_example(v: &serde_json::Value) -> bool {
-        v.get("data")
-            .and_then(|d| d.get("content"))
-            .and_then(|c| c.as_str())
-            == Some("example-sentence")
-    }
     match value {
         serde_json::Value::Array(items) => {
-            items.retain(|item| !is_example(item));
+            items.retain(|item| !is_example_sentence(item));
             for item in items.iter_mut() {
                 strip_example_sentences_depth(item, depth + 1);
             }
         }
-        serde_json::Value::Object(map) => {
-            if let Some(content) = map.get_mut("content") {
-                if is_example(content) {
-                    *content = serde_json::Value::Array(Vec::new());
-                } else {
-                    strip_example_sentences_depth(content, depth + 1);
-                }
-            }
-        }
+        serde_json::Value::Object(map) => strip_example_content(map, depth),
         _ => {}
     }
 }
@@ -180,13 +256,8 @@ pub fn extract_sequence_from_json(json: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Reconstructs a renderable dictionary entry from a stored `definition_json`.
-/// Missing fields (e.g. entries mined by older versions) fall back to defaults.
-pub fn entry_from_json(term: &str, reading: &str, json: &str) -> Option<TermEntry> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    let str_field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
-    let glossary = v
-        .get("glossary")
+fn parse_glossary_json(v: &serde_json::Value) -> Vec<crate::dict::GlossaryEntry> {
+    v.get("glossary")
         .and_then(|g| g.as_array())
         .map(|items| {
             items
@@ -201,40 +272,52 @@ pub fn entry_from_json(term: &str, reading: &str, json: &str) -> Option<TermEntr
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    let frequency = v.get("frequency").filter(|f| !f.is_null()).and_then(|f| {
-        Some(crate::dict::TermFrequency {
-            dictionary: f.get("dictionary")?.as_str()?.to_string(),
-            rank: f.get("rank")?.as_i64()?,
-            display_value: f
-                .get("display_value")
-                .and_then(|d| d.as_str())
-                .map(str::to_string),
+        .unwrap_or_default()
+}
+
+fn parse_frequency_json(v: &serde_json::Value) -> Option<crate::dict::TermFrequency> {
+    let f = v.get("frequency").filter(|f| !f.is_null())?;
+    Some(crate::dict::TermFrequency {
+        dictionary: f.get("dictionary")?.as_str()?.to_string(),
+        rank: f.get("rank")?.as_i64()?,
+        display_value: f
+            .get("display_value")
+            .and_then(|d| d.as_str())
+            .map(str::to_string),
+    })
+}
+
+fn parse_string_array(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r.as_str().map(str::to_string))
+                .collect()
         })
-    });
+        .unwrap_or_default()
+}
+
+/// Reconstructs a renderable dictionary entry from a stored `BankEntryMeta`.
+/// Missing fields (e.g. entries mined by older versions) fall back to defaults.
+pub fn entry_from_meta(entry: &BankEntryMeta) -> Option<TermEntry> {
+    let v: serde_json::Value = serde_json::from_str(&entry.definition_json).ok()?;
+    let str_field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
     let pitches: Vec<crate::dict::PitchAccent> = v
         .get("pitches")
         .and_then(|p| serde_json::from_value(p.clone()).ok())
         .unwrap_or_default();
     Some(TermEntry {
-        term: str_field("term").unwrap_or_else(|| term.to_string()),
-        reading: str_field("reading").unwrap_or_else(|| reading.to_string()),
+        term: str_field("term").unwrap_or_else(|| entry.term.clone()),
+        reading: str_field("reading").unwrap_or_else(|| entry.reading.clone()),
         definition_tags: str_field("definition_tags"),
         rules: str_field("rules").unwrap_or_default(),
         score: v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
-        glossary,
+        glossary: parse_glossary_json(&v),
         sequence: v.get("sequence").and_then(|x| x.as_i64()).unwrap_or(0),
         term_tags: str_field("term_tags"),
-        inflection_reasons: v
-            .get("inflection_reasons")
-            .and_then(|x| x.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|r| r.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        frequency,
+        inflection_reasons: parse_string_array(&v, "inflection_reasons"),
+        frequency: parse_frequency_json(&v),
         pitches,
         custom_name_id: None,
         custom_tag: None,
@@ -314,22 +397,28 @@ impl BankCaptureHandle {
     }
 }
 
-fn save_entry(
-    db: &Mutex<Option<BankDatabase>>,
-    request: MineRequest,
-    shot: Option<(Vec<u8>, u32, u32)>,
-) -> anyhow::Result<BankEntryMeta> {
-    let (screenshot, thumbnail) = match shot {
-        Some((pixels, w, h)) => match encode_screenshot(pixels, w, h) {
-            Ok((s, t)) => (Some(s), Some(t)),
-            Err(e) => {
-                tracing::warn!("Mining bank: failed to encode screenshot: {e}");
-                (None, None)
-            }
-        },
-        None => (None, None),
+fn encode_optional_screenshot(shot: Option<(Vec<u8>, u32, u32)>) -> EncodedScreenshot {
+    let Some((pixels, width, height)) = shot else {
+        return EncodedScreenshot::default();
     };
-    let entry = NewBankEntry {
+    match encode_screenshot(RawScreenshot {
+        pixels,
+        width,
+        height,
+    }) {
+        Ok((s, t)) => EncodedScreenshot {
+            screenshot: Some(s),
+            thumbnail: Some(t),
+        },
+        Err(e) => {
+            tracing::warn!("Mining bank: failed to encode screenshot: {e}");
+            EncodedScreenshot::default()
+        }
+    }
+}
+
+fn build_new_bank_entry(request: MineRequest, media: EncodedScreenshot) -> NewBankEntry {
+    NewBankEntry {
         request_id: Some(request.request_id),
         created_at: request.created_at,
         term: request.term,
@@ -339,11 +428,19 @@ fn save_entry(
         sentence: request.sentence,
         word_range: request.word_range,
         source_text: request.source_text,
-        screenshot,
-        thumbnail,
+        screenshot: media.screenshot,
+        thumbnail: media.thumbnail,
         tag: request.tag,
         twitch_clip_url: None,
-    };
+    }
+}
+
+fn save_entry(
+    db: &Mutex<Option<BankDatabase>>,
+    request: MineRequest,
+    shot: Option<(Vec<u8>, u32, u32)>,
+) -> anyhow::Result<BankEntryMeta> {
+    let entry = build_new_bank_entry(request, encode_optional_screenshot(shot));
     let guard = db
         .lock()
         .map_err(|_| anyhow::anyhow!("bank database lock poisoned"))?;
@@ -381,13 +478,19 @@ fn encode_jpeg(img: &image::RgbImage, quality: u8) -> anyhow::Result<Vec<u8>> {
 
 /// Downscales the raw rendered-area capture to at most 720p (or the equivalent for its
 /// aspect ratio) and encodes it plus a small thumbnail as JPEG.
-pub fn encode_screenshot(pixels: Vec<u8>, w: u32, h: u32) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+pub fn encode_screenshot(raw: RawScreenshot) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     use image::imageops::{resize, FilterType};
-    let rgba = image::RgbaImage::from_raw(w, h, pixels)
+    let (w, h) = (raw.width, raw.height);
+    let rgba = image::RgbaImage::from_raw(w, h, raw.pixels)
         .ok_or_else(|| anyhow::anyhow!("invalid screenshot buffer ({w}x{h})"))?;
     let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
 
-    let (tw, th) = crate::ocr::lens::calculate_720p_target_dimensions(w, h);
+    let target =
+        crate::ocr::lens::calculate_720p_target_dimensions(crate::ocr::models::ImageSize {
+            width: w,
+            height: h,
+        });
+    let (tw, th) = (target.width, target.height);
     let full = if (tw, th) != (w, h) {
         resize(&rgb, tw, th, FilterType::CatmullRom)
     } else {
@@ -420,30 +523,28 @@ struct MinedReadingEntry {
 
 fn insert_mined_lookup(
     mined_by_term: &mut HashMap<String, Vec<MinedReadingEntry>>,
-    term: &str,
-    reading: &str,
-    sentence: &str,
-    seq: i64,
+    entry: &BankEntryMeta,
+    sequence: i64,
 ) {
-    if !mined_by_term.contains_key(term) {
-        mined_by_term.insert(term.to_string(), Vec::new());
-    }
-    let readings = mined_by_term.get_mut(term).unwrap();
-    let bucket = if let Some(pos) = readings.iter().position(|b| b.reading == reading) {
+    let readings = match mined_by_term.get_mut(&entry.term) {
+        Some(r) => r,
+        None => mined_by_term.entry(entry.term.clone()).or_default(),
+    };
+    let bucket = if let Some(pos) = readings.iter().position(|b| b.reading == entry.reading) {
         &mut readings[pos]
     } else {
         readings.push(MinedReadingEntry {
-            reading: reading.to_string(),
+            reading: entry.reading.clone(),
             sequences: Vec::new(),
             sentences: Vec::new(),
         });
         readings.last_mut().unwrap()
     };
-    if !bucket.sequences.contains(&seq) {
-        bucket.sequences.push(seq);
+    if !bucket.sequences.contains(&sequence) {
+        bucket.sequences.push(sequence);
     }
-    if !bucket.sentences.iter().any(|s| s == sentence) {
-        bucket.sentences.push(sentence.to_string());
+    if !bucket.sentences.iter().any(|s| s == &entry.sentence) {
+        bucket.sentences.push(entry.sentence.clone());
     }
 }
 
@@ -455,10 +556,195 @@ struct VisibleIndicesCache {
     indices: Arc<[usize]>,
 }
 
-pub struct BankState {
-    pub db: Arc<Mutex<Option<BankDatabase>>>,
-    /// All entries, most recent first.
-    pub entries: Vec<BankEntryMeta>,
+#[derive(Default)]
+struct LoadedBankData {
+    entries: Vec<BankEntryMeta>,
+    entry_sequences: HashMap<i64, i64>,
+    entry_tags_lower: HashMap<i64, Option<String>>,
+    last_pitch_backfill_revision: Option<String>,
+    custom_names: Vec<CustomNameEntry>,
+}
+
+struct UnpackedRows {
+    entries: Vec<BankEntryMeta>,
+    entry_sequences: HashMap<i64, i64>,
+    entry_tags_lower: HashMap<i64, Option<String>>,
+    missing_seq_updates: Vec<(i64, i64)>,
+}
+
+fn unpack_loaded_rows(rows: Vec<(BankEntryMeta, Option<i64>)>) -> UnpackedRows {
+    let mut entry_sequences = HashMap::with_capacity(rows.len());
+    let mut entry_tags_lower = HashMap::with_capacity(rows.len());
+    let mut missing_seq_updates = Vec::new();
+    let mut entries = Vec::with_capacity(rows.len());
+    for (meta, seq_opt) in rows {
+        let seq = match seq_opt {
+            Some(s) => s,
+            None => {
+                let parsed = extract_sequence_from_json(&meta.definition_json);
+                missing_seq_updates.push((meta.id, parsed));
+                parsed
+            }
+        };
+        entry_sequences.insert(meta.id, seq);
+        entry_tags_lower.insert(meta.id, meta.compute_tag_lower());
+        entries.push(meta);
+    }
+    UnpackedRows {
+        entries,
+        entry_sequences,
+        entry_tags_lower,
+        missing_seq_updates,
+    }
+}
+
+fn persist_backfilled_sequences(db: &BankDatabase, updates: &[(i64, i64)]) {
+    if updates.is_empty() {
+        return;
+    }
+    if let Err(e) = db.update_sequences(updates) {
+        tracing::warn!("Failed to persist backfilled bank sequences: {e}");
+    }
+}
+
+fn load_bank_data(db: &BankDatabase) -> LoadedBankData {
+    let unpacked = db
+        .list_meta_with_sequences()
+        .map_err(|e| tracing::warn!("Failed to list bank: {e}"))
+        .ok()
+        .map(unpack_loaded_rows);
+    let (entries, entry_sequences, entry_tags_lower) = match unpacked {
+        Some(u) => {
+            persist_backfilled_sequences(db, &u.missing_seq_updates);
+            (u.entries, u.entry_sequences, u.entry_tags_lower)
+        }
+        None => (Vec::new(), HashMap::new(), HashMap::new()),
+    };
+    let last_pitch_backfill_revision = db
+        .get_meta_value(BankMetaKey::PitchBackfillRevision)
+        .ok()
+        .flatten();
+    let custom_names = db
+        .list_custom_names()
+        .map_err(|e| tracing::warn!("Failed to list custom names: {e}"))
+        .unwrap_or_default();
+    LoadedBankData {
+        entries,
+        entry_sequences,
+        entry_tags_lower,
+        last_pitch_backfill_revision,
+        custom_names,
+    }
+}
+
+fn collect_known_tags(entries: &[BankEntryMeta], custom_names: &[CustomNameEntry]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .filter_map(|e| e.tag.as_deref())
+        .chain(custom_names.iter().filter_map(|n| n.source_tag.as_deref()))
+        .filter(|t| seen.insert(*t))
+        .map(str::to_string)
+        .collect()
+}
+
+fn build_new_custom_name(
+    input: &CustomNameInput,
+    known_tags: &[String],
+    created_at: i64,
+) -> NewCustomName {
+    let source_tag = input
+        .source_tag
+        .as_deref()
+        .and_then(|t| tags::canonicalize_tag(t, known_tags));
+    let notes = input
+        .notes
+        .as_deref()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+    NewCustomName {
+        created_at,
+        kanji: input.kanji.trim().to_string(),
+        furigana: input.furigana.trim().to_string(),
+        source_tag,
+        notes,
+    }
+}
+
+#[derive(Default)]
+struct ClipTracker {
+    /// Pending Twitch clips keyed by unique request ID (or unambiguous legacy timestamp),
+    /// for attaching when the entry finishes saving.
+    pending_clips: HashMap<i64, PendingClip>,
+    /// Bounded mapping from unique `MineRequest.request_id` to persisted SQLite row `id`.
+    request_to_entry_id: HashMap<i64, i64>,
+    request_id_order: VecDeque<i64>,
+}
+
+impl ClipTracker {
+    fn entry_id_for_request(&self, request_id: i64) -> Option<i64> {
+        self.request_to_entry_id.get(&request_id).copied()
+    }
+
+    fn record_request_entry_id(&mut self, link: RequestEntryLink) {
+        if link.request_id == 0 {
+            return;
+        }
+        if !self.request_to_entry_id.contains_key(&link.request_id) {
+            while self.request_id_order.len() >= MAX_TRACKED_REQUEST_IDS {
+                if let Some(oldest) = self.request_id_order.pop_front() {
+                    self.request_to_entry_id.remove(&oldest);
+                }
+            }
+            self.request_id_order.push_back(link.request_id);
+        }
+        self.request_to_entry_id
+            .insert(link.request_id, link.entry_id);
+    }
+
+    fn prune_pending_clips(&mut self) {
+        self.pending_clips
+            .retain(|_, clip| clip.queued_at.elapsed() <= PENDING_CLIP_TTL);
+        while self.pending_clips.len() > MAX_PENDING_CLIPS {
+            let Some((&oldest_key, _)) = self.pending_clips.iter().min_by_key(|(_, c)| c.queued_at)
+            else {
+                break;
+            };
+            self.pending_clips.remove(&oldest_key);
+        }
+    }
+
+    fn insert_pending_clip(&mut self, key: i64, url: String) {
+        self.prune_pending_clips();
+        self.pending_clips.insert(
+            key,
+            PendingClip {
+                url,
+                queued_at: Instant::now(),
+            },
+        );
+    }
+
+    fn remove_pending(&mut self, key: i64) {
+        self.pending_clips.remove(&key);
+    }
+
+    fn take_pending_for_saved(
+        &mut self,
+        meta: &BankEntryMeta,
+        request_id: i64,
+        allow_timestamp_fallback: bool,
+    ) -> Option<PendingClip> {
+        self.pending_clips.remove(&request_id).or_else(|| {
+            allow_timestamp_fallback
+                .then(|| self.pending_clips.remove(&meta.created_at))
+                .flatten()
+        })
+    }
+}
+
+#[derive(Default)]
+struct BankCaches {
     /// Monotonic revision incremented whenever `entries` or any entry's `tag` changes.
     entries_revision: u64,
     /// Pre-lowercased tag per `entry.id` (`Some(None)` = untagged), avoiding `to_lowercase()` per entry per frame.
@@ -471,23 +757,137 @@ pub struct BankState {
     formatted_dates_day: Option<(i32, i32)>,
     /// Cached friendly timestamp string per `entry.id`.
     formatted_dates: HashMap<i64, Arc<str>>,
-    /// Measured card heights (in points, excluding inter-row gap) by `entry.id` for UI row virtualization.
-    pub card_heights: HashMap<i64, f32>,
     card_heights_compact_mode: bool,
     card_heights_width_bucket: u32,
     mined_by_term: HashMap<String, Vec<MinedReadingEntry>>,
     entry_sequences: HashMap<i64, i64>,
     last_pitch_backfill_revision: Option<String>,
+    /// Parsed dictionary entries by entry id (`None` = could not be parsed).
+    dict_entries: HashMap<i64, Option<Arc<TermEntry>>>,
+}
+
+impl BankCaches {
+    fn from_loaded(
+        entry_tags_lower: HashMap<i64, Option<String>>,
+        entry_sequences: HashMap<i64, i64>,
+        last_pitch_backfill_revision: Option<String>,
+    ) -> Self {
+        Self {
+            entries_revision: 1,
+            entry_tags_lower,
+            entry_sequences,
+            last_pitch_backfill_revision,
+            ..Self::default()
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.entries_revision = self.entries_revision.wrapping_add(1);
+    }
+
+    fn cached_visible_indices(&self, entries_len: usize, filter_tag: &str) -> Option<Arc<[usize]>> {
+        self.visible_cache
+            .as_ref()
+            .filter(|c| {
+                c.revision == self.entries_revision
+                    && c.entries_len == entries_len
+                    && c.filter_tag == filter_tag
+            })
+            .map(|c| Arc::clone(&c.indices))
+    }
+
+    fn store_visible_indices(
+        &mut self,
+        entries_len: usize,
+        filter_tag: &str,
+        indices: Arc<[usize]>,
+    ) {
+        self.visible_cache = Some(VisibleIndicesCache {
+            revision: self.entries_revision,
+            entries_len,
+            filter_tag: filter_tag.to_string(),
+            indices,
+        });
+    }
+
+    fn reading_bucket(&self, target: &impl HeadwordLookup) -> Option<&MinedReadingEntry> {
+        self.mined_by_term
+            .get(target.term())?
+            .iter()
+            .find(|b| b.reading == target.reading())
+    }
+
+    fn has_mined_sentence(&self, target: &impl HeadwordLookup, sentence: &str) -> bool {
+        self.reading_bucket(target)
+            .is_some_and(|b| b.sentences.iter().any(|s| s == sentence))
+    }
+
+    fn has_mined_sequence(&self, entry: &TermEntry) -> bool {
+        self.reading_bucket(entry).is_some_and(|b| {
+            entry.sequence == 0 || b.sequences.contains(&entry.sequence) || b.sequences.contains(&0)
+        })
+    }
+
+    fn rebuild_mined_lookup(&mut self, entries: &[BankEntryMeta]) {
+        self.mined_by_term.clear();
+        for e in entries {
+            let seq = *self
+                .entry_sequences
+                .entry(e.id)
+                .or_insert_with(|| extract_sequence_from_json(&e.definition_json));
+            insert_mined_lookup(&mut self.mined_by_term, e, seq);
+        }
+    }
+
+    fn record_saved_entry(&mut self, meta: &BankEntryMeta) {
+        let seq = extract_sequence_from_json(&meta.definition_json);
+        self.entry_sequences.insert(meta.id, seq);
+        self.entry_tags_lower
+            .insert(meta.id, meta.compute_tag_lower());
+        insert_mined_lookup(&mut self.mined_by_term, meta, seq);
+        self.bump_revision();
+    }
+
+    fn remove_entry(&mut self, id: i64) {
+        self.bump_revision();
+        self.entry_tags_lower.remove(&id);
+        self.formatted_dates.remove(&id);
+        self.entry_sequences.remove(&id);
+        self.dict_entries.remove(&id);
+    }
+}
+
+struct BankChannels {
     in_flight: HashSet<MineKey>,
     pending: Arc<Mutex<Option<MineRequest>>>,
     event_tx: Sender<BankEvent>,
     event_rx: Receiver<BankEvent>,
+}
+
+impl BankChannels {
+    fn new() -> Self {
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        Self {
+            in_flight: HashSet::new(),
+            pending: Arc::new(Mutex::new(None)),
+            event_tx,
+            event_rx,
+        }
+    }
+}
+
+pub struct BankState {
+    pub db: Arc<Mutex<Option<BankDatabase>>>,
+    /// All entries, most recent first.
+    pub entries: Vec<BankEntryMeta>,
+    caches: BankCaches,
+    /// Measured card heights (in points, excluding inter-row gap) by `entry.id` for UI row virtualization.
+    pub card_heights: HashMap<i64, f32>,
+    channels: BankChannels,
     /// Whether the bank window is open.
     pub window_open: bool,
     /// Cached thumbnails by entry id (`None` = no thumbnail available).
     pub thumbnails: HashMap<i64, Option<egui::TextureHandle>>,
-    /// Parsed dictionary entries by entry id (`None` = could not be parsed).
-    dict_entries: HashMap<i64, Option<Arc<TermEntry>>>,
     /// Currently enlarged screenshot.
     pub enlarged: Option<(i64, egui::TextureHandle)>,
     /// Entry awaiting delete confirmation.
@@ -518,12 +918,7 @@ pub struct BankState {
     pub add_name_dialog: AddNameDialogState,
     /// Entries newly saved in the most recent poll ticks, drained by the app to share with chat.
     pub newly_mined: Vec<BankEntryMeta>,
-    /// Pending Twitch clips keyed by unique request ID (or unambiguous legacy timestamp),
-    /// for attaching when the entry finishes saving.
-    pending_clips: HashMap<i64, PendingClip>,
-    /// Bounded mapping from unique `MineRequest.request_id` to persisted SQLite row `id`.
-    request_to_entry_id: HashMap<i64, i64>,
-    request_id_order: VecDeque<i64>,
+    clips: ClipTracker,
 }
 
 /// Modal dialog state for adding a custom name in the word bank window.
@@ -571,73 +966,20 @@ impl BankState {
     }
 
     fn with_database(db: Option<BankDatabase>, load_error: Option<String>) -> Self {
-        let mut entry_sequences = HashMap::new();
-        let mut entry_tags_lower = HashMap::new();
-        let entries = db
-            .as_ref()
-            .and_then(|db| {
-                let rows = db
-                    .list_meta_with_sequences()
-                    .map_err(|e| tracing::warn!("Failed to list bank: {e}"))
-                    .ok()?;
-                let mut missing_seq_updates = Vec::new();
-                let mut out = Vec::with_capacity(rows.len());
-                for (meta, seq_opt) in rows {
-                    let seq = match seq_opt {
-                        Some(s) => s,
-                        None => {
-                            let parsed = extract_sequence_from_json(&meta.definition_json);
-                            missing_seq_updates.push((meta.id, parsed));
-                            parsed
-                        }
-                    };
-                    entry_sequences.insert(meta.id, seq);
-                    entry_tags_lower.insert(meta.id, meta.compute_tag_lower());
-                    out.push(meta);
-                }
-                if !missing_seq_updates.is_empty() {
-                    if let Err(e) = db.update_sequences(&missing_seq_updates) {
-                        tracing::warn!("Failed to persist backfilled bank sequences: {e}");
-                    }
-                }
-                Some(out)
-            })
-            .unwrap_or_default();
-        let last_pitch_backfill_revision = db
-            .as_ref()
-            .and_then(|db| db.get_meta_value("pitch_backfill_revision").ok().flatten());
-        let custom_names = db
-            .as_ref()
-            .and_then(|db| {
-                db.list_custom_names()
-                    .map_err(|e| tracing::warn!("Failed to list custom names: {e}"))
-                    .ok()
-            })
-            .unwrap_or_default();
-        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let loaded = db.as_ref().map(load_bank_data).unwrap_or_default();
+        let caches = BankCaches::from_loaded(
+            loaded.entry_tags_lower,
+            loaded.entry_sequences,
+            loaded.last_pitch_backfill_revision,
+        );
         let mut state = Self {
             db: Arc::new(Mutex::new(db)),
-            entries,
-            entries_revision: 1,
-            entry_tags_lower,
-            visible_cache: None,
-            #[cfg(test)]
-            visible_cache_misses: 0,
-            formatted_dates_day: None,
-            formatted_dates: HashMap::new(),
+            entries: loaded.entries,
+            caches,
             card_heights: HashMap::new(),
-            card_heights_compact_mode: false,
-            card_heights_width_bucket: 0,
-            mined_by_term: HashMap::new(),
-            entry_sequences,
-            last_pitch_backfill_revision,
-            in_flight: HashSet::new(),
-            pending: Arc::new(Mutex::new(None)),
-            event_tx,
-            event_rx,
+            channels: BankChannels::new(),
             window_open: false,
             thumbnails: HashMap::new(),
-            dict_entries: HashMap::new(),
             enlarged: None,
             pending_delete: None,
             load_error,
@@ -649,100 +991,25 @@ impl BankState {
             copying_screenshot: None,
             compact_mode: false,
             expanded_entries: HashSet::new(),
-            custom_names,
+            custom_names: loaded.custom_names,
             custom_names_generation: 1,
             add_name_dialog: AddNameDialogState::default(),
             newly_mined: Vec::new(),
-            pending_clips: HashMap::new(),
-            request_to_entry_id: HashMap::new(),
-            request_id_order: VecDeque::new(),
+            clips: ClipTracker::default(),
         };
         state.rebuild_keys();
         state
     }
 
-    fn record_request_entry_id(&mut self, request_id: i64, entry_id: i64) {
-        if request_id == 0 {
-            return;
-        }
-        if !self.request_to_entry_id.contains_key(&request_id) {
-            while self.request_id_order.len() >= MAX_TRACKED_REQUEST_IDS {
-                if let Some(oldest) = self.request_id_order.pop_front() {
-                    self.request_to_entry_id.remove(&oldest);
-                }
-            }
-            self.request_id_order.push_back(request_id);
-        }
-        self.request_to_entry_id.insert(request_id, entry_id);
-    }
-
-    fn prune_pending_clips(&mut self) {
-        self.pending_clips
-            .retain(|_, clip| clip.queued_at.elapsed() <= PENDING_CLIP_TTL);
-        while self.pending_clips.len() > MAX_PENDING_CLIPS {
-            if let Some((&oldest_key, _)) =
-                self.pending_clips.iter().min_by_key(|(_, c)| c.queued_at)
-            {
-                self.pending_clips.remove(&oldest_key);
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn insert_pending_clip(&mut self, key: i64, url: String) {
-        self.prune_pending_clips();
-        self.pending_clips.insert(
-            key,
-            PendingClip {
-                url,
-                queued_at: Instant::now(),
-            },
-        );
-    }
-
     fn rebuild_keys(&mut self) {
-        self.mined_by_term.clear();
-        for e in &self.entries {
-            let seq = match self.entry_sequences.get(&e.id).copied() {
-                Some(s) => s,
-                None => {
-                    let parsed = extract_sequence_from_json(&e.definition_json);
-                    self.entry_sequences.insert(e.id, parsed);
-                    parsed
-                }
-            };
-            insert_mined_lookup(
-                &mut self.mined_by_term,
-                &e.term,
-                &e.reading,
-                &e.sentence,
-                seq,
-            );
-        }
+        self.caches.rebuild_mined_lookup(&self.entries);
         self.rebuild_known_tags();
     }
 
     /// Recomputes the distinct tags in use, ordered by most recent use (entries are kept
     /// most-recent-first).
     fn rebuild_known_tags(&mut self) {
-        let mut seen = HashSet::new();
-        let mut tags = Vec::new();
-        for entry in &self.entries {
-            if let Some(t) = &entry.tag {
-                if seen.insert(t.as_str()) {
-                    tags.push(t.clone());
-                }
-            }
-        }
-        for name in &self.custom_names {
-            if let Some(t) = &name.source_tag {
-                if seen.insert(t.as_str()) {
-                    tags.push(t.clone());
-                }
-            }
-        }
-        self.known_tags = tags;
+        self.known_tags = collect_known_tags(&self.entries, &self.custom_names);
     }
 
     /// Opens the Add Custom Name dialog in the Word Bank window.
@@ -761,23 +1028,8 @@ impl BankState {
     }
 
     /// Adds a new custom name entry.
-    pub fn add_custom_name(
-        &mut self,
-        kanji: &str,
-        furigana: &str,
-        source_tag: Option<&str>,
-        notes: Option<&str>,
-    ) -> anyhow::Result<CustomNameEntry> {
-        let tag = source_tag.and_then(|t| tags::canonicalize_tag(t, &self.known_tags));
-        let new_entry = NewCustomName {
-            created_at: unix_millis(),
-            kanji: kanji.trim().to_string(),
-            furigana: furigana.trim().to_string(),
-            source_tag: tag,
-            notes: notes
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty()),
-        };
+    pub fn add_custom_name(&mut self, input: &CustomNameInput) -> anyhow::Result<CustomNameEntry> {
+        let new_entry = build_new_custom_name(input, &self.known_tags, unix_millis());
         let entry = {
             let guard = self
                 .db
@@ -828,7 +1080,7 @@ impl BankState {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| match self.entry_tags_lower.get(&e.id) {
+            .filter(|(_, e)| match self.caches.entry_tags_lower.get(&e.id) {
                 Some(Some(tag_lower)) => tag_lower.contains(&query_lower),
                 Some(None) => false,
                 None => e
@@ -843,36 +1095,33 @@ impl BankState {
     /// Cached `Arc<[usize]>` of indices into `entries` matching `filter_tag`, recomputed
     /// only when `(entries_revision, entries.len(), filter_tag)` changes.
     pub fn visible_indices_cached(&mut self) -> Arc<[usize]> {
-        if let Some(cache) = &self.visible_cache {
-            if cache.revision == self.entries_revision
-                && cache.entries_len == self.entries.len()
-                && cache.filter_tag == self.filter_tag
-            {
-                return Arc::clone(&cache.indices);
-            }
+        if let Some(indices) = self
+            .caches
+            .cached_visible_indices(self.entries.len(), &self.filter_tag)
+        {
+            return indices;
         }
         #[cfg(test)]
         {
-            self.visible_cache_misses += 1;
+            self.caches.visible_cache_misses += 1;
         }
         let indices: Arc<[usize]> = self.visible_indices().into();
-        self.visible_cache = Some(VisibleIndicesCache {
-            revision: self.entries_revision,
-            entries_len: self.entries.len(),
-            filter_tag: self.filter_tag.clone(),
-            indices: Arc::clone(&indices),
-        });
+        self.caches.store_visible_indices(
+            self.entries.len(),
+            &self.filter_tag,
+            Arc::clone(&indices),
+        );
         indices
     }
 
     /// Invalidates cached virtualized card heights when `compact_mode` or the scroll area width bucket changes.
     pub fn prepare_card_heights(&mut self, width_bucket: u32) {
-        if self.card_heights_compact_mode != self.compact_mode
-            || self.card_heights_width_bucket != width_bucket
+        if self.caches.card_heights_compact_mode != self.compact_mode
+            || self.caches.card_heights_width_bucket != width_bucket
         {
             self.card_heights.clear();
-            self.card_heights_compact_mode = self.compact_mode;
-            self.card_heights_width_bucket = width_bucket;
+            self.caches.card_heights_compact_mode = self.compact_mode;
+            self.caches.card_heights_width_bucket = width_bucket;
         }
     }
 
@@ -880,19 +1129,20 @@ impl BankState {
     /// recomputing only once per entry per local calendar day.
     pub fn formatted_friendly_date(
         &mut self,
-        id: i64,
-        created_at: i64,
+        key: EntryDateKey,
         today: Option<(i32, i32)>,
     ) -> Arc<str> {
-        if self.formatted_dates_day != today {
-            self.formatted_dates.clear();
-            self.formatted_dates_day = today;
+        if self.caches.formatted_dates_day != today {
+            self.caches.formatted_dates.clear();
+            self.caches.formatted_dates_day = today;
         }
-        if let Some(cached) = self.formatted_dates.get(&id) {
+        if let Some(cached) = self.caches.formatted_dates.get(&key.entry_id) {
             return Arc::clone(cached);
         }
-        let formatted: Arc<str> = format_friendly_timestamp_with_day(created_at, today).into();
-        self.formatted_dates.insert(id, Arc::clone(&formatted));
+        let formatted: Arc<str> = format_friendly_timestamp_with_day(key.created_at, today).into();
+        self.caches
+            .formatted_dates
+            .insert(key.entry_id, Arc::clone(&formatted));
         formatted
     }
 
@@ -910,12 +1160,15 @@ impl BankState {
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
             entry.tag = tag.clone();
-            self.entry_tags_lower.insert(id, entry.compute_tag_lower());
+            self.caches
+                .entry_tags_lower
+                .insert(id, entry.compute_tag_lower());
         } else {
-            self.entry_tags_lower
+            self.caches
+                .entry_tags_lower
                 .insert(id, tag.as_deref().map(str::to_lowercase));
         }
-        self.entries_revision = self.entries_revision.wrapping_add(1);
+        self.caches.bump_revision();
         self.card_heights.remove(&id);
         self.rebuild_known_tags();
         Ok(tag)
@@ -923,25 +1176,26 @@ impl BankState {
 
     pub fn capture_handle(&self) -> BankCaptureHandle {
         BankCaptureHandle {
-            pending: self.pending.clone(),
+            pending: self.channels.pending.clone(),
             db: self.db.clone(),
-            tx: self.event_tx.clone(),
+            tx: self.channels.event_tx.clone(),
         }
     }
 
-    pub fn status(&self, term: &str, reading: &str, sentence: &str) -> MineStatus {
-        if let Some(readings) = self.mined_by_term.get(term) {
-            if let Some(bucket) = readings.iter().find(|b| b.reading == reading) {
-                if bucket.sentences.iter().any(|s| s == sentence) {
-                    return MineStatus::Mined;
-                }
-            }
+    pub fn status(&self, entry: &TermEntry, sentence: &str) -> MineStatus {
+        self.status_for_target(entry, sentence)
+    }
+
+    fn status_for_target(&self, target: &impl HeadwordLookup, sentence: &str) -> MineStatus {
+        if self.caches.has_mined_sentence(target, sentence) {
+            return MineStatus::Mined;
         }
-        if self
+        let in_flight = self
+            .channels
             .in_flight
             .iter()
-            .any(|(t, r, s)| t == term && r == reading && s == sentence)
-        {
+            .any(|(t, r, s)| t == target.term() && r == target.reading() && s == sentence);
+        if in_flight {
             MineStatus::Pending
         } else {
             MineStatus::Available
@@ -949,31 +1203,22 @@ impl BankState {
     }
 
     /// Returns true if this specific dictionary entry is already in the mined bank.
-    pub fn is_entry_mined(&self, term: &str, reading: &str, sequence: i64) -> bool {
-        if let Some(readings) = self.mined_by_term.get(term) {
-            if let Some(bucket) = readings.iter().find(|b| b.reading == reading) {
-                if sequence == 0
-                    || bucket.sequences.contains(&sequence)
-                    || bucket.sequences.contains(&0)
-                {
-                    return true;
-                }
-            }
-        }
-        // Also check if any in-flight requests match
-        self.in_flight
-            .iter()
-            .any(|(t, r, _)| t == term && r == reading)
+    pub fn is_entry_mined(&self, entry: &TermEntry) -> bool {
+        self.caches.has_mined_sequence(entry)
+            || self
+                .channels
+                .in_flight
+                .iter()
+                .any(|(t, r, _)| t == &entry.term && r == &entry.reading)
     }
 
     /// Queues a mining request. The screenshot is captured by the video paint callback at
     /// the end of the current frame. Returns false if it was rejected (duplicate or busy).
     pub fn request_mine(&mut self, request: MineRequest) -> bool {
-        if self.status(&request.term, &request.reading, &request.sentence) != MineStatus::Available
-        {
+        if self.status_for_target(&request, &request.sentence) != MineStatus::Available {
             return false;
         }
-        let Ok(mut pending) = self.pending.lock() else {
+        let Ok(mut pending) = self.channels.pending.lock() else {
             return false;
         };
         if pending.is_some() {
@@ -981,120 +1226,177 @@ impl BankState {
         }
         let key = request.key();
         *pending = Some(request);
-        self.in_flight.insert(key);
+        self.channels.in_flight.insert(key);
         true
     }
 
     /// Returns true if there is a pending mining request waiting for a screenshot capture.
     pub fn has_pending(&self) -> bool {
-        self.pending.lock().map(|p| p.is_some()).unwrap_or(false)
+        self.channels
+            .pending
+            .lock()
+            .map(|p| p.is_some())
+            .unwrap_or(false)
+    }
+
+    fn take_timed_out_request(&self) -> Option<MineRequest> {
+        self.channels.pending.lock().ok().and_then(|mut p| {
+            if p.as_ref()
+                .is_some_and(|r| r.requested_at.elapsed() > CAPTURE_TIMEOUT)
+            {
+                p.take()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn persist_twitch_clip_url(&self, entry_id: i64, clip_url: &str) -> anyhow::Result<()> {
+        let guard = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bank database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("mining bank database is not available"))?;
+        db.set_twitch_clip_url(entry_id, Some(clip_url))
+    }
+
+    fn attach_pending_clip_on_save(
+        &mut self,
+        meta: &mut BankEntryMeta,
+        request_id: i64,
+        messages: &mut Vec<Result<String, String>>,
+    ) {
+        let allow_ts_fallback = !self.entries.iter().any(|e| e.created_at == meta.created_at);
+        let Some(pending) = self
+            .clips
+            .take_pending_for_saved(meta, request_id, allow_ts_fallback)
+        else {
+            return;
+        };
+        match self.persist_twitch_clip_url(meta.id, &pending.url) {
+            Ok(()) => meta.twitch_clip_url = Some(pending.url),
+            Err(e) => messages.push(Err(format!("Failed to persist Twitch clip URL: {e}"))),
+        }
+    }
+
+    fn handle_saved_event(
+        &mut self,
+        mut meta: BankEntryMeta,
+        request_id: i64,
+        messages: &mut Vec<Result<String, String>>,
+    ) {
+        self.clips.record_request_entry_id(RequestEntryLink {
+            request_id,
+            entry_id: meta.id,
+        });
+        self.attach_pending_clip_on_save(&mut meta, request_id, messages);
+        self.channels
+            .in_flight
+            .retain(|(t, r, s)| !(t == &meta.term && r == &meta.reading && s == &meta.sentence));
+        self.caches.record_saved_entry(&meta);
+        messages.push(Ok(format!("Mined: {}", meta.term)));
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.created_at <= meta.created_at)
+            .unwrap_or(self.entries.len());
+        self.newly_mined.push(meta.clone());
+        self.entries.insert(pos, meta);
+        self.rebuild_known_tags();
+    }
+
+    fn handle_event(&mut self, event: BankEvent, messages: &mut Vec<Result<String, String>>) {
+        match event {
+            BankEvent::Saved { meta, request_id } => {
+                self.handle_saved_event(meta, request_id, messages);
+            }
+            BankEvent::Failed {
+                key,
+                request_id,
+                created_at,
+                error,
+            } => {
+                self.channels.in_flight.remove(&key);
+                self.clips.remove_pending(request_id);
+                self.clips.remove_pending(created_at);
+                messages.push(Err(format!("Failed to mine word: {error}")));
+            }
+            BankEvent::ClipboardCopied => {
+                self.copying_screenshot = None;
+            }
+            BankEvent::ClipboardFailed(error) => {
+                self.copying_screenshot = None;
+                messages.push(Err(format!("Failed to copy screenshot: {error}")));
+            }
+        }
     }
 
     /// Processes finished saves and capture timeouts. Returns toast messages:
     /// `Ok(info)` or `Err(error)`.
     pub fn poll(&mut self) -> Vec<Result<String, String>> {
         // Fallback: save without a screenshot if the paint callback never ran.
-        let timed_out = self.pending.lock().ok().and_then(|mut p| {
-            if p.as_ref()
-                .map_or(false, |r| r.requested_at.elapsed() > CAPTURE_TIMEOUT)
-            {
-                p.take()
-            } else {
-                None
-            }
-        });
-        if let Some(request) = timed_out {
+        if let Some(request) = self.take_timed_out_request() {
             tracing::warn!("Mining bank: no video frame rendered, saving without screenshot");
             self.capture_handle().save(request, None);
         }
 
         let mut messages = Vec::new();
-        self.prune_pending_clips();
-        while let Ok(event) = self.event_rx.try_recv() {
-            match event {
-                BankEvent::Saved {
-                    mut meta,
-                    request_id,
-                } => {
-                    self.record_request_entry_id(request_id, meta.id);
-                    let pending = self.pending_clips.remove(&request_id).or_else(|| {
-                        let same_ts_count = self
-                            .entries
-                            .iter()
-                            .filter(|e| e.created_at == meta.created_at)
-                            .count();
-                        if same_ts_count == 0 {
-                            self.pending_clips.remove(&meta.created_at)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(pending) = pending {
-                        let persist_res = match self.db.lock() {
-                            Ok(guard) => match guard.as_ref() {
-                                Some(db) => db.set_twitch_clip_url(meta.id, Some(&pending.url)),
-                                None => {
-                                    Err(anyhow::anyhow!("mining bank database is not available"))
-                                }
-                            },
-                            Err(_) => Err(anyhow::anyhow!("bank database lock poisoned")),
-                        };
-                        match persist_res {
-                            Ok(()) => {
-                                meta.twitch_clip_url = Some(pending.url);
-                            }
-                            Err(e) => {
-                                messages
-                                    .push(Err(format!("Failed to persist Twitch clip URL: {e}")));
-                            }
-                        }
-                    }
-                    self.in_flight.retain(|(t, r, s)| {
-                        !(t == &meta.term && r == &meta.reading && s == &meta.sentence)
-                    });
-                    let seq = extract_sequence_from_json(&meta.definition_json);
-                    self.entry_sequences.insert(meta.id, seq);
-                    self.entry_tags_lower
-                        .insert(meta.id, meta.compute_tag_lower());
-                    insert_mined_lookup(
-                        &mut self.mined_by_term,
-                        &meta.term,
-                        &meta.reading,
-                        &meta.sentence,
-                        seq,
-                    );
-                    messages.push(Ok(format!("Mined: {}", meta.term)));
-                    let pos = self
-                        .entries
-                        .iter()
-                        .position(|e| e.created_at <= meta.created_at)
-                        .unwrap_or(self.entries.len());
-                    self.newly_mined.push(meta.clone());
-                    self.entries.insert(pos, meta);
-                    self.entries_revision = self.entries_revision.wrapping_add(1);
-                    self.rebuild_known_tags();
-                }
-                BankEvent::Failed {
-                    key,
-                    request_id,
-                    created_at,
-                    error,
-                } => {
-                    self.in_flight.remove(&key);
-                    self.pending_clips.remove(&request_id);
-                    self.pending_clips.remove(&created_at);
-                    messages.push(Err(format!("Failed to mine word: {error}")));
-                }
-                BankEvent::ClipboardCopied => {
-                    self.copying_screenshot = None;
-                }
-                BankEvent::ClipboardFailed(error) => {
-                    self.copying_screenshot = None;
-                    messages.push(Err(format!("Failed to copy screenshot: {error}")));
-                }
-            }
+        self.clips.prune_pending_clips();
+        while let Ok(event) = self.channels.event_rx.try_recv() {
+            self.handle_event(event, &mut messages);
         }
         messages
+    }
+
+    fn is_pending_request_match(&self, request_or_created_at: i64) -> bool {
+        self.channels
+            .pending
+            .lock()
+            .ok()
+            .and_then(|p| {
+                p.as_ref().map(|r| {
+                    r.request_id == request_or_created_at || r.created_at == request_or_created_at
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn has_unique_saved_timestamp(&self, created_at: i64) -> bool {
+        let matching_in_mem = self
+            .entries
+            .iter()
+            .filter(|e| e.created_at == created_at)
+            .count();
+        matching_in_mem == 1 && !self.is_pending_request_match(created_at)
+    }
+
+    fn persist_clip_for_key(
+        &self,
+        request_or_created_at: i64,
+        clip_url: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        let guard = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bank database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("mining bank database is not available"))?;
+        if let Some(entry_id) = self.clips.entry_id_for_request(request_or_created_at) {
+            db.set_twitch_clip_url(entry_id, Some(clip_url))?;
+            return Ok(Some(entry_id));
+        }
+        if let Some(entry_id) =
+            db.set_twitch_clip_url_by_request_id(request_or_created_at, clip_url)?
+        {
+            return Ok(Some(entry_id));
+        }
+        if self.has_unique_saved_timestamp(request_or_created_at) {
+            return db.set_twitch_clip_url_by_created_at(request_or_created_at, clip_url);
+        }
+        Ok(None)
     }
 
     /// Attaches a Twitch clip URL to a mined word identified by its unique `request_id`
@@ -1107,54 +1409,19 @@ impl BankState {
         request_or_created_at: i64,
         clip_url: &str,
     ) -> anyhow::Result<bool> {
-        self.prune_pending_clips();
-        let matched_id = {
-            let guard = self
-                .db
-                .lock()
-                .map_err(|_| anyhow::anyhow!("bank database lock poisoned"))?;
-            let db = guard
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("mining bank database is not available"))?;
-            if let Some(&entry_id) = self.request_to_entry_id.get(&request_or_created_at) {
-                db.set_twitch_clip_url(entry_id, Some(clip_url))?;
-                Some(entry_id)
-            } else if let Some(entry_id) =
-                db.set_twitch_clip_url_by_request_id(request_or_created_at, clip_url)?
-            {
-                Some(entry_id)
-            } else {
-                let matching_in_mem = self
-                    .entries
-                    .iter()
-                    .filter(|e| e.created_at == request_or_created_at)
-                    .count();
-                let in_flight_for_ts = self
-                    .pending
-                    .lock()
-                    .ok()
-                    .and_then(|p| {
-                        p.as_ref().map(|r| {
-                            r.request_id == request_or_created_at
-                                || r.created_at == request_or_created_at
-                        })
-                    })
-                    .unwrap_or(false);
-                if matching_in_mem == 1 && !in_flight_for_ts {
-                    db.set_twitch_clip_url_by_created_at(request_or_created_at, clip_url)?
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(id) = matched_id {
-            self.record_request_entry_id(request_or_created_at, id);
+        self.clips.prune_pending_clips();
+        if let Some(id) = self.persist_clip_for_key(request_or_created_at, clip_url)? {
+            self.clips.record_request_entry_id(RequestEntryLink {
+                request_id: request_or_created_at,
+                entry_id: id,
+            });
             if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
                 entry.twitch_clip_url = Some(clip_url.to_string());
             }
             return Ok(true);
         }
-        self.insert_pending_clip(request_or_created_at, clip_url.to_string());
+        self.clips
+            .insert_pending_clip(request_or_created_at, clip_url.to_string());
         Ok(false)
     }
 
@@ -1165,7 +1432,7 @@ impl BankState {
 
     /// True while a mining request is waiting for a capture or being saved, or copying a screenshot.
     pub fn is_busy(&self) -> bool {
-        !self.in_flight.is_empty() || self.copying_screenshot.is_some()
+        !self.channels.in_flight.is_empty() || self.copying_screenshot.is_some()
     }
 
     pub fn delete(&mut self, id: i64) -> anyhow::Result<()> {
@@ -1178,14 +1445,10 @@ impl BankState {
             db.delete(id)?;
         }
         self.entries.retain(|e| e.id != id);
-        self.entries_revision = self.entries_revision.wrapping_add(1);
-        self.entry_tags_lower.remove(&id);
-        self.formatted_dates.remove(&id);
+        self.caches.remove_entry(id);
         self.card_heights.remove(&id);
-        self.entry_sequences.remove(&id);
         self.thumbnails.remove(&id);
-        self.dict_entries.remove(&id);
-        if self.enlarged.as_ref().map_or(false, |(eid, _)| *eid == id) {
+        if self.enlarged.as_ref().is_some_and(|(eid, _)| *eid == id) {
             self.enlarged = None;
         }
         if self.copying_screenshot == Some(id) {
@@ -1212,30 +1475,22 @@ impl BankState {
 
     /// Returns the (cached) renderable dictionary entry stored with a bank entry,
     /// enriching it with pitch accents from `pitch_db` if none were stored.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn dict_entry_with_pitch(
         &mut self,
         entry: &BankEntryMeta,
         pitch_db: Option<&crate::dict::PitchDatabase>,
     ) -> Option<Arc<TermEntry>> {
-        self.dict_entries
+        self.caches
+            .dict_entries
             .entry(entry.id)
-            .or_insert_with(|| {
-                let mut parsed =
-                    entry_from_json(&entry.term, &entry.reading, &entry.definition_json)?;
-                if parsed.pitches.is_empty() {
-                    if let Some(pdb) = pitch_db {
-                        parsed.pitches = pdb.get_pitches(&entry.term, &entry.reading);
-                    }
-                }
-                Some(Arc::new(parsed))
-            })
+            .or_insert_with(|| parse_entry_with_pitch(entry, pitch_db))
             .clone()
     }
 
     /// Returns the pitch accent patterns for `entry`, using the stored definition JSON
     /// or falling back to `pitch_db`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn pitches_for_entry(
         &mut self,
         entry: &BankEntryMeta,
@@ -1244,72 +1499,58 @@ impl BankState {
         if let Some(de) = self.dict_entry_with_pitch(entry, pitch_db) {
             return de.pitches.clone();
         }
+        let key = crate::dict::models::TermKey::new(&entry.term, &entry.reading);
         pitch_db
-            .map(|pdb| pdb.get_pitches(&entry.term, &entry.reading))
+            .map(|pdb| pdb.get_pitches(&key))
             .unwrap_or_default()
+    }
+
+    fn persist_pitch_backfill(&self, updates: &[(i64, String)], rev: &str) -> bool {
+        let Ok(guard) = self.db.lock() else {
+            return true;
+        };
+        let Some(db) = guard.as_ref() else {
+            return true;
+        };
+        if !updates.is_empty() {
+            if let Err(e) = db.update_definition_jsons(updates) {
+                tracing::warn!("Failed to persist backfilled pitch accents to bank.db: {e}");
+                return false;
+            }
+        }
+        if let Err(e) = db.set_meta_value(BankMetaKey::PitchBackfillRevision, rev) {
+            tracing::warn!("Failed to persist pitch_backfill_revision to bank.db: {e}");
+        }
+        true
     }
 
     /// Backfills pitch accent patterns for all already-mined words in the bank using `pitch_db`,
     /// persisting updated `definition_json` values to SQLite. Returns the number of entries updated.
     pub fn backfill_pitches(&mut self, pitch_db: &crate::dict::PitchDatabase) -> usize {
         if self.entries.is_empty() {
-            self.dict_entries.clear();
+            self.caches.dict_entries.clear();
             return 0;
         }
-        let max_id = self.entries.iter().map(|e| e.id).max().unwrap_or(0);
-        let rev = format!(
-            "{}|len={}|max_id={}",
-            pitch_db.fingerprint(),
-            self.entries.len(),
-            max_id
-        );
-        if self.last_pitch_backfill_revision.as_deref() == Some(rev.as_str()) {
+        let rev = compute_pitch_backfill_revision(&self.entries, pitch_db);
+        if self.caches.last_pitch_backfill_revision.as_deref() == Some(rev.as_str()) {
             return 0;
         }
-
-        let mut updates = Vec::new();
-        for entry in &mut self.entries {
-            let pitches = pitch_db.get_pitches(&entry.term, &entry.reading);
-            if let Some(mut parsed) =
-                entry_from_json(&entry.term, &entry.reading, &entry.definition_json)
-            {
-                if parsed.pitches != pitches {
-                    parsed.pitches = pitches;
-                    let new_json = entry_to_json(&parsed);
-                    entry.definition_json = new_json.clone();
-                    updates.push((entry.id, new_json));
-                }
-            }
+        let updates: Vec<(i64, String)> = self
+            .entries
+            .iter_mut()
+            .filter_map(|entry| apply_pitch_to_entry(entry, pitch_db))
+            .collect();
+        if self.persist_pitch_backfill(&updates, &rev) {
+            self.caches.last_pitch_backfill_revision = Some(rev);
         }
-        let mut persist_ok = true;
-        if let Ok(guard) = self.db.lock() {
-            if let Some(db) = guard.as_ref() {
-                if !updates.is_empty() {
-                    if let Err(e) = db.update_definition_jsons(&updates) {
-                        tracing::warn!(
-                            "Failed to persist backfilled pitch accents to bank.db: {e}"
-                        );
-                        persist_ok = false;
-                    }
-                }
-                if persist_ok {
-                    if let Err(e) = db.set_meta_value("pitch_backfill_revision", &rev) {
-                        tracing::warn!("Failed to persist pitch_backfill_revision to bank.db: {e}");
-                    }
-                }
-            }
-        }
-        if persist_ok {
-            self.last_pitch_backfill_revision = Some(rev);
-        }
-        self.dict_entries.clear();
+        self.caches.dict_entries.clear();
         self.card_heights.clear();
         updates.len()
     }
 
     /// Clears cached dictionary entries (e.g. when the pitch dictionary is removed or replaced).
     pub fn invalidate_dict_entries_cache(&mut self) {
-        self.dict_entries.clear();
+        self.caches.dict_entries.clear();
         self.card_heights.clear();
     }
 
@@ -1321,29 +1562,22 @@ impl BankState {
         pitch_db_mutex: &Mutex<Option<crate::dict::PitchDatabase>>,
     ) -> (Option<Arc<TermEntry>>, Vec<crate::dict::PitchAccent>) {
         let entry_id = self.entries[idx].id;
-        if let Some(Some(cached)) = self.dict_entries.get(&entry_id) {
+        if let Some(Some(cached)) = self.caches.dict_entries.get(&entry_id) {
             return (Some(Arc::clone(cached)), Vec::new());
         }
         let pitch_guard = pitch_db_mutex.lock().ok();
         let pitch_db = pitch_guard.as_ref().and_then(|g| g.as_ref());
         let entry = &self.entries[idx];
         let de = self
+            .caches
             .dict_entries
             .entry(entry_id)
-            .or_insert_with(|| {
-                let mut parsed =
-                    entry_from_json(&entry.term, &entry.reading, &entry.definition_json)?;
-                if parsed.pitches.is_empty() {
-                    if let Some(pdb) = pitch_db {
-                        parsed.pitches = pdb.get_pitches(&entry.term, &entry.reading);
-                    }
-                }
-                Some(Arc::new(parsed))
-            })
+            .or_insert_with(|| parse_entry_with_pitch(entry, pitch_db))
             .clone();
         let fallback_pitches = if de.is_none() {
+            let key = crate::dict::models::TermKey::new(&entry.term, &entry.reading);
             pitch_db
-                .map(|pdb| pdb.get_pitches(&entry.term, &entry.reading))
+                .map(|pdb| pdb.get_pitches(&key))
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -1359,7 +1593,7 @@ impl BankState {
         pitch_db_mutex: &Mutex<Option<crate::dict::PitchDatabase>>,
     ) -> Vec<crate::dict::PitchAccent> {
         let entry_id = self.entries[idx].id;
-        if let Some(Some(cached)) = self.dict_entries.get(&entry_id) {
+        if let Some(Some(cached)) = self.caches.dict_entries.get(&entry_id) {
             return cached.pitches.clone();
         }
         let (de, fallback) = self.dict_entry_and_pitches_at(idx, pitch_db_mutex);
@@ -1393,16 +1627,6 @@ impl BankState {
         texture
     }
 
-    /// Loads (and caches) the thumbnail texture for an entry.
-    #[allow(dead_code)]
-    pub fn thumbnail(
-        &mut self,
-        ctx: &egui::Context,
-        entry: &BankEntryMeta,
-    ) -> Option<egui::TextureHandle> {
-        self.thumbnail_by_id(ctx, entry.id, entry.has_screenshot)
-    }
-
     /// Loads the full screenshot of an entry and shows it enlarged.
     pub fn enlarge(&mut self, ctx: &egui::Context, id: i64) {
         let bytes = self
@@ -1425,8 +1649,51 @@ impl BankState {
 
     /// Clone of the event sender for background tasks.
     pub fn event_sender(&self) -> Sender<BankEvent> {
-        self.event_tx.clone()
+        self.channels.event_tx.clone()
     }
+}
+
+fn parse_entry_with_pitch(
+    entry: &BankEntryMeta,
+    pitch_db: Option<&crate::dict::PitchDatabase>,
+) -> Option<Arc<TermEntry>> {
+    let mut parsed = entry_from_meta(entry)?;
+    if parsed.pitches.is_empty() {
+        if let Some(pdb) = pitch_db {
+            let key = crate::dict::models::TermKey::new(&entry.term, &entry.reading);
+            parsed.pitches = pdb.get_pitches(&key);
+        }
+    }
+    Some(Arc::new(parsed))
+}
+
+fn compute_pitch_backfill_revision(
+    entries: &[BankEntryMeta],
+    pitch_db: &crate::dict::PitchDatabase,
+) -> String {
+    let max_id = entries.iter().map(|e| e.id).max().unwrap_or(0);
+    format!(
+        "{}|len={}|max_id={}",
+        pitch_db.fingerprint(),
+        entries.len(),
+        max_id
+    )
+}
+
+fn apply_pitch_to_entry(
+    entry: &mut BankEntryMeta,
+    pitch_db: &crate::dict::PitchDatabase,
+) -> Option<(i64, String)> {
+    let key = crate::dict::models::TermKey::new(&entry.term, &entry.reading);
+    let pitches = pitch_db.get_pitches(&key);
+    let mut parsed = entry_from_meta(entry)?;
+    if parsed.pitches == pitches {
+        return None;
+    }
+    parsed.pitches = pitches;
+    let new_json = entry_to_json(&parsed);
+    entry.definition_json = new_json.clone();
+    Some((entry.id, new_json))
 }
 
 impl Default for BankState {
@@ -1464,60 +1731,97 @@ pub fn current_local_day() -> Option<(i32, i32)> {
     }
 }
 
-/// Formats a unix-millisecond timestamp using a single `localtime_r` call, displaying
-/// `Today HH:MM` or `Yesterday HH:MM` when matching `today = Some((now_year, now_yday))`.
-pub fn format_friendly_timestamp_with_day(ms: i64, today: Option<(i32, i32)>) -> String {
+fn local_datetime_from_ms(ms: i64) -> Option<LocalDateTime> {
     let secs = (ms / 1000) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&secs, &mut tm).is_null() } {
-        return String::new();
+        return None;
     }
+    Some(LocalDateTime {
+        year: tm.tm_year,
+        month: tm.tm_mon,
+        day: tm.tm_mday,
+        yday: tm.tm_yday,
+        hour: tm.tm_hour,
+        minute: tm.tm_min,
+    })
+}
+
+fn format_friendly_local_datetime(dt: LocalDateTime, today: Option<(i32, i32)>) -> String {
     if let Some((now_year, now_yday)) = today {
-        if now_year == tm.tm_year && now_yday == tm.tm_yday {
-            return format!("Today {:02}:{:02}", tm.tm_hour, tm.tm_min);
+        if now_year == dt.year && now_yday == dt.yday {
+            return format!("Today {:02}:{:02}", dt.hour, dt.minute);
         }
-        if now_year == tm.tm_year && now_yday == tm.tm_yday + 1 {
-            return format!("Yesterday {:02}:{:02}", tm.tm_hour, tm.tm_min);
+        if now_year == dt.year && now_yday == dt.yday + 1 {
+            return format!("Yesterday {:02}:{:02}", dt.hour, dt.minute);
         }
     }
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
+        dt.year + 1900,
+        dt.month + 1,
+        dt.day,
+        dt.hour,
+        dt.minute
     )
 }
 
-/// Formats a unix-millisecond timestamp in local time as `YYYY-MM-DD HH:MM`.
-#[allow(dead_code)]
-pub fn format_timestamp(ms: i64) -> String {
-    let secs = (ms / 1000) as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
-    if !ok {
-        return String::new();
-    }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
+/// Formats a unix-millisecond timestamp using a single `localtime_r` call, displaying
+/// `Today HH:MM` or `Yesterday HH:MM` when matching `today = Some((now_year, now_yday))`.
+pub fn format_friendly_timestamp_with_day(ms: i64, today: Option<(i32, i32)>) -> String {
+    local_datetime_from_ms(ms)
+        .map(|dt| format_friendly_local_datetime(dt, today))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn meta_with_json(term: &str, reading: &str, definition_json: &str) -> BankEntryMeta {
+        BankEntryMeta {
+            id: 0,
+            created_at: 0,
+            term: term.into(),
+            reading: reading.into(),
+            definition_text: String::new(),
+            definition_json: definition_json.into(),
+            sentence: String::new(),
+            word_range: (0, 0),
+            has_screenshot: false,
+            tag: None,
+            twitch_clip_url: None,
+        }
+    }
+
+    fn query_entry(term: &str, reading: &str, sequence: i64) -> TermEntry {
+        TermEntry {
+            term: term.into(),
+            reading: reading.into(),
+            definition_tags: None,
+            rules: String::new(),
+            score: 0.0,
+            glossary: vec![],
+            sequence,
+            term_tags: None,
+            inflection_reasons: vec![],
+            frequency: None,
+            pitches: vec![],
+            custom_name_id: None,
+            custom_tag: None,
+        }
+    }
+
     #[test]
     fn screenshot_is_capped_to_720p_with_small_thumbnail() {
-        let (w, h) = (1920u32, 1080u32);
-        let pixels = vec![128u8; (w * h * 4) as usize];
-        let (full, thumb) = encode_screenshot(pixels, w, h).unwrap();
+        let (width, height) = (1920u32, 1080u32);
+        let pixels = vec![128u8; (width * height * 4) as usize];
+        let (full, thumb) = encode_screenshot(RawScreenshot {
+            pixels,
+            width,
+            height,
+        })
+        .unwrap();
         let full = image::load_from_memory(&full).unwrap();
         assert_eq!((full.width(), full.height()), (1280, 720));
         let thumb = image::load_from_memory(&thumb).unwrap();
@@ -1526,8 +1830,13 @@ mod tests {
 
     #[test]
     fn small_screenshots_are_not_upscaled() {
-        let (w, h) = (640u32, 480u32);
-        let (full, thumb) = encode_screenshot(vec![0u8; (w * h * 4) as usize], w, h).unwrap();
+        let (width, height) = (640u32, 480u32);
+        let (full, thumb) = encode_screenshot(RawScreenshot {
+            pixels: vec![0u8; (width * height * 4) as usize],
+            width,
+            height,
+        })
+        .unwrap();
         let full = image::load_from_memory(&full).unwrap();
         assert_eq!((full.width(), full.height()), (640, 480));
         let thumb = image::load_from_memory(&thumb).unwrap();
@@ -1579,7 +1888,7 @@ mod tests {
         assert!(!json.contains("example-sentence"));
         assert!(json.contains("hot"));
 
-        let parsed = entry_from_json("x", "y", &json).unwrap();
+        let parsed = entry_from_meta(&meta_with_json("x", "y", &json)).unwrap();
         assert_eq!(parsed.term, "暑い");
         assert_eq!(parsed.reading, "あつい");
         assert_eq!(parsed.definition_tags.as_deref(), Some("adj-i"));
@@ -1592,7 +1901,7 @@ mod tests {
     #[test]
     fn entries_from_older_format_still_parse() {
         let old = r#"{"definition_tags":"n","term_tags":null,"inflection_reasons":[],"glossary":["cat"]}"#;
-        let parsed = entry_from_json("猫", "ねこ", old).unwrap();
+        let parsed = entry_from_meta(&meta_with_json("猫", "ねこ", old)).unwrap();
         assert_eq!(parsed.term, "猫");
         assert_eq!(parsed.reading, "ねこ");
         assert!(parsed.frequency.is_none());
@@ -1623,10 +1932,7 @@ mod tests {
         let request = MineRequest::from_lookup(&entry, text, (8, 10), bank.mining_tag());
         assert_eq!(request.sentence, "今日は暑いね。");
         assert!(bank.request_mine(request.clone()));
-        assert_eq!(
-            bank.status("暑い", "あつい", "今日は暑いね。"),
-            MineStatus::Pending
-        );
+        assert_eq!(bank.status(&entry, "今日は暑いね。"), MineStatus::Pending);
         assert!(
             !bank.request_mine(request),
             "duplicates are rejected while in flight"
@@ -1650,19 +1956,13 @@ mod tests {
         assert_eq!(bank.entries.len(), 1);
         assert!(bank.entries[0].has_screenshot);
         assert_eq!(bank.entries[0].definition_text, "hot");
-        assert_eq!(
-            bank.status("暑い", "あつい", "今日は暑いね。"),
-            MineStatus::Mined
-        );
+        assert_eq!(bank.status(&entry, "今日は暑いね。"), MineStatus::Mined);
         assert_eq!(bank.entries[0].tag, None);
 
         let id = bank.entries[0].id;
         bank.delete(id).unwrap();
         assert!(bank.entries.is_empty());
-        assert_eq!(
-            bank.status("暑い", "あつい", "今日は暑いね。"),
-            MineStatus::Available
-        );
+        assert_eq!(bank.status(&entry, "今日は暑いね。"), MineStatus::Available);
     }
 
     fn mine_and_wait(bank: &mut BankState, term: &str, sentence: &str) -> i64 {
@@ -1796,23 +2096,20 @@ mod tests {
         let id = bank.entries.iter().find(|e| e.term == "熱い").unwrap().id;
 
         // Exact match with sequence 101
-        assert!(bank.is_entry_mined("熱い", "あつい", 101));
+        assert!(bank.is_entry_mined(&query_entry("熱い", "あつい", 101)));
         // Different sequence (e.g. another definition of the same word) does not match
-        assert!(!bank.is_entry_mined("熱い", "あつい", 102));
+        assert!(!bank.is_entry_mined(&query_entry("熱い", "あつい", 102)));
         // Different headword does not match
-        assert!(!bank.is_entry_mined("厚い", "あつい", 101));
-        assert!(!bank.is_entry_mined("暑い", "あつい", 101));
+        assert!(!bank.is_entry_mined(&query_entry("厚い", "あつい", 101)));
+        assert!(!bank.is_entry_mined(&query_entry("暑い", "あつい", 101)));
 
         // When looked up in another sentence, status() for the sentence is Available, but is_entry_mined is true!
-        assert_eq!(
-            bank.status("熱い", "あつい", "別の文。"),
-            MineStatus::Available
-        );
-        assert!(bank.is_entry_mined("熱い", "あつい", 101));
+        assert_eq!(bank.status(&entry1, "別の文。"), MineStatus::Available);
+        assert!(bank.is_entry_mined(&query_entry("熱い", "あつい", 101)));
 
         // Delete entry clears is_entry_mined
         bank.delete(id).unwrap();
-        assert!(!bank.is_entry_mined("熱い", "あつい", 101));
+        assert!(!bank.is_entry_mined(&query_entry("熱い", "あつい", 101)));
 
         // Test fallback when sequence is 0
         let entry_zero = TermEntry {
@@ -1840,11 +2137,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // sequence 0 matches when sequence is 0
-        assert!(bank.is_entry_mined("林檎", "りんご", 0));
+        assert!(bank.is_entry_mined(&query_entry("林檎", "りんご", 0)));
         // sequence 0 in bank also matches if queried with non-zero sequence as fallback
-        assert!(bank.is_entry_mined("林檎", "りんご", 999));
+        assert!(bank.is_entry_mined(&query_entry("林檎", "りんご", 999)));
         // different reading does not match
-        assert!(!bank.is_entry_mined("林檎", "みかん", 0));
+        assert!(!bank.is_entry_mined(&query_entry("林檎", "みかん", 0)));
     }
 
     #[test]
@@ -2162,12 +2459,7 @@ mod tests {
             .unwrap()
             .list_meta()
             .unwrap();
-        let reloaded_entry = entry_from_json(
-            &reloaded[0].term,
-            &reloaded[0].reading,
-            &reloaded[0].definition_json,
-        )
-        .unwrap();
+        let reloaded_entry = entry_from_meta(&reloaded[0]).unwrap();
         assert_eq!(reloaded_entry.pitches.len(), 1);
         assert_eq!(
             reloaded_entry.pitches[0].pattern,
@@ -2364,8 +2656,8 @@ mod tests {
         }
 
         let mut bank = BankState::with_database(Some(BankDatabase::open(&db_path).unwrap()), None);
-        assert!(bank.is_entry_mined("猫", "ねこ", 777));
-        assert!(bank.is_entry_mined("犬", "いぬ", 888));
+        assert!(bank.is_entry_mined(&query_entry("猫", "ねこ", 777)));
+        assert!(bank.is_entry_mined(&query_entry("犬", "いぬ", 888)));
 
         // Verify `with_database` persisted the backfilled sequences back into SQLite.
         let persisted_seqs = bank
@@ -2395,8 +2687,8 @@ mod tests {
             .definition_json = "not valid json".into();
 
         bank.delete(inu_id).unwrap();
-        assert!(!bank.is_entry_mined("犬", "いぬ", 888));
-        assert!(bank.is_entry_mined("猫", "ねこ", 777));
+        assert!(!bank.is_entry_mined(&query_entry("犬", "いぬ", 888)));
+        assert!(bank.is_entry_mined(&query_entry("猫", "ねこ", 777)));
     }
 
     #[test]
@@ -2412,12 +2704,12 @@ mod tests {
         let first = bank.visible_indices_cached();
         assert_eq!(first.len(), 1);
         assert_eq!(bank.entries[first[0]].id, a);
-        assert_eq!(bank.visible_cache_misses, 1);
+        assert_eq!(bank.caches.visible_cache_misses, 1);
 
         // Repeated calls with unchanged revision & filter hit the cache without recomputing.
         let second = bank.visible_indices_cached();
         assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(bank.visible_cache_misses, 1);
+        assert_eq!(bank.caches.visible_cache_misses, 1);
 
         // Updating a tag updates `entry_tags_lower`, invalidates `visible_cache`, and clears `card_heights`.
         bank.prepare_card_heights(200);
@@ -2427,7 +2719,7 @@ mod tests {
         assert!(!bank.card_heights.contains_key(&b));
         let third = bank.visible_indices_cached();
         assert_eq!(third.len(), 2);
-        assert_eq!(bank.visible_cache_misses, 2);
+        assert_eq!(bank.caches.visible_cache_misses, 2);
 
         // Width bucket or compact_mode change invalidates `card_heights`.
         bank.prepare_card_heights(200);
@@ -2437,12 +2729,58 @@ mod tests {
 
         // Cached friendly date reuses the same Arc<str> within a calendar day and invalidates on day rollover.
         let day1 = Some((126, 100));
-        let d1 = bank.formatted_friendly_date(a, 1_700_000_000_000, day1);
-        let d2 = bank.formatted_friendly_date(a, 1_700_000_000_000, day1);
+        let date_key = EntryDateKey {
+            entry_id: a,
+            created_at: 1_700_000_000_000,
+        };
+        let d1 = bank.formatted_friendly_date(date_key, day1);
+        let d2 = bank.formatted_friendly_date(date_key, day1);
         assert!(Arc::ptr_eq(&d1, &d2));
         let day2 = Some((126, 101));
-        let d3 = bank.formatted_friendly_date(a, 1_700_000_000_000, day2);
+        let d3 = bank.formatted_friendly_date(date_key, day2);
         assert!(!Arc::ptr_eq(&d1, &d3));
         assert_eq!(&*d1, &*d3);
+    }
+
+    #[test]
+    fn test_format_friendly_local_datetime_today_yesterday_and_older() {
+        let dt = LocalDateTime {
+            year: 126,
+            month: 4,
+            day: 15,
+            yday: 134,
+            hour: 9,
+            minute: 5,
+        };
+        assert_eq!(
+            format_friendly_local_datetime(dt, Some((126, 134))),
+            "Today 09:05"
+        );
+        assert_eq!(
+            format_friendly_local_datetime(dt, Some((126, 135))),
+            "Yesterday 09:05"
+        );
+        assert_eq!(
+            format_friendly_local_datetime(dt, Some((126, 136))),
+            "2026-05-15 09:05"
+        );
+        assert_eq!(format_friendly_local_datetime(dt, None), "2026-05-15 09:05");
+    }
+
+    #[test]
+    fn test_build_new_custom_name_trims_and_canonicalizes_tag() {
+        let known = vec!["Final Fantasy 7".to_string()];
+        let input = CustomNameInput {
+            kanji: " 田中 ".into(),
+            furigana: " たなか ".into(),
+            source_tag: Some(" final fantasy 7 ".into()),
+            notes: Some("   ".into()),
+        };
+        let built = build_new_custom_name(&input, &known, 42_000);
+        assert_eq!(built.created_at, 42_000);
+        assert_eq!(built.kanji, "田中");
+        assert_eq!(built.furigana, "たなか");
+        assert_eq!(built.source_tag.as_deref(), Some("Final Fantasy 7"));
+        assert_eq!(built.notes, None);
     }
 }

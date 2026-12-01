@@ -91,20 +91,8 @@ impl SpringBoneWorld {
         if self.links.is_empty() {
             return;
         }
-
         if !self.initialized {
-            for (i, link) in self.links.iter().enumerate() {
-                let node_world = world_matrices
-                    .get(link.node_idx)
-                    .copied()
-                    .unwrap_or(root_transform);
-                let tail = node_world.transform_point3(link.local_bone_axis * link.bone_length);
-                self.states[i] = JointRuntimeState {
-                    prev_tail: tail,
-                    current_tail: tail,
-                };
-            }
-            self.initialized = true;
+            self.init_tails(root_transform, world_matrices);
             return;
         }
 
@@ -123,40 +111,31 @@ impl SpringBoneWorld {
         }
     }
 
+    fn init_tails(&mut self, root_transform: Mat4, world_matrices: &[Mat4]) {
+        for (state, link) in self.states.iter_mut().zip(&self.links) {
+            let node_world = world_matrices
+                .get(link.node_idx)
+                .copied()
+                .unwrap_or(root_transform);
+            let tail = node_world.transform_point3(link.local_bone_axis * link.bone_length);
+            *state = JointRuntimeState {
+                prev_tail: tail,
+                current_tail: tail,
+            };
+        }
+        self.initialized = true;
+    }
+
     fn refresh_world_colliders(&mut self, world_matrices: &[Mat4]) {
         self.world_colliders_scratch.clear();
-        for def in &self.colliders {
-            let m = world_matrices
-                .get(def.node_idx)
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let (_, _, _) = m.to_scale_rotation_translation();
-            match def.shape {
-                SpringColliderShape::Sphere { offset, radius } => {
-                    let p0 = m.transform_point3(offset);
-                    self.world_colliders_scratch.push(WorldCollider {
-                        p0,
-                        p1: p0,
-                        radius,
-                        is_capsule: false,
-                    });
-                }
-                SpringColliderShape::Capsule {
-                    offset,
-                    tail,
-                    radius,
-                } => {
-                    let p0 = m.transform_point3(offset);
-                    let p1 = m.transform_point3(tail);
-                    self.world_colliders_scratch.push(WorldCollider {
-                        p0,
-                        p1,
-                        radius,
-                        is_capsule: true,
-                    });
-                }
-            }
-        }
+        self.world_colliders_scratch
+            .extend(self.colliders.iter().map(|def| {
+                let m = world_matrices
+                    .get(def.node_idx)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                world_collider_from_def(def.shape, m)
+            }));
     }
 
     fn substep(
@@ -167,89 +146,46 @@ impl SpringBoneWorld {
         world_matrices: &mut [Mat4],
     ) {
         self.refresh_world_colliders(world_matrices);
-
-        for (i, link) in self.links.iter().enumerate() {
-            let parent_world = link
-                .parent_node_idx
-                .and_then(|p| world_matrices.get(p).copied())
-                .unwrap_or(root_transform);
-            let (_, parent_rot, _) = parent_world.to_scale_rotation_translation();
-            let head_pos = parent_world.transform_point3(link.local_rest_pos);
-
-            // Prevent extreme teleports if model was reset or moved sharply
-            let max_stretch = (link.bone_length * 3.5).max(0.25);
-            if (self.states[i].current_tail - head_pos).length_squared() > max_stretch * max_stretch
-            {
-                let reset_tail = head_pos
-                    + (parent_rot * link.local_rest_rot * link.local_bone_axis) * link.bone_length;
-                self.states[i].current_tail = reset_tail;
-                self.states[i].prev_tail = reset_tail;
-            }
-
-            let state = &mut self.states[i];
-            let inertia =
-                (state.current_tail - state.prev_tail) * (1.0 - link.drag_force.clamp(0.0, 1.0));
-            let rest_world_rot = parent_rot * link.local_rest_rot;
-            let stiffness_vec = (rest_world_rot * link.local_bone_axis) * (link.stiffness * dt);
-            let gravity_vec = link.gravity_dir * (link.gravity_power * dt);
-
-            let mut next_tail = state.current_tail + inertia + stiffness_vec + gravity_vec;
-            let dir = (next_tail - head_pos).normalize_or_zero();
-            if dir.length_squared() > 1e-8 {
-                next_tail = head_pos + dir * link.bone_length;
-            } else {
-                next_tail = head_pos + (rest_world_rot * link.local_bone_axis) * link.bone_length;
-            }
-
-            // Collider resolution (spheres & capsules)
-            for &col_idx in &link.collider_indices {
-                let Some(col) = self.world_colliders_scratch.get(col_idx) else {
-                    continue;
-                };
-                let closest = if col.is_capsule {
-                    closest_point_on_segment(col.p0, col.p1, next_tail)
-                } else {
-                    col.p0
-                };
-                let r_sum = link.hit_radius + col.radius;
-                let diff = next_tail - closest;
-                let dist_sq = diff.length_squared();
-                if dist_sq < r_sum * r_sum {
-                    let push_dir = if dist_sq > 1e-10 {
-                        diff / dist_sq.sqrt()
-                    } else {
-                        Vec3::Z
-                    };
-                    next_tail = closest + push_dir * r_sum;
-                    let clamped_dir = (next_tail - head_pos).normalize_or_zero();
-                    if clamped_dir.length_squared() > 1e-8 {
-                        next_tail = head_pos + clamped_dir * link.bone_length;
-                    }
-                }
-            }
-
-            state.prev_tail = state.current_tail;
-            state.current_tail = next_tail;
-
-            let new_dir_world = (next_tail - head_pos).normalize_or_zero();
-            let rest_dir_world = (rest_world_rot * link.local_bone_axis).normalize_or_zero();
-            if new_dir_world.length_squared() > 1e-8 && rest_dir_world.length_squared() > 1e-8 {
-                let delta_world = Quat::from_rotation_arc(rest_dir_world, new_dir_world);
-                let new_local_rot =
-                    (parent_rot.inverse() * delta_world * rest_world_rot).normalize();
-                if let Some(slot) = local_rotations.get_mut(link.node_idx) {
-                    *slot = new_local_rot;
-                }
-                if let Some(wm) = world_matrices.get_mut(link.node_idx) {
-                    *wm = parent_world
-                        * Mat4::from_scale_rotation_translation(
-                            link.local_rest_scale,
-                            new_local_rot,
-                            link.local_rest_pos,
-                        );
-                }
-            }
+        let step_ctx = SubstepContext { dt, root_transform };
+        for i in 0..self.links.len() {
+            self.step_joint(i, step_ctx, local_rotations, world_matrices);
         }
+    }
+
+    fn step_joint(
+        &mut self,
+        joint_idx: usize,
+        ctx: SubstepContext,
+        local_rotations: &mut [Quat],
+        world_matrices: &mut [Mat4],
+    ) {
+        let link = &self.links[joint_idx];
+        let parent_world = resolve_parent_world(link, ctx.root_transform, world_matrices);
+        let (_, parent_rot, _) = parent_world.to_scale_rotation_translation();
+        let head_pos = parent_world.transform_point3(link.local_rest_pos);
+        let rest_world_rot = parent_rot * link.local_rest_rot;
+
+        let state = &mut self.states[joint_idx];
+        reset_if_overstretched(state, link, head_pos, rest_world_rot);
+        let frame = JointRestFrame {
+            head_pos,
+            rest_world_rot,
+            dt: ctx.dt,
+        };
+        let integrated = integrate_joint_tail(state, link, frame);
+        let next_tail =
+            resolve_tail_collisions(&self.world_colliders_scratch, link, head_pos, integrated);
+        state.prev_tail = state.current_tail;
+        state.current_tail = next_tail;
+
+        let target = JointProjection {
+            parent_world,
+            parent_rot,
+            head_pos,
+            rest_world_rot,
+            tail_pos: next_tail,
+        };
+        apply_joint_projection(link, &target, local_rotations, world_matrices);
     }
 
     fn apply_current_tails(
@@ -258,33 +194,176 @@ impl SpringBoneWorld {
         local_rotations: &mut [Quat],
         world_matrices: &mut [Mat4],
     ) {
-        for (i, link) in self.links.iter().enumerate() {
-            let parent_world = link
-                .parent_node_idx
-                .and_then(|p| world_matrices.get(p).copied())
-                .unwrap_or(root_transform);
+        for (state, link) in self.states.iter().zip(&self.links) {
+            let parent_world = resolve_parent_world(link, root_transform, world_matrices);
             let (_, parent_rot, _) = parent_world.to_scale_rotation_translation();
-            let head_pos = parent_world.transform_point3(link.local_rest_pos);
-            let rest_world_rot = parent_rot * link.local_rest_rot;
-            let new_dir_world = (self.states[i].current_tail - head_pos).normalize_or_zero();
-            let rest_dir_world = (rest_world_rot * link.local_bone_axis).normalize_or_zero();
-            if new_dir_world.length_squared() > 1e-8 && rest_dir_world.length_squared() > 1e-8 {
-                let delta_world = Quat::from_rotation_arc(rest_dir_world, new_dir_world);
-                let new_local_rot =
-                    (parent_rot.inverse() * delta_world * rest_world_rot).normalize();
-                if let Some(slot) = local_rotations.get_mut(link.node_idx) {
-                    *slot = new_local_rot;
-                }
-                if let Some(wm) = world_matrices.get_mut(link.node_idx) {
-                    *wm = parent_world
-                        * Mat4::from_scale_rotation_translation(
-                            link.local_rest_scale,
-                            new_local_rot,
-                            link.local_rest_pos,
-                        );
-                }
+            let target = JointProjection {
+                parent_world,
+                parent_rot,
+                head_pos: parent_world.transform_point3(link.local_rest_pos),
+                rest_world_rot: parent_rot * link.local_rest_rot,
+                tail_pos: state.current_tail,
+            };
+            apply_joint_projection(link, &target, local_rotations, world_matrices);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SubstepContext {
+    dt: f32,
+    root_transform: Mat4,
+}
+
+#[derive(Clone, Copy)]
+struct JointRestFrame {
+    head_pos: Vec3,
+    rest_world_rot: Quat,
+    dt: f32,
+}
+
+struct JointProjection {
+    parent_world: Mat4,
+    parent_rot: Quat,
+    head_pos: Vec3,
+    rest_world_rot: Quat,
+    tail_pos: Vec3,
+}
+
+fn world_collider_from_def(shape: SpringColliderShape, m: Mat4) -> WorldCollider {
+    match shape {
+        SpringColliderShape::Sphere { offset, radius } => {
+            let p0 = m.transform_point3(offset);
+            WorldCollider {
+                p0,
+                p1: p0,
+                radius,
+                is_capsule: false,
             }
         }
+        SpringColliderShape::Capsule {
+            offset,
+            tail,
+            radius,
+        } => WorldCollider {
+            p0: m.transform_point3(offset),
+            p1: m.transform_point3(tail),
+            radius,
+            is_capsule: true,
+        },
+    }
+}
+
+fn resolve_parent_world(
+    link: &SpringJointLink,
+    root_transform: Mat4,
+    world_matrices: &[Mat4],
+) -> Mat4 {
+    link.parent_node_idx
+        .and_then(|p| world_matrices.get(p).copied())
+        .unwrap_or(root_transform)
+}
+
+fn reset_if_overstretched(
+    state: &mut JointRuntimeState,
+    link: &SpringJointLink,
+    head_pos: Vec3,
+    rest_world_rot: Quat,
+) {
+    let max_stretch = (link.bone_length * 3.5).max(0.25);
+    if (state.current_tail - head_pos).length_squared() > max_stretch * max_stretch {
+        let reset_tail = head_pos + (rest_world_rot * link.local_bone_axis) * link.bone_length;
+        state.current_tail = reset_tail;
+        state.prev_tail = reset_tail;
+    }
+}
+
+fn integrate_joint_tail(
+    state: &JointRuntimeState,
+    link: &SpringJointLink,
+    frame: JointRestFrame,
+) -> Vec3 {
+    let inertia = (state.current_tail - state.prev_tail) * (1.0 - link.drag_force.clamp(0.0, 1.0));
+    let stiffness_vec = (frame.rest_world_rot * link.local_bone_axis) * (link.stiffness * frame.dt);
+    let gravity_vec = link.gravity_dir * (link.gravity_power * frame.dt);
+    let candidate = state.current_tail + inertia + stiffness_vec + gravity_vec;
+    let dir = (candidate - frame.head_pos).normalize_or_zero();
+    if dir.length_squared() > 1e-8 {
+        frame.head_pos + dir * link.bone_length
+    } else {
+        frame.head_pos + (frame.rest_world_rot * link.local_bone_axis) * link.bone_length
+    }
+}
+
+fn resolve_tail_collisions(
+    colliders: &[WorldCollider],
+    link: &SpringJointLink,
+    head_pos: Vec3,
+    initial_tail: Vec3,
+) -> Vec3 {
+    link.collider_indices
+        .iter()
+        .filter_map(|&idx| colliders.get(idx))
+        .fold(initial_tail, |tail, col| {
+            push_tail_out_of_collider(tail, col, link, head_pos)
+        })
+}
+
+fn push_tail_out_of_collider(
+    tail: Vec3,
+    col: &WorldCollider,
+    link: &SpringJointLink,
+    head_pos: Vec3,
+) -> Vec3 {
+    let closest = if col.is_capsule {
+        closest_point_on_segment(col.p0, col.p1, tail)
+    } else {
+        col.p0
+    };
+    let r_sum = link.hit_radius + col.radius;
+    let diff = tail - closest;
+    let dist_sq = diff.length_squared();
+    if dist_sq >= r_sum * r_sum {
+        return tail;
+    }
+    let push_dir = if dist_sq > 1e-10 {
+        diff / dist_sq.sqrt()
+    } else {
+        Vec3::Z
+    };
+    let pushed = closest + push_dir * r_sum;
+    let clamped_dir = (pushed - head_pos).normalize_or_zero();
+    if clamped_dir.length_squared() > 1e-8 {
+        head_pos + clamped_dir * link.bone_length
+    } else {
+        pushed
+    }
+}
+
+fn apply_joint_projection(
+    link: &SpringJointLink,
+    target: &JointProjection,
+    local_rotations: &mut [Quat],
+    world_matrices: &mut [Mat4],
+) {
+    let new_dir = (target.tail_pos - target.head_pos).normalize_or_zero();
+    let rest_dir = (target.rest_world_rot * link.local_bone_axis).normalize_or_zero();
+    if new_dir.length_squared() <= 1e-8 || rest_dir.length_squared() <= 1e-8 {
+        return;
+    }
+    let delta_world = Quat::from_rotation_arc(rest_dir, new_dir);
+    let new_local_rot =
+        (target.parent_rot.inverse() * delta_world * target.rest_world_rot).normalize();
+    if let Some(slot) = local_rotations.get_mut(link.node_idx) {
+        *slot = new_local_rot;
+    }
+    if let Some(wm) = world_matrices.get_mut(link.node_idx) {
+        *wm = target.parent_world
+            * Mat4::from_scale_rotation_translation(
+                link.local_rest_scale,
+                new_local_rot,
+                link.local_rest_pos,
+            );
     }
 }
 

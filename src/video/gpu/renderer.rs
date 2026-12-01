@@ -1,19 +1,26 @@
-use super::anime4k::{Anime4kUpscaler, Anime4kVariant};
-use super::beam::BeamRenderer;
-use super::fft_filter::FftFilter;
-use super::framegen::{FfxFrameGen, FfxFrameGenRunInfo, FrameGenPaintRequest};
-use super::fsr1::{Fsr1RunInfo, Fsr1Upscaler};
-use super::geometry::{OcrProjection, RenderedArea};
-use super::halo::HaloRenderer;
+use super::anime4k::{Anime4kUpscaleRequest, Anime4kUpscaler, Anime4kVariant};
+use super::beam::{BeamPaintTarget, BeamRenderer};
+use super::fft_filter::{FftApplyRequest, FftFilter};
+use super::framegen::{FfxFrameGen, FfxFrameGenRunInfo, FrameGenPaintRequest, FrameGenRequest};
+use super::fsr1::{Fsr1RunInfo, Fsr1UpscaleRequest, Fsr1Upscaler};
+use super::geometry::{BeamProjectionConfig, OcrProjection, RenderedArea, TexDims};
+use super::halo::{HaloPaintTarget, HaloRenderer};
 use super::params::{
     AudioReactiveShaderParams, BeamShaderParams, CathodeInterferenceShaderParams,
     GlassShaderParams, HaloShaderParams, ShaderParams,
 };
-use super::programs::*;
-use crate::video::types::{RawFrame, ScalerFilter};
+use super::programs::{
+    bind_fbo_color_texture, compile_program, configure_tex_2d_sampling, create_fullscreen_quad,
+    ShaderSourcePair, FS_AUDIO_REACTIVE, FS_BLIT, FS_CATHODE_INTERFERENCE, FS_CRT_GLASS,
+    FS_DEINTERLACE, FS_FINAL, FS_LINEARIZE, FS_MEDIAN_3X1, FS_NIGHT_GLOW, FS_PASSTHROUGH,
+    FS_PIXELATE, FS_POPUP, FS_RETRO_FRAME, FS_RETRO_MOUSE, FS_YUV_PLANAR, FS_YUYV_PACKED, VS_POPUP,
+    VS_RETRO_MOUSE, VS_SRC,
+};
+use crate::video::types::{ColorRange, RawFrame, ScalerFilter};
 use eframe::egui;
 use eframe::glow::{self, HasContext};
 use ffmpeg_next::format::Pixel;
+use std::cell::Cell;
 use std::num::NonZero;
 use std::sync::{Arc, Mutex};
 
@@ -56,246 +63,1409 @@ const RETRO_CURSOR_SPRITE: [&str; 24] = [
     "................",
 ];
 
+fn retro_cursor_pixel(ch: char) -> [u8; 4] {
+    match ch {
+        'B' => [0, 0, 0, 255],
+        'W' => [255, 255, 255, 255],
+        'S' => [0, 0, 0, 75],
+        _ => [0, 0, 0, 0],
+    }
+}
+
 fn generate_retro_cursor_pixels() -> [u8; (RETRO_CURSOR_WIDTH * RETRO_CURSOR_HEIGHT * 4) as usize] {
     let mut pixels = [0u8; (RETRO_CURSOR_WIDTH * RETRO_CURSOR_HEIGHT * 4) as usize];
-    for (y, row) in RETRO_CURSOR_SPRITE.iter().enumerate() {
-        for (x, ch) in row.chars().enumerate() {
-            if x >= RETRO_CURSOR_WIDTH as usize || y >= RETRO_CURSOR_HEIGHT as usize {
-                continue;
-            }
-            let idx = (y * RETRO_CURSOR_WIDTH as usize + x) * 4;
-            match ch {
-                'B' => {
-                    pixels[idx] = 0;
-                    pixels[idx + 1] = 0;
-                    pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 255;
-                }
-                'W' => {
-                    pixels[idx] = 255;
-                    pixels[idx + 1] = 255;
-                    pixels[idx + 2] = 255;
-                    pixels[idx + 3] = 255;
-                }
-                'S' => {
-                    pixels[idx] = 0;
-                    pixels[idx + 1] = 0;
-                    pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 75;
-                }
-                _ => {
-                    pixels[idx] = 0;
-                    pixels[idx + 1] = 0;
-                    pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 0;
-                }
-            }
-        }
-    }
+    let width = RETRO_CURSOR_WIDTH as usize;
+    let height = RETRO_CURSOR_HEIGHT as usize;
+    RETRO_CURSOR_SPRITE
+        .iter()
+        .take(height)
+        .enumerate()
+        .for_each(|(y, row)| {
+            row.chars().take(width).enumerate().for_each(|(x, ch)| {
+                let idx = (y * width + x) * 4;
+                pixels[idx..idx + 4].copy_from_slice(&retro_cursor_pixel(ch));
+            });
+        });
     pixels
 }
 
-pub struct CrtFilterRenderer {
-    passthrough_prog: glow::Program,
-    pixelate_prog: glow::Program,
-    median_prog: glow::Program,
-    final_prog: glow::Program,
-    yuv_planar_prog: glow::Program,
-    yuyv_packed_prog: glow::Program,
-    yuv_range_loc: glow::UniformLocation,
-    yuyv_range_loc: glow::UniformLocation,
-    yuv_overscan_loc: glow::UniformLocation,
-    yuyv_overscan_loc: glow::UniformLocation,
-    yuv_underscan_loc: glow::UniformLocation,
-    yuyv_underscan_loc: glow::UniformLocation,
-    yuv_brightness_loc: glow::UniformLocation,
-    yuyv_brightness_loc: glow::UniformLocation,
-    yuv_gamma_loc: glow::UniformLocation,
-    yuyv_gamma_loc: glow::UniformLocation,
-    median_mix_loc: glow::UniformLocation,
-    deinterlace_prog: glow::Program,
-    deinterlace_current_frame_loc: Option<glow::UniformLocation>,
-    deinterlace_prev_frame_loc: Option<glow::UniformLocation>,
-    deinterlace_prev_frame_2_loc: Option<glow::UniformLocation>,
-    deinterlace_has_prev2_loc: Option<glow::UniformLocation>,
-    deinterlace_mode_loc: glow::UniformLocation,
-    deinterlace_blend_loc: glow::UniformLocation,
-    deinterlace_motion_thresh_loc: glow::UniformLocation,
-    deinterlace_line_spacing_loc: glow::UniformLocation,
-    deinterlace_spatial_mix_loc: glow::UniformLocation,
-    anime4k_small: Anime4kUpscaler,
-    anime4k_medium: Anime4kUpscaler,
-    anime4k_large: Anime4kUpscaler,
-    fsr1: Fsr1Upscaler,
-    framegen: FfxFrameGen,
-    pub halo: HaloRenderer,
-    pub beam: BeamRenderer,
+/// Active primary shader stages and overlay options for `CrtFilterRenderer::paint`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaintPipelineFlags {
+    pub run_pixelate: bool,
+    pub run_lottes: bool,
+    pub run_halo: bool,
+    pub run_beam: bool,
+    pub skip_popup: bool,
+}
 
+/// Optional FFT frequency filter and thresholds for input preprocessing.
+#[derive(Clone, Default)]
+pub struct FftFilterRequest {
+    pub filter: Option<Arc<Mutex<FftFilter>>>,
+    pub mask_threshold: f32,
+    pub black_threshold: f32,
+}
+
+/// Optional software retro cursor position and scissor clip rectangle.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SoftwareMouseOverlay {
+    pub pos: Option<(f32, f32)>,
+    pub clip: Option<[i32; 4]>,
+}
+
+/// Optional post-processing shader parameter blocks.
+#[derive(Clone, Default)]
+pub struct PostEffectsInput {
+    pub cathode: Option<CathodeInterferenceShaderParams>,
+    pub audio_reactive: Option<AudioReactiveShaderParams>,
+    pub glass: Option<GlassShaderParams>,
+}
+
+/// Overscan, underscan, brightness, and gamma input adjustments.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScanColorAdjustments {
+    pub overscan_x: f32,
+    pub overscan_y: f32,
+    pub underscan_x: f32,
+    pub underscan_y: f32,
+    pub brightness: f32,
+    pub gamma: f32,
+}
+
+impl Default for ScanColorAdjustments {
+    fn default() -> Self {
+        Self {
+            overscan_x: 0.0,
+            overscan_y: 0.0,
+            underscan_x: 0.0,
+            underscan_y: 0.0,
+            brightness: 1.0,
+            gamma: 1.0,
+        }
+    }
+}
+
+impl ScanColorAdjustments {
+    fn from_shader_params(params: &ShaderParams) -> Self {
+        Self {
+            overscan_x: params.overscan_x,
+            overscan_y: params.overscan_y,
+            underscan_x: params.underscan_x,
+            underscan_y: params.underscan_y,
+            brightness: params.brightness,
+            gamma: params.gamma,
+        }
+    }
+
+    fn cache_bits(self) -> [u32; 6] {
+        [
+            self.overscan_x.to_bits(),
+            self.overscan_y.to_bits(),
+            self.underscan_x.to_bits(),
+            self.underscan_y.to_bits(),
+            self.brightness.to_bits(),
+            self.gamma.to_bits(),
+        ]
+    }
+}
+
+/// Deinterlace pass configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct DeinterlaceSettings {
+    pub enabled: bool,
+    pub mode: u8,
+    pub blend: f32,
+    pub motion_threshold: f32,
+    pub line_spacing: f32,
+    pub spatial_mix: f32,
+}
+
+impl Default for DeinterlaceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: 0,
+            blend: 0.0,
+            motion_threshold: 0.0,
+            line_spacing: 1.0,
+            spatial_mix: 0.0,
+        }
+    }
+}
+
+impl DeinterlaceSettings {
+    fn from_shader_params(params: &ShaderParams) -> Self {
+        Self {
+            enabled: params.deinterlace_filter_enabled,
+            mode: params.deinterlace_mode,
+            blend: params.deinterlace_blend,
+            motion_threshold: params.deinterlace_motion_threshold,
+            line_spacing: params.deinterlace_line_spacing,
+            spatial_mix: params.deinterlace_spatial_mix,
+        }
+    }
+
+    fn cache_bits(self) -> [u32; 4] {
+        [
+            self.blend.to_bits(),
+            self.motion_threshold.to_bits(),
+            self.line_spacing.to_bits(),
+            self.spatial_mix.to_bits(),
+        ]
+    }
+}
+
+/// 3x1 median filter configuration.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MedianSettings {
+    pub enabled: bool,
+    pub mix: f32,
+}
+
+impl MedianSettings {
+    fn from_shader_params(params: &ShaderParams) -> Self {
+        Self {
+            enabled: params.median_filter_enabled,
+            mix: params.median_mix,
+        }
+    }
+}
+
+/// Per-frame request for `CrtFilterRenderer::paint`.
+pub struct PaintFrameRequest {
+    pub widget_rect: egui::Rect,
+    pub fallback_texture: Option<glow::Texture>,
+    pub resolution: (u32, u32),
+    pub output_size: (f32, f32),
+    pub params: ShaderParams,
+    pub halo_params: HaloShaderParams,
+    pub beam_params: BeamShaderParams,
+    pub cathode_params: CathodeInterferenceShaderParams,
+    pub audio_reactive_params: Option<AudioReactiveShaderParams>,
+    pub glass_params: Option<GlassShaderParams>,
+    pub time: f32,
+    pub flags: PaintPipelineFlags,
+    pub fft: FftFilterRequest,
+    pub mouse: SoftwareMouseOverlay,
+}
+
+/// Per-frame request for `CrtFilterRenderer::draw_passthrough`.
+pub struct PassthroughDrawRequest {
+    pub widget_rect: egui::Rect,
+    pub fallback_texture: Option<glow::Texture>,
+    pub resolution: (u32, u32),
+    pub output_size: (f32, f32),
+    pub background_color: [f32; 3],
+    pub horizontal_stretch: f32,
+    pub vibrance: f32,
+    pub scaler_filter: u8,
+    pub fsr1_sharpness: f32,
+    pub border_crop: [f32; 4],
+    pub scan_color: ScanColorAdjustments,
+    pub deinterlace: DeinterlaceSettings,
+    pub median: MedianSettings,
+    pub fft: FftFilterRequest,
+    pub post_effects: PostEffectsInput,
+    pub time: f32,
+    pub mouse: SoftwareMouseOverlay,
+    pub skip_popup: bool,
+}
+
+/// Per-frame parameters for `CrtFilterRenderer::draw_retro_frame`.
+#[derive(Clone, Copy, Debug)]
+pub struct RetroFrameRequest {
+    pub resolution: (u32, u32),
+    pub output_size: (f32, f32),
+    pub horizontal_stretch: f32,
+    pub border_crop: [f32; 4],
+    pub warp: [f32; 2],
+    pub corner_size: f32,
+    pub filter_type: i32,
+    pub time: f32,
+    pub ambient_glow: f32,
+    pub dark_mode: bool,
+}
+
+/// Per-frame parameters for `CrtFilterRenderer::draw_night_mode_glow`.
+#[derive(Clone, Copy, Debug)]
+pub struct NightGlowRequest {
+    pub resolution: (u32, u32),
+    pub output_size: (f32, f32),
+    pub horizontal_stretch: f32,
+    pub border_crop: [f32; 4],
+    pub warp: [f32; 2],
+    pub corner_size: f32,
+    pub filter_type: i32,
+    pub glow_intensity: f32,
+}
+
+unsafe fn set_sampler_uniform(gl: &glow::Context, prog: glow::Program, name: &str, unit: i32) {
+    if let Some(loc) = gl.get_uniform_location(prog, name) {
+        gl.uniform_1_i32(Some(&loc), unit);
+    }
+}
+
+unsafe fn upload_embedded_rgba_texture(
+    gl: &glow::Context,
+    bytes: &[u8],
+    wrap_mode: u32,
+) -> glow::Texture {
+    let mut img = image::load_from_memory(bytes)
+        .expect("Failed to load embedded texture")
+        .to_rgba8();
+    image::imageops::flip_vertical_in_place(&mut img);
+    let (w, h) = (img.width(), img.height());
+    let texture = gl.create_texture().unwrap();
+    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA as i32,
+        w as i32,
+        h as i32,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        Some(&img.into_raw()),
+    );
+    gl.generate_mipmap(glow::TEXTURE_2D);
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MIN_FILTER,
+        glow::LINEAR_MIPMAP_LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MAG_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap_mode as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap_mode as i32);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    texture
+}
+
+struct YuvProgram {
+    prog: glow::Program,
+    range: glow::UniformLocation,
+    overscan: glow::UniformLocation,
+    underscan: glow::UniformLocation,
+    brightness: glow::UniformLocation,
+    gamma: glow::UniformLocation,
+}
+
+impl YuvProgram {
+    unsafe fn compile_planar(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_YUV_PLANAR,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "y_tex", 0);
+        set_sampler_uniform(gl, prog, "u_tex", 1);
+        set_sampler_uniform(gl, prog, "v_tex", 2);
+        let built = Self::from_program(gl, prog);
+        gl.use_program(None);
+        built
+    }
+
+    unsafe fn compile_yuyv(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_YUYV_PACKED,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "raw_tex", 0);
+        let built = Self::from_program(gl, prog);
+        gl.use_program(None);
+        built
+    }
+
+    unsafe fn from_program(gl: &glow::Context, prog: glow::Program) -> Self {
+        Self {
+            prog,
+            range: gl.get_uniform_location(prog, "input_range").unwrap(),
+            overscan: gl.get_uniform_location(prog, "overscan_offset").unwrap(),
+            underscan: gl.get_uniform_location(prog, "underscan_stretch").unwrap(),
+            brightness: gl.get_uniform_location(prog, "brightness").unwrap(),
+            gamma: gl.get_uniform_location(prog, "gamma").unwrap(),
+        }
+    }
+
+    unsafe fn apply_uniforms(
+        &self,
+        gl: &glow::Context,
+        color_range: ColorRange,
+        scan_color: ScanColorAdjustments,
+    ) {
+        gl.uniform_1_i32(Some(&self.range), color_range as i32);
+        gl.uniform_2_f32(
+            Some(&self.overscan),
+            scan_color.overscan_x,
+            scan_color.overscan_y,
+        );
+        gl.uniform_2_f32(
+            Some(&self.underscan),
+            (1.0 + scan_color.underscan_x).max(0.01),
+            (1.0 + scan_color.underscan_y).max(0.01),
+        );
+        gl.uniform_1_f32(Some(&self.brightness), scan_color.brightness);
+        gl.uniform_1_f32(Some(&self.gamma), scan_color.gamma);
+    }
+}
+
+struct DeinterlaceProgram {
+    prog: glow::Program,
+    current_frame: Option<glow::UniformLocation>,
+    prev_frame: Option<glow::UniformLocation>,
+    prev_frame_2: Option<glow::UniformLocation>,
+    has_prev2: Option<glow::UniformLocation>,
+    mode: glow::UniformLocation,
+    blend: glow::UniformLocation,
+    motion_thresh: glow::UniformLocation,
+    line_spacing: glow::UniformLocation,
+    spatial_mix: glow::UniformLocation,
+}
+
+impl DeinterlaceProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_DEINTERLACE,
+            },
+        );
+        let current_frame = gl.get_uniform_location(prog, "current_frame");
+        let prev_frame = gl.get_uniform_location(prog, "prev_frame");
+        let prev_frame_2 = gl.get_uniform_location(prog, "prev_frame_2");
+        let has_prev2 = gl.get_uniform_location(prog, "has_prev2");
+        gl.use_program(Some(prog));
+        gl.uniform_1_i32(current_frame.as_ref(), 0);
+        gl.uniform_1_i32(prev_frame.as_ref(), 1);
+        gl.uniform_1_i32(prev_frame_2.as_ref(), 2);
+        gl.use_program(None);
+        Self {
+            prog,
+            current_frame,
+            prev_frame,
+            prev_frame_2,
+            has_prev2,
+            mode: gl.get_uniform_location(prog, "mode").unwrap(),
+            blend: gl.get_uniform_location(prog, "blend_amount").unwrap(),
+            motion_thresh: gl.get_uniform_location(prog, "motion_threshold").unwrap(),
+            line_spacing: gl.get_uniform_location(prog, "line_spacing").unwrap(),
+            spatial_mix: gl.get_uniform_location(prog, "spatial_mix").unwrap(),
+        }
+    }
+
+    unsafe fn apply_uniforms(
+        &self,
+        gl: &glow::Context,
+        deinterlace: DeinterlaceSettings,
+        has_prev2: bool,
+    ) {
+        gl.uniform_1_i32(self.current_frame.as_ref(), 0);
+        gl.uniform_1_i32(self.prev_frame.as_ref(), 1);
+        gl.uniform_1_i32(self.prev_frame_2.as_ref(), 2);
+        gl.uniform_1_i32(self.has_prev2.as_ref(), i32::from(has_prev2));
+        gl.uniform_1_i32(Some(&self.mode), deinterlace.mode as i32);
+        gl.uniform_1_f32(Some(&self.blend), deinterlace.blend);
+        gl.uniform_1_f32(Some(&self.motion_thresh), deinterlace.motion_threshold);
+        gl.uniform_1_f32(Some(&self.line_spacing), deinterlace.line_spacing);
+        gl.uniform_1_f32(Some(&self.spatial_mix), deinterlace.spatial_mix);
+    }
+}
+
+struct PassthroughProgram {
+    prog: glow::Program,
+    output_res: glow::UniformLocation,
+    background_color: glow::UniformLocation,
+    horizontal_stretch: glow::UniformLocation,
+    vibrance: glow::UniformLocation,
+    scaler_filter: glow::UniformLocation,
+    border_crop: glow::UniformLocation,
+    input_is_srgb: Option<glow::UniformLocation>,
+    ocr_warp: glow::UniformLocation,
+    ocr_zoom: glow::UniformLocation,
+    image_aspect: glow::UniformLocation,
+}
+
+impl PassthroughProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_PASSTHROUGH,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "video_texture", 0);
+        gl.use_program(None);
+        Self {
+            prog,
+            output_res: gl.get_uniform_location(prog, "outputResolution").unwrap(),
+            background_color: gl.get_uniform_location(prog, "background_color").unwrap(),
+            horizontal_stretch: gl.get_uniform_location(prog, "horizontal_stretch").unwrap(),
+            vibrance: gl.get_uniform_location(prog, "vibrance").unwrap(),
+            scaler_filter: gl.get_uniform_location(prog, "scaler_filter").unwrap(),
+            border_crop: gl.get_uniform_location(prog, "border_crop").unwrap(),
+            input_is_srgb: gl.get_uniform_location(prog, "input_is_srgb"),
+            ocr_warp: gl.get_uniform_location(prog, "ocr_warp").unwrap(),
+            ocr_zoom: gl.get_uniform_location(prog, "ocr_zoom").unwrap(),
+            image_aspect: gl.get_uniform_location(prog, "image_aspect").unwrap(),
+        }
+    }
+}
+
+struct FinalPassProgram {
+    prog: glow::Program,
+    output_res: glow::UniformLocation,
+    hard_scan: glow::UniformLocation,
+    hard_pix: glow::UniformLocation,
+    warp_x: glow::UniformLocation,
+    warp_y: glow::UniformLocation,
+    shadow_mask: glow::UniformLocation,
+    brightboost: glow::UniformLocation,
+    hard_bloom_pix: glow::UniformLocation,
+    hard_bloom_scan: glow::UniformLocation,
+    bloom_amount: glow::UniformLocation,
+    shape: glow::UniformLocation,
+    background_color: glow::UniformLocation,
+    horizontal_stretch: glow::UniformLocation,
+    vibrance: glow::UniformLocation,
+    border_crop: glow::UniformLocation,
+}
+
+impl FinalPassProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_FINAL,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "video_texture", 0);
+        gl.use_program(None);
+        Self {
+            prog,
+            output_res: gl.get_uniform_location(prog, "outputResolution").unwrap(),
+            hard_scan: gl.get_uniform_location(prog, "hardScan").unwrap(),
+            hard_pix: gl.get_uniform_location(prog, "hardPix").unwrap(),
+            warp_x: gl.get_uniform_location(prog, "warpX").unwrap(),
+            warp_y: gl.get_uniform_location(prog, "warpY").unwrap(),
+            shadow_mask: gl.get_uniform_location(prog, "shadowMask").unwrap(),
+            brightboost: gl.get_uniform_location(prog, "brightboost").unwrap(),
+            hard_bloom_pix: gl.get_uniform_location(prog, "hardBloomPix").unwrap(),
+            hard_bloom_scan: gl.get_uniform_location(prog, "hardBloomScan").unwrap(),
+            bloom_amount: gl.get_uniform_location(prog, "bloomAmount").unwrap(),
+            shape: gl.get_uniform_location(prog, "shape").unwrap(),
+            background_color: gl.get_uniform_location(prog, "background_color").unwrap(),
+            horizontal_stretch: gl.get_uniform_location(prog, "horizontal_stretch").unwrap(),
+            vibrance: gl.get_uniform_location(prog, "vibrance").unwrap(),
+            border_crop: gl.get_uniform_location(prog, "border_crop").unwrap(),
+        }
+    }
+
+    unsafe fn apply_uniforms(
+        &self,
+        gl: &glow::Context,
+        output_size: (f32, f32),
+        params: &ShaderParams,
+    ) {
+        gl.uniform_2_f32(Some(&self.output_res), output_size.0, output_size.1);
+        gl.uniform_1_f32(Some(&self.hard_scan), params.hard_scan);
+        gl.uniform_1_f32(Some(&self.hard_pix), params.hard_pix);
+        gl.uniform_1_f32(Some(&self.warp_x), params.warp_x);
+        gl.uniform_1_f32(Some(&self.warp_y), params.warp_y);
+        gl.uniform_1_f32(Some(&self.shadow_mask), params.shadow_mask);
+        gl.uniform_1_f32(Some(&self.brightboost), params.brightboost);
+        gl.uniform_1_f32(Some(&self.hard_bloom_pix), params.hard_bloom_pix);
+        gl.uniform_1_f32(Some(&self.hard_bloom_scan), params.hard_bloom_scan);
+        gl.uniform_1_f32(Some(&self.bloom_amount), params.bloom_amount);
+        gl.uniform_1_f32(Some(&self.shape), params.shape);
+        let bg = params.background_color;
+        gl.uniform_3_f32(Some(&self.background_color), bg[0], bg[1], bg[2]);
+        gl.uniform_1_f32(Some(&self.horizontal_stretch), params.horizontal_stretch);
+        gl.uniform_1_f32(Some(&self.vibrance), params.vibrance);
+        let bc = params.border_crop;
+        gl.uniform_4_f32(Some(&self.border_crop), bc[0], bc[1], bc[2], bc[3]);
+    }
+}
+
+struct CathodeProgram {
+    prog: glow::Program,
+    output_res: glow::UniformLocation,
+    source_size: glow::UniformLocation,
+    horizontal_stretch: glow::UniformLocation,
+    time: glow::UniformLocation,
+    intensity: glow::UniformLocation,
+    frequency: glow::UniformLocation,
+    randomization: glow::UniformLocation,
+    electricity_glow: glow::UniformLocation,
+    flicker_depth: glow::UniformLocation,
+    interference: glow::UniformLocation,
+    lightbulb_effect: glow::UniformLocation,
+    border_crop: glow::UniformLocation,
+}
+
+impl CathodeProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_CATHODE_INTERFERENCE,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "input_texture", 0);
+        gl.use_program(None);
+        Self {
+            prog,
+            output_res: gl.get_uniform_location(prog, "outputResolution").unwrap(),
+            source_size: gl.get_uniform_location(prog, "source_size").unwrap(),
+            horizontal_stretch: gl.get_uniform_location(prog, "horizontal_stretch").unwrap(),
+            time: gl.get_uniform_location(prog, "time").unwrap(),
+            intensity: gl.get_uniform_location(prog, "intensity").unwrap(),
+            frequency: gl.get_uniform_location(prog, "frequency").unwrap(),
+            randomization: gl.get_uniform_location(prog, "randomization").unwrap(),
+            electricity_glow: gl.get_uniform_location(prog, "electricity_glow").unwrap(),
+            flicker_depth: gl.get_uniform_location(prog, "flicker_depth").unwrap(),
+            interference: gl.get_uniform_location(prog, "interference").unwrap(),
+            lightbulb_effect: gl.get_uniform_location(prog, "lightbulb_effect").unwrap(),
+            border_crop: gl.get_uniform_location(prog, "border_crop").unwrap(),
+        }
+    }
+
+    unsafe fn apply_uniforms(
+        &self,
+        gl: &glow::Context,
+        target: &CathodePassTarget,
+        cp: &CathodeInterferenceShaderParams,
+    ) {
+        gl.uniform_2_f32(
+            Some(&self.output_res),
+            target.output_size.0,
+            target.output_size.1,
+        );
+        gl.uniform_2_f32(
+            Some(&self.source_size),
+            target.resolution.0 as f32,
+            target.resolution.1 as f32,
+        );
+        gl.uniform_1_f32(Some(&self.horizontal_stretch), target.horizontal_stretch);
+        gl.uniform_1_f32(Some(&self.time), target.time);
+        gl.uniform_1_f32(Some(&self.intensity), cp.intensity);
+        gl.uniform_1_f32(Some(&self.frequency), cp.frequency);
+        gl.uniform_1_f32(Some(&self.randomization), cp.randomization);
+        gl.uniform_1_f32(Some(&self.electricity_glow), cp.electricity_glow);
+        gl.uniform_1_f32(Some(&self.flicker_depth), cp.flicker_depth);
+        gl.uniform_1_f32(Some(&self.interference), cp.interference);
+        gl.uniform_1_f32(Some(&self.lightbulb_effect), cp.lightbulb_effect);
+        let bc = cp.border_crop;
+        gl.uniform_4_f32(Some(&self.border_crop), bc[0], bc[1], bc[2], bc[3]);
+    }
+}
+
+struct AudioReactiveGeoLocs {
+    output_res: Option<glow::UniformLocation>,
+    source_size: Option<glow::UniformLocation>,
+    horizontal_stretch: Option<glow::UniformLocation>,
+    border_crop: Option<glow::UniformLocation>,
+    warp: Option<glow::UniformLocation>,
+    corner_size: Option<glow::UniformLocation>,
+    filter_type: Option<glow::UniformLocation>,
+    time: Option<glow::UniformLocation>,
+}
+
+struct AudioReactiveSignalLocs {
+    master_intensity: Option<glow::UniformLocation>,
+    low_env: Option<glow::UniformLocation>,
+    mid_env: Option<glow::UniformLocation>,
+    high_env: Option<glow::UniformLocation>,
+    transient_env: Option<glow::UniformLocation>,
+    stereo_balance: Option<glow::UniformLocation>,
+    spring_pos: Option<glow::UniformLocation>,
+    phase_accum: Option<glow::UniformLocation>,
+    deflection_shake: Option<glow::UniformLocation>,
+    stereo_tug: Option<glow::UniformLocation>,
+    flyback_pump: Option<glow::UniformLocation>,
+    rgb_deconvergence: Option<glow::UniformLocation>,
+    scanline_wave: Option<glow::UniformLocation>,
+    phosphor_surge: Option<glow::UniformLocation>,
+    sync_tear: Option<glow::UniformLocation>,
+}
+
+struct AudioReactiveProgram {
+    prog: glow::Program,
+    geo: AudioReactiveGeoLocs,
+    signal: AudioReactiveSignalLocs,
+}
+
+impl AudioReactiveProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_AUDIO_REACTIVE,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "input_texture", 0);
+        gl.use_program(None);
+        Self {
+            prog,
+            geo: Self::load_geo_locs(gl, prog),
+            signal: Self::load_signal_locs(gl, prog),
+        }
+    }
+
+    unsafe fn load_geo_locs(gl: &glow::Context, prog: glow::Program) -> AudioReactiveGeoLocs {
+        AudioReactiveGeoLocs {
+            output_res: gl.get_uniform_location(prog, "outputResolution"),
+            source_size: gl.get_uniform_location(prog, "source_size"),
+            horizontal_stretch: gl.get_uniform_location(prog, "horizontal_stretch"),
+            border_crop: gl.get_uniform_location(prog, "border_crop"),
+            warp: gl.get_uniform_location(prog, "warp"),
+            corner_size: gl.get_uniform_location(prog, "corner_size"),
+            filter_type: gl.get_uniform_location(prog, "filter_type"),
+            time: gl.get_uniform_location(prog, "time"),
+        }
+    }
+
+    unsafe fn load_signal_locs(gl: &glow::Context, prog: glow::Program) -> AudioReactiveSignalLocs {
+        AudioReactiveSignalLocs {
+            master_intensity: gl.get_uniform_location(prog, "master_intensity"),
+            low_env: gl.get_uniform_location(prog, "low_env"),
+            mid_env: gl.get_uniform_location(prog, "mid_env"),
+            high_env: gl.get_uniform_location(prog, "high_env"),
+            transient_env: gl.get_uniform_location(prog, "transient_env"),
+            stereo_balance: gl.get_uniform_location(prog, "stereo_balance"),
+            spring_pos: gl.get_uniform_location(prog, "spring_pos"),
+            phase_accum: gl.get_uniform_location(prog, "phase_accum"),
+            deflection_shake: gl.get_uniform_location(prog, "deflection_shake"),
+            stereo_tug: gl.get_uniform_location(prog, "stereo_tug"),
+            flyback_pump: gl.get_uniform_location(prog, "flyback_pump"),
+            rgb_deconvergence: gl.get_uniform_location(prog, "rgb_deconvergence"),
+            scanline_wave: gl.get_uniform_location(prog, "scanline_wave"),
+            phosphor_surge: gl.get_uniform_location(prog, "phosphor_surge"),
+            sync_tear: gl.get_uniform_location(prog, "sync_tear"),
+        }
+    }
+
+    unsafe fn apply_geo_uniforms(
+        &self,
+        gl: &glow::Context,
+        target: &AudioReactivePassTarget,
+        arp: &AudioReactiveShaderParams,
+    ) {
+        gl.uniform_2_f32(
+            self.geo.output_res.as_ref(),
+            target.output_size.0,
+            target.output_size.1,
+        );
+        gl.uniform_2_f32(
+            self.geo.source_size.as_ref(),
+            target.resolution.0 as f32,
+            target.resolution.1 as f32,
+        );
+        gl.uniform_1_f32(self.geo.horizontal_stretch.as_ref(), arp.horizontal_stretch);
+        let bc = arp.border_crop;
+        gl.uniform_4_f32(self.geo.border_crop.as_ref(), bc[0], bc[1], bc[2], bc[3]);
+        gl.uniform_2_f32(self.geo.warp.as_ref(), arp.warp[0], arp.warp[1]);
+        gl.uniform_1_f32(self.geo.corner_size.as_ref(), arp.corner_size);
+        gl.uniform_1_i32(self.geo.filter_type.as_ref(), arp.filter_type);
+        gl.uniform_1_f32(self.geo.time.as_ref(), target.time);
+    }
+
+    unsafe fn apply_signal_uniforms(&self, gl: &glow::Context, arp: &AudioReactiveShaderParams) {
+        gl.uniform_1_f32(self.signal.master_intensity.as_ref(), arp.master_intensity);
+        gl.uniform_1_f32(self.signal.low_env.as_ref(), arp.low_env);
+        gl.uniform_1_f32(self.signal.mid_env.as_ref(), arp.mid_env);
+        gl.uniform_1_f32(self.signal.high_env.as_ref(), arp.high_env);
+        gl.uniform_1_f32(self.signal.transient_env.as_ref(), arp.transient_env);
+        gl.uniform_1_f32(self.signal.stereo_balance.as_ref(), arp.stereo_balance);
+        gl.uniform_2_f32(
+            self.signal.spring_pos.as_ref(),
+            arp.spring_pos[0],
+            arp.spring_pos[1],
+        );
+        gl.uniform_1_f32(self.signal.phase_accum.as_ref(), arp.phase_accum);
+        gl.uniform_1_f32(self.signal.deflection_shake.as_ref(), arp.deflection_shake);
+        gl.uniform_1_f32(self.signal.stereo_tug.as_ref(), arp.stereo_tug);
+        gl.uniform_1_f32(self.signal.flyback_pump.as_ref(), arp.flyback_pump);
+        gl.uniform_1_f32(
+            self.signal.rgb_deconvergence.as_ref(),
+            arp.rgb_deconvergence,
+        );
+        gl.uniform_1_f32(self.signal.scanline_wave.as_ref(), arp.scanline_wave);
+        gl.uniform_1_f32(self.signal.phosphor_surge.as_ref(), arp.phosphor_surge);
+        gl.uniform_1_f32(self.signal.sync_tear.as_ref(), arp.sync_tear);
+    }
+}
+
+struct RetroFrameProgram {
+    prog: glow::Program,
+    bezel_texture: glow::Texture,
+    output_res: Option<glow::UniformLocation>,
+    source_size: Option<glow::UniformLocation>,
+    horizontal_stretch: Option<glow::UniformLocation>,
+    border_crop: Option<glow::UniformLocation>,
+    warp: Option<glow::UniformLocation>,
+    corner_size: Option<glow::UniformLocation>,
+    filter_type: Option<glow::UniformLocation>,
+    time: Option<glow::UniformLocation>,
+    ambient_glow: Option<glow::UniformLocation>,
+    dark_mode: Option<glow::UniformLocation>,
+}
+
+impl RetroFrameProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_RETRO_FRAME,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "bezel_texture", 0);
+        set_sampler_uniform(gl, prog, "video_texture", 1);
+        gl.use_program(None);
+        let bezel_texture = upload_embedded_rgba_texture(
+            gl,
+            include_bytes!("../../../assets/nec_pc98_bezel.png"),
+            glow::REPEAT,
+        );
+        Self {
+            prog,
+            bezel_texture,
+            output_res: gl.get_uniform_location(prog, "outputResolution"),
+            source_size: gl.get_uniform_location(prog, "source_size"),
+            horizontal_stretch: gl.get_uniform_location(prog, "horizontal_stretch"),
+            border_crop: gl.get_uniform_location(prog, "border_crop"),
+            warp: gl.get_uniform_location(prog, "warp"),
+            corner_size: gl.get_uniform_location(prog, "corner_size"),
+            filter_type: gl.get_uniform_location(prog, "filter_type"),
+            time: gl.get_uniform_location(prog, "time"),
+            ambient_glow: gl.get_uniform_location(prog, "ambient_glow"),
+            dark_mode: gl.get_uniform_location(prog, "dark_mode"),
+        }
+    }
+
+    unsafe fn apply_uniforms(&self, gl: &glow::Context, req: &RetroFrameRequest) {
+        gl.uniform_2_f32(
+            self.output_res.as_ref(),
+            req.output_size.0,
+            req.output_size.1,
+        );
+        gl.uniform_2_f32(
+            self.source_size.as_ref(),
+            req.resolution.0 as f32,
+            req.resolution.1 as f32,
+        );
+        gl.uniform_1_f32(self.horizontal_stretch.as_ref(), req.horizontal_stretch);
+        let bc = req.border_crop;
+        gl.uniform_4_f32(self.border_crop.as_ref(), bc[0], bc[1], bc[2], bc[3]);
+        gl.uniform_2_f32(self.warp.as_ref(), req.warp[0], req.warp[1]);
+        gl.uniform_1_f32(self.corner_size.as_ref(), req.corner_size);
+        gl.uniform_1_i32(self.filter_type.as_ref(), req.filter_type);
+        gl.uniform_1_f32(self.time.as_ref(), req.time);
+        gl.uniform_1_f32(self.ambient_glow.as_ref(), req.ambient_glow);
+        gl.uniform_1_i32(self.dark_mode.as_ref(), i32::from(req.dark_mode));
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_program(self.prog);
+        gl.delete_texture(self.bezel_texture);
+    }
+}
+
+struct CrtGlassProgram {
+    prog: glow::Program,
+    silhouette_texture: glow::Texture,
+    output_res: Option<glow::UniformLocation>,
+    source_size: Option<glow::UniformLocation>,
+    horizontal_stretch: Option<glow::UniformLocation>,
+    border_crop: Option<glow::UniformLocation>,
+    warp: Option<glow::UniformLocation>,
+    corner_size: Option<glow::UniformLocation>,
+    filter_type: Option<glow::UniformLocation>,
+    intensity: Option<glow::UniformLocation>,
+    glossiness: Option<glow::UniformLocation>,
+    time: Option<glow::UniformLocation>,
+    ceiling_light_enabled: Option<glow::UniformLocation>,
+    photographer_enabled: Option<glow::UniformLocation>,
+    photographer_intensity: Option<glow::UniformLocation>,
+    flash_enabled: Option<glow::UniformLocation>,
+    flash_intensity: Option<glow::UniformLocation>,
+}
+
+impl CrtGlassProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_CRT_GLASS,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "video_texture", 0);
+        set_sampler_uniform(gl, prog, "silhouette_texture", 1);
+        gl.use_program(None);
+        let silhouette_texture = upload_embedded_rgba_texture(
+            gl,
+            include_bytes!("../../../assets/crt_reflection_silhouette.png"),
+            glow::CLAMP_TO_EDGE,
+        );
+        Self {
+            prog,
+            silhouette_texture,
+            output_res: gl.get_uniform_location(prog, "outputResolution"),
+            source_size: gl.get_uniform_location(prog, "source_size"),
+            horizontal_stretch: gl.get_uniform_location(prog, "horizontal_stretch"),
+            border_crop: gl.get_uniform_location(prog, "border_crop"),
+            warp: gl.get_uniform_location(prog, "warp"),
+            corner_size: gl.get_uniform_location(prog, "corner_size"),
+            filter_type: gl.get_uniform_location(prog, "filter_type"),
+            intensity: gl.get_uniform_location(prog, "intensity"),
+            glossiness: gl.get_uniform_location(prog, "glossiness"),
+            time: gl.get_uniform_location(prog, "time"),
+            ceiling_light_enabled: gl.get_uniform_location(prog, "ceiling_light_enabled"),
+            photographer_enabled: gl.get_uniform_location(prog, "photographer_enabled"),
+            photographer_intensity: gl.get_uniform_location(prog, "photographer_intensity"),
+            flash_enabled: gl.get_uniform_location(prog, "flash_enabled"),
+            flash_intensity: gl.get_uniform_location(prog, "flash_intensity"),
+        }
+    }
+
+    unsafe fn apply_reflection_uniforms(
+        &self,
+        gl: &glow::Context,
+        gp: &GlassShaderParams,
+        time: f32,
+    ) {
+        gl.uniform_1_f32(self.intensity.as_ref(), gp.intensity);
+        gl.uniform_1_f32(self.glossiness.as_ref(), gp.glossiness);
+        gl.uniform_1_f32(self.time.as_ref(), time);
+        gl.uniform_1_i32(
+            self.ceiling_light_enabled.as_ref(),
+            i32::from(gp.ceiling_light_enabled),
+        );
+        gl.uniform_1_i32(
+            self.photographer_enabled.as_ref(),
+            i32::from(gp.photographer_enabled),
+        );
+        gl.uniform_1_f32(
+            self.photographer_intensity.as_ref(),
+            gp.photographer_intensity,
+        );
+        gl.uniform_1_i32(self.flash_enabled.as_ref(), i32::from(gp.flash_enabled));
+        gl.uniform_1_f32(self.flash_intensity.as_ref(), gp.flash_intensity);
+    }
+
+    unsafe fn apply_uniforms(
+        &self,
+        gl: &glow::Context,
+        target: &GlassPassTarget,
+        gp: &GlassShaderParams,
+    ) {
+        gl.uniform_2_f32(
+            self.output_res.as_ref(),
+            target.output_size.0,
+            target.output_size.1,
+        );
+        gl.uniform_2_f32(
+            self.source_size.as_ref(),
+            target.resolution.0 as f32,
+            target.resolution.1 as f32,
+        );
+        gl.uniform_1_f32(self.horizontal_stretch.as_ref(), gp.horizontal_stretch);
+        let bc = gp.border_crop;
+        gl.uniform_4_f32(self.border_crop.as_ref(), bc[0], bc[1], bc[2], bc[3]);
+        gl.uniform_2_f32(self.warp.as_ref(), gp.warp[0], gp.warp[1]);
+        gl.uniform_1_f32(self.corner_size.as_ref(), gp.corner_size);
+        gl.uniform_1_i32(self.filter_type.as_ref(), gp.filter_type);
+        self.apply_reflection_uniforms(gl, gp, target.time);
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_program(self.prog);
+        gl.delete_texture(self.silhouette_texture);
+    }
+}
+
+struct NightGlowProgram {
+    prog: glow::Program,
+    output_res: Option<glow::UniformLocation>,
+    source_size: Option<glow::UniformLocation>,
+    horizontal_stretch: Option<glow::UniformLocation>,
+    border_crop: Option<glow::UniformLocation>,
+    warp: Option<glow::UniformLocation>,
+    corner_size: Option<glow::UniformLocation>,
+    filter_type: Option<glow::UniformLocation>,
+    intensity: Option<glow::UniformLocation>,
+}
+
+impl NightGlowProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_NIGHT_GLOW,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "video_texture", 0);
+        gl.use_program(None);
+        Self {
+            prog,
+            output_res: gl.get_uniform_location(prog, "outputResolution"),
+            source_size: gl.get_uniform_location(prog, "source_size"),
+            horizontal_stretch: gl.get_uniform_location(prog, "horizontal_stretch"),
+            border_crop: gl.get_uniform_location(prog, "border_crop"),
+            warp: gl.get_uniform_location(prog, "warp"),
+            corner_size: gl.get_uniform_location(prog, "corner_size"),
+            filter_type: gl.get_uniform_location(prog, "filter_type"),
+            intensity: gl.get_uniform_location(prog, "glow_intensity"),
+        }
+    }
+
+    unsafe fn apply_uniforms(&self, gl: &glow::Context, req: &NightGlowRequest) {
+        gl.uniform_2_f32(
+            self.output_res.as_ref(),
+            req.output_size.0,
+            req.output_size.1,
+        );
+        gl.uniform_2_f32(
+            self.source_size.as_ref(),
+            req.resolution.0 as f32,
+            req.resolution.1 as f32,
+        );
+        gl.uniform_1_f32(self.horizontal_stretch.as_ref(), req.horizontal_stretch);
+        let bc = req.border_crop;
+        gl.uniform_4_f32(self.border_crop.as_ref(), bc[0], bc[1], bc[2], bc[3]);
+        gl.uniform_2_f32(self.warp.as_ref(), req.warp[0], req.warp[1]);
+        gl.uniform_1_f32(self.corner_size.as_ref(), req.corner_size);
+        gl.uniform_1_i32(self.filter_type.as_ref(), req.filter_type);
+        gl.uniform_1_f32(self.intensity.as_ref(), req.glow_intensity);
+    }
+}
+
+struct OverlayProgram {
+    prog: glow::Program,
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    ebo: glow::Buffer,
+    screen_size: Option<glow::UniformLocation>,
+    offset: Option<glow::UniformLocation>,
+    sampler: Option<glow::UniformLocation>,
+    shadow_mask: Option<glow::UniformLocation>,
+    scanline_strength: Option<glow::UniformLocation>,
+    scanline_freq: Option<glow::UniformLocation>,
+    brightboost: Option<glow::UniformLocation>,
+}
+
+impl OverlayProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_POPUP,
+                fragment: FS_POPUP,
+            },
+        );
+        let sampler = gl.get_uniform_location(prog, "u_sampler");
+        gl.use_program(Some(prog));
+        gl.uniform_1_i32(sampler.as_ref(), 0);
+        gl.use_program(None);
+        let (vao, vbo, ebo) = Self::create_mesh_buffers(gl);
+        Self {
+            prog,
+            vao,
+            vbo,
+            ebo,
+            screen_size: gl.get_uniform_location(prog, "u_screen_size"),
+            offset: gl.get_uniform_location(prog, "u_offset"),
+            sampler,
+            shadow_mask: gl.get_uniform_location(prog, "u_shadow_mask"),
+            scanline_strength: gl.get_uniform_location(prog, "u_scanline_strength"),
+            scanline_freq: gl.get_uniform_location(prog, "u_scanline_freq"),
+            brightboost: gl.get_uniform_location(prog, "u_brightboost"),
+        }
+    }
+
+    unsafe fn create_mesh_buffers(
+        gl: &glow::Context,
+    ) -> (glow::VertexArray, glow::Buffer, glow::Buffer) {
+        let vao = gl.create_vertex_array().expect("Cannot create popup VAO");
+        let vbo = gl.create_buffer().unwrap();
+        let ebo = gl.create_buffer().unwrap();
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        let stride = std::mem::size_of::<egui::epaint::Vertex>() as i32;
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 8);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_BYTE, false, stride, 16);
+        gl.enable_vertex_attrib_array(2);
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+        (vao, vbo, ebo)
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_program(self.prog);
+        gl.delete_vertex_array(self.vao);
+        gl.delete_buffer(self.vbo);
+        gl.delete_buffer(self.ebo);
+    }
+}
+
+struct RetroMouseProgram {
+    prog: glow::Program,
+    texture: glow::Texture,
+    screen_size: Option<glow::UniformLocation>,
+    cursor_pos: Option<glow::UniformLocation>,
+    cursor_size: Option<glow::UniformLocation>,
+    sampler: Option<glow::UniformLocation>,
+    shadow_mask: Option<glow::UniformLocation>,
+    scanline_strength: Option<glow::UniformLocation>,
+    scanline_freq: Option<glow::UniformLocation>,
+    brightboost: Option<glow::UniformLocation>,
+}
+
+impl RetroMouseProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_RETRO_MOUSE,
+                fragment: FS_RETRO_MOUSE,
+            },
+        );
+        let sampler = gl.get_uniform_location(prog, "u_cursor_sampler");
+        gl.use_program(Some(prog));
+        gl.uniform_1_i32(sampler.as_ref(), 0);
+        gl.use_program(None);
+        let texture = Self::upload_cursor_texture(gl);
+        Self {
+            prog,
+            texture,
+            screen_size: gl.get_uniform_location(prog, "u_screen_size"),
+            cursor_pos: gl.get_uniform_location(prog, "u_cursor_pos"),
+            cursor_size: gl.get_uniform_location(prog, "u_cursor_size"),
+            sampler,
+            shadow_mask: gl.get_uniform_location(prog, "u_shadow_mask"),
+            scanline_strength: gl.get_uniform_location(prog, "u_scanline_strength"),
+            scanline_freq: gl.get_uniform_location(prog, "u_scanline_freq"),
+            brightboost: gl.get_uniform_location(prog, "u_brightboost"),
+        }
+    }
+
+    unsafe fn upload_cursor_texture(gl: &glow::Context) -> glow::Texture {
+        let texture = gl
+            .create_texture()
+            .expect("Cannot create retro mouse texture");
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        let cursor_pixels = generate_retro_cursor_pixels();
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA as i32,
+            RETRO_CURSOR_WIDTH as i32,
+            RETRO_CURSOR_HEIGHT as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            Some(&cursor_pixels),
+        );
+        configure_tex_2d_sampling(gl, glow::NEAREST);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        texture
+    }
+
+    unsafe fn apply_uniforms(&self, gl: &glow::Context, spec: &SoftwareMouseSpec) {
+        let scale = (1.5 * spec.ppp).round().max(1.0);
+        gl.uniform_2_f32(
+            self.screen_size.as_ref(),
+            spec.output_size.0,
+            spec.output_size.1,
+        );
+        gl.uniform_2_f32(
+            self.cursor_pos.as_ref(),
+            spec.cursor_pos.0,
+            spec.cursor_pos.1,
+        );
+        gl.uniform_2_f32(
+            self.cursor_size.as_ref(),
+            RETRO_CURSOR_WIDTH as f32 * scale,
+            RETRO_CURSOR_HEIGHT as f32 * scale,
+        );
+        gl.uniform_1_i32(self.sampler.as_ref(), 0);
+        gl.uniform_1_f32(self.shadow_mask.as_ref(), spec.appearance.shadow_mask);
+        gl.uniform_1_f32(
+            self.scanline_strength.as_ref(),
+            spec.appearance.scanline_strength,
+        );
+        gl.uniform_1_f32(
+            self.scanline_freq.as_ref(),
+            (spec.output_size.1 / 240.0).max(2.0),
+        );
+        gl.uniform_1_f32(self.brightboost.as_ref(), spec.appearance.brightboost);
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_program(self.prog);
+        gl.delete_texture(self.texture);
+    }
+}
+
+struct LinearizeProgram {
+    prog: glow::Program,
+    sampler: Option<glow::UniformLocation>,
+    overscan: Option<glow::UniformLocation>,
+    underscan: Option<glow::UniformLocation>,
+    brightness: Option<glow::UniformLocation>,
+    gamma: Option<glow::UniformLocation>,
+}
+
+impl LinearizeProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_LINEARIZE,
+            },
+        );
+        let built = Self {
+            prog,
+            sampler: gl.get_uniform_location(prog, "srgb_tex"),
+            overscan: gl.get_uniform_location(prog, "overscan_offset"),
+            underscan: gl.get_uniform_location(prog, "underscan_stretch"),
+            brightness: gl.get_uniform_location(prog, "brightness"),
+            gamma: gl.get_uniform_location(prog, "gamma"),
+        };
+        gl.use_program(Some(prog));
+        built.apply_uniforms(gl, ScanColorAdjustments::default());
+        gl.use_program(None);
+        built
+    }
+
+    unsafe fn apply_uniforms(&self, gl: &glow::Context, scan_color: ScanColorAdjustments) {
+        gl.uniform_1_i32(self.sampler.as_ref(), 0);
+        gl.uniform_2_f32(
+            self.overscan.as_ref(),
+            scan_color.overscan_x,
+            scan_color.overscan_y,
+        );
+        gl.uniform_2_f32(
+            self.underscan.as_ref(),
+            (1.0 + scan_color.underscan_x).max(0.01),
+            (1.0 + scan_color.underscan_y).max(0.01),
+        );
+        gl.uniform_1_f32(self.brightness.as_ref(), scan_color.brightness);
+        gl.uniform_1_f32(self.gamma.as_ref(), scan_color.gamma);
+    }
+}
+
+struct PixelateProgram {
+    prog: glow::Program,
+    target_res: glow::UniformLocation,
+}
+
+impl PixelateProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_PIXELATE,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "video_texture", 0);
+        gl.use_program(None);
+        Self {
+            prog,
+            target_res: gl.get_uniform_location(prog, "target_resolution").unwrap(),
+        }
+    }
+}
+
+struct MedianProgram {
+    prog: glow::Program,
+    mix_amount: glow::UniformLocation,
+}
+
+impl MedianProgram {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let prog = compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment: FS_MEDIAN_3X1,
+            },
+        );
+        gl.use_program(Some(prog));
+        set_sampler_uniform(gl, prog, "video_texture", 0);
+        gl.use_program(None);
+        Self {
+            prog,
+            mix_amount: gl.get_uniform_location(prog, "mix_amount").unwrap(),
+        }
+    }
+}
+
+unsafe fn compile_blit_program(gl: &glow::Context) -> glow::Program {
+    let prog = compile_program(
+        gl,
+        ShaderSourcePair {
+            vertex: VS_SRC,
+            fragment: FS_BLIT,
+        },
+    );
+    gl.use_program(Some(prog));
+    set_sampler_uniform(gl, prog, "u_texture", 0);
+    gl.use_program(None);
+    prog
+}
+
+struct RendererPrograms {
+    passthrough: PassthroughProgram,
+    pixelate: PixelateProgram,
+    median: MedianProgram,
+    deinterlace: DeinterlaceProgram,
+    final_pass: FinalPassProgram,
+    yuv_planar: YuvProgram,
+    yuyv_packed: YuvProgram,
+    cathode: CathodeProgram,
+    audio_reactive: AudioReactiveProgram,
+    retro_frame: RetroFrameProgram,
+    crt_glass: CrtGlassProgram,
+    night_glow: NightGlowProgram,
+    overlay: OverlayProgram,
+    retro_mouse: RetroMouseProgram,
+    linearize: LinearizeProgram,
+    blit: glow::Program,
+}
+
+impl RendererPrograms {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        Self {
+            passthrough: PassthroughProgram::new(gl),
+            pixelate: PixelateProgram::new(gl),
+            median: MedianProgram::new(gl),
+            deinterlace: DeinterlaceProgram::new(gl),
+            final_pass: FinalPassProgram::new(gl),
+            yuv_planar: YuvProgram::compile_planar(gl),
+            yuyv_packed: YuvProgram::compile_yuyv(gl),
+            cathode: CathodeProgram::new(gl),
+            audio_reactive: AudioReactiveProgram::new(gl),
+            retro_frame: RetroFrameProgram::new(gl),
+            crt_glass: CrtGlassProgram::new(gl),
+            night_glow: NightGlowProgram::new(gl),
+            overlay: OverlayProgram::new(gl),
+            retro_mouse: RetroMouseProgram::new(gl),
+            linearize: LinearizeProgram::new(gl),
+            blit: compile_blit_program(gl),
+        }
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_program(self.passthrough.prog);
+        gl.delete_program(self.pixelate.prog);
+        gl.delete_program(self.median.prog);
+        gl.delete_program(self.deinterlace.prog);
+        gl.delete_program(self.final_pass.prog);
+        gl.delete_program(self.yuv_planar.prog);
+        gl.delete_program(self.yuyv_packed.prog);
+        gl.delete_program(self.cathode.prog);
+        gl.delete_program(self.audio_reactive.prog);
+        self.retro_frame.destroy(gl);
+        self.crt_glass.destroy(gl);
+        gl.delete_program(self.night_glow.prog);
+        self.overlay.destroy(gl);
+        self.retro_mouse.destroy(gl);
+        gl.delete_program(self.linearize.prog);
+        gl.delete_program(self.blit);
+    }
+}
+
+struct RendererBuffers {
     fbos: [glow::Framebuffer; NUM_INTERMEDIATE_PASSES],
     pass_textures: [glow::Texture; NUM_INTERMEDIATE_PASSES],
     yuv_planes: [glow::Texture; 3],
     pbos: [glow::Buffer; 3],
-    vertex_array: glow::VertexArray,
-    vbo: glow::Buffer,
-
-    p_passthrough_output_res_loc: glow::UniformLocation,
-    p_pixelate_target_res_loc: glow::UniformLocation,
-
-    final_output_res_loc: glow::UniformLocation,
-    final_hard_scan_loc: glow::UniformLocation,
-    final_hard_pix_loc: glow::UniformLocation,
-    final_warp_x_loc: glow::UniformLocation,
-    final_warp_y_loc: glow::UniformLocation,
-    final_shadow_mask_loc: glow::UniformLocation,
-    final_brightboost_loc: glow::UniformLocation,
-    final_hard_bloom_pix_loc: glow::UniformLocation,
-    final_hard_bloom_scan_loc: glow::UniformLocation,
-    final_bloom_amount_loc: glow::UniformLocation,
-    final_shape_loc: glow::UniformLocation,
-    final_background_color_loc: glow::UniformLocation,
-    passthrough_background_color_loc: glow::UniformLocation,
-    final_horizontal_stretch_loc: glow::UniformLocation,
-    passthrough_horizontal_stretch_loc: glow::UniformLocation,
-    final_vibrance_loc: glow::UniformLocation,
-    passthrough_vibrance_loc: glow::UniformLocation,
-    passthrough_scaler_filter_loc: glow::UniformLocation,
-    final_border_crop_loc: glow::UniformLocation,
-    passthrough_border_crop_loc: glow::UniformLocation,
-    passthrough_input_is_srgb_loc: Option<glow::UniformLocation>,
-    passthrough_ocr_warp_loc: glow::UniformLocation,
-    passthrough_ocr_zoom_loc: glow::UniformLocation,
-    passthrough_image_aspect_loc: glow::UniformLocation,
-
-    cathode_prog: glow::Program,
-    cathode_output_res_loc: glow::UniformLocation,
-    cathode_source_size_loc: glow::UniformLocation,
-    cathode_horizontal_stretch_loc: glow::UniformLocation,
-    cathode_time_loc: glow::UniformLocation,
-    cathode_intensity_loc: glow::UniformLocation,
-    cathode_frequency_loc: glow::UniformLocation,
-    cathode_randomization_loc: glow::UniformLocation,
-    cathode_electricity_glow_loc: glow::UniformLocation,
-    cathode_flicker_depth_loc: glow::UniformLocation,
-    cathode_interference_loc: glow::UniformLocation,
-    cathode_lightbulb_effect_loc: glow::UniformLocation,
-    cathode_border_crop_loc: glow::UniformLocation,
-
-    audio_reactive_prog: glow::Program,
-    ar_output_res_loc: Option<glow::UniformLocation>,
-    ar_source_size_loc: Option<glow::UniformLocation>,
-    ar_horizontal_stretch_loc: Option<glow::UniformLocation>,
-    ar_border_crop_loc: Option<glow::UniformLocation>,
-    ar_warp_loc: Option<glow::UniformLocation>,
-    ar_corner_size_loc: Option<glow::UniformLocation>,
-    ar_filter_type_loc: Option<glow::UniformLocation>,
-    ar_time_loc: Option<glow::UniformLocation>,
-    ar_master_intensity_loc: Option<glow::UniformLocation>,
-    ar_low_env_loc: Option<glow::UniformLocation>,
-    ar_mid_env_loc: Option<glow::UniformLocation>,
-    ar_high_env_loc: Option<glow::UniformLocation>,
-    ar_transient_env_loc: Option<glow::UniformLocation>,
-    ar_stereo_balance_loc: Option<glow::UniformLocation>,
-    ar_spring_pos_loc: Option<glow::UniformLocation>,
-    ar_phase_accum_loc: Option<glow::UniformLocation>,
-    ar_deflection_shake_loc: Option<glow::UniformLocation>,
-    ar_stereo_tug_loc: Option<glow::UniformLocation>,
-    ar_flyback_pump_loc: Option<glow::UniformLocation>,
-    ar_rgb_deconvergence_loc: Option<glow::UniformLocation>,
-    ar_scanline_wave_loc: Option<glow::UniformLocation>,
-    ar_phosphor_surge_loc: Option<glow::UniformLocation>,
-    ar_sync_tear_loc: Option<glow::UniformLocation>,
-
-    retro_frame_prog: glow::Program,
-    bezel_texture: glow::Texture,
-    retro_output_res_loc: Option<glow::UniformLocation>,
-    retro_source_size_loc: Option<glow::UniformLocation>,
-    retro_horizontal_stretch_loc: Option<glow::UniformLocation>,
-    retro_border_crop_loc: Option<glow::UniformLocation>,
-    retro_warp_loc: Option<glow::UniformLocation>,
-    retro_corner_size_loc: Option<glow::UniformLocation>,
-    retro_filter_type_loc: Option<glow::UniformLocation>,
-    retro_time_loc: Option<glow::UniformLocation>,
-    retro_ambient_glow_loc: Option<glow::UniformLocation>,
-    retro_dark_mode_loc: Option<glow::UniformLocation>,
-    last_video_texture: Option<glow::Texture>,
-    last_video_texture_res: (u32, u32),
-    last_video_tex_base_filter: i32,
-    current_source_frame_id: i64,
-    last_mipmapped_frame: std::cell::Cell<Option<(glow::Texture, i64, (u32, u32))>>,
-    mipmap_generated_this_paint: std::cell::Cell<bool>,
-    last_pixelate_key: Option<(glow::Texture, i64, (u32, u32))>,
-
-    crt_glass_prog: glow::Program,
-    glass_output_res_loc: Option<glow::UniformLocation>,
-    glass_source_size_loc: Option<glow::UniformLocation>,
-    glass_horizontal_stretch_loc: Option<glow::UniformLocation>,
-    glass_border_crop_loc: Option<glow::UniformLocation>,
-    glass_warp_loc: Option<glow::UniformLocation>,
-    glass_corner_size_loc: Option<glow::UniformLocation>,
-    glass_filter_type_loc: Option<glow::UniformLocation>,
-    glass_intensity_loc: Option<glow::UniformLocation>,
-    glass_glossiness_loc: Option<glow::UniformLocation>,
-    glass_time_loc: Option<glow::UniformLocation>,
-    glass_ceiling_light_enabled_loc: Option<glow::UniformLocation>,
-    glass_photographer_enabled_loc: Option<glow::UniformLocation>,
-    glass_photographer_intensity_loc: Option<glow::UniformLocation>,
-    glass_flash_enabled_loc: Option<glow::UniformLocation>,
-    glass_flash_intensity_loc: Option<glow::UniformLocation>,
-    silhouette_texture: glow::Texture,
-
-    night_glow_prog: glow::Program,
-    night_glow_output_res_loc: Option<glow::UniformLocation>,
-    night_glow_source_size_loc: Option<glow::UniformLocation>,
-    night_glow_horizontal_stretch_loc: Option<glow::UniformLocation>,
-    night_glow_border_crop_loc: Option<glow::UniformLocation>,
-    night_glow_warp_loc: Option<glow::UniformLocation>,
-    night_glow_corner_size_loc: Option<glow::UniformLocation>,
-    night_glow_filter_type_loc: Option<glow::UniformLocation>,
-    night_glow_intensity_loc: Option<glow::UniformLocation>,
-
-    pub popup_primitives: Vec<egui::ClippedPrimitive>,
-    /// Niconico chat comments, drawn under the CRT post effects and kept in
-    /// replays/mining captures.
-    pub comment_primitives: Vec<egui::ClippedPrimitive>,
-    /// Twitch video alerts, drawn under the CRT post effects and kept in
-    /// replays/mining captures.
-    pub alert_primitives: Vec<egui::ClippedPrimitive>,
-    popup_prog: glow::Program,
-    popup_vao: glow::VertexArray,
-    popup_vbo: glow::Buffer,
-    popup_ebo: glow::Buffer,
-    overlay_vertices_scratch: Vec<egui::epaint::Vertex>,
-    overlay_indices_scratch: Vec<u32>,
-    overlay_draws_scratch: Vec<OverlayDrawCmd>,
-    popup_screen_size_loc: Option<glow::UniformLocation>,
-    popup_offset_loc: Option<glow::UniformLocation>,
-    popup_sampler_loc: Option<glow::UniformLocation>,
-    popup_shadow_mask_loc: Option<glow::UniformLocation>,
-    popup_scanline_strength_loc: Option<glow::UniformLocation>,
-    popup_scanline_freq_loc: Option<glow::UniformLocation>,
-    popup_brightboost_loc: Option<glow::UniformLocation>,
-    blit_prog: glow::Program,
-    retro_mouse_prog: glow::Program,
-    retro_mouse_texture: glow::Texture,
-    retro_mouse_screen_size_loc: Option<glow::UniformLocation>,
-    retro_mouse_cursor_pos_loc: Option<glow::UniformLocation>,
-    retro_mouse_cursor_size_loc: Option<glow::UniformLocation>,
-    retro_mouse_sampler_loc: Option<glow::UniformLocation>,
-    retro_mouse_shadow_mask_loc: Option<glow::UniformLocation>,
-    retro_mouse_scanline_strength_loc: Option<glow::UniformLocation>,
-    retro_mouse_scanline_freq_loc: Option<glow::UniformLocation>,
-    retro_mouse_brightboost_loc: Option<glow::UniformLocation>,
-    linearize_prog: glow::Program,
-    linearize_sampler_loc: Option<glow::UniformLocation>,
-    linearize_overscan_loc: Option<glow::UniformLocation>,
-    linearize_underscan_loc: Option<glow::UniformLocation>,
-    linearize_brightness_loc: Option<glow::UniformLocation>,
-    linearize_gamma_loc: Option<glow::UniformLocation>,
-
     post_fbos: [glow::Framebuffer; 2],
     post_textures: [glow::Texture; 2],
-    last_post_size: (u32, u32),
+    ocr_fbo: glow::Framebuffer,
+    ocr_texture: glow::Texture,
+    ocr_pbo: glow::Buffer,
+    vertex_array: glow::VertexArray,
+    vbo: glow::Buffer,
+}
 
+impl RendererBuffers {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        let (vertex_array, vbo) = create_fullscreen_quad(gl);
+        Self {
+            fbos: std::array::from_fn(|_| gl.create_framebuffer().unwrap()),
+            pass_textures: std::array::from_fn(|_| gl.create_texture().unwrap()),
+            yuv_planes: std::array::from_fn(|_| gl.create_texture().unwrap()),
+            pbos: std::array::from_fn(|_| gl.create_buffer().unwrap()),
+            post_fbos: std::array::from_fn(|_| gl.create_framebuffer().unwrap()),
+            post_textures: std::array::from_fn(|_| gl.create_texture().unwrap()),
+            ocr_fbo: gl.create_framebuffer().unwrap(),
+            ocr_texture: gl.create_texture().unwrap(),
+            ocr_pbo: gl.create_buffer().unwrap(),
+            vertex_array,
+            vbo,
+        }
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        self.post_fbos
+            .iter()
+            .for_each(|&fbo| gl.delete_framebuffer(fbo));
+        self.post_textures
+            .iter()
+            .for_each(|&tex| gl.delete_texture(tex));
+        gl.delete_vertex_array(self.vertex_array);
+        gl.delete_buffer(self.vbo);
+        self.fbos.iter().for_each(|&fbo| gl.delete_framebuffer(fbo));
+        self.pass_textures
+            .iter()
+            .for_each(|&tex| gl.delete_texture(tex));
+        self.yuv_planes
+            .iter()
+            .for_each(|&tex| gl.delete_texture(tex));
+        self.pbos.iter().for_each(|&pbo| gl.delete_buffer(pbo));
+        gl.delete_framebuffer(self.ocr_fbo);
+        gl.delete_texture(self.ocr_texture);
+        gl.delete_buffer(self.ocr_pbo);
+    }
+}
+
+struct InputCacheState {
     last_size: (u32, u32),
     last_scaler_filter: Option<u8>,
     last_pass_res: (u32, u32),
@@ -303,9 +1473,8 @@ pub struct CrtFilterRenderer {
     last_frame_format: Option<Pixel>,
     last_frame_captured_at: i64,
     prev_frame_captured_at: i64,
-    last_input_color_range: Option<crate::video::types::ColorRange>,
-    last_input_scan: (f32, f32, f32, f32),
-    last_input_color_adj: (f32, f32),
+    last_input_color_range: Option<ColorRange>,
+    last_input_scan_color: ScanColorAdjustments,
     last_fft_enabled: bool,
     last_fft_thresholds: (f32, f32),
     last_fft_mask_gen: u64,
@@ -315,13 +1484,86 @@ pub struct CrtFilterRenderer {
     last_source_kind: Option<InputSourceKind>,
     last_fallback_tex: Option<glow::Texture>,
     last_preprocess_sig: Option<PreprocessCacheSig>,
-    last_preprocess_out: Option<(glow::Texture, (u32, u32), bool)>,
-    /// Un-interpolated pre-framegen texture `(tex, res, is_srgb)` so async/constant OCR always
-    /// captures the crisp real PS5 frame without interrupting 60 FPS framegen on display/Replay.
-    last_real_video_texture: Option<(glow::Texture, (u32, u32), bool)>,
+    last_preprocess_out: Option<PreprocessOutput>,
+    /// Un-interpolated pre-framegen texture so async/constant OCR always captures
+    /// the crisp real frame without interrupting 60 FPS framegen on display/Replay.
+    last_real_video_texture: Option<PreprocessOutput>,
     last_fsr1_active: bool,
     last_framegen_active: bool,
     history_ring: DeinterlaceHistoryRing,
+}
+
+impl Default for InputCacheState {
+    fn default() -> Self {
+        Self {
+            last_size: (0, 0),
+            last_scaler_filter: None,
+            last_pass_res: (0, 0),
+            last_frame_size: (0, 0),
+            last_frame_format: None,
+            last_frame_captured_at: -1,
+            prev_frame_captured_at: -1,
+            last_input_color_range: None,
+            last_input_scan_color: ScanColorAdjustments::default(),
+            last_fft_enabled: false,
+            last_fft_thresholds: (0.0, 0.0),
+            last_fft_mask_gen: 0,
+            last_fft_spectrum_rendered: false,
+            last_input_tex: None,
+            last_input_slot: None,
+            last_source_kind: None,
+            last_fallback_tex: None,
+            last_preprocess_sig: None,
+            last_preprocess_out: None,
+            last_real_video_texture: None,
+            last_fsr1_active: false,
+            last_framegen_active: false,
+            history_ring: DeinterlaceHistoryRing::new(HISTORY_SLOTS),
+        }
+    }
+}
+
+impl InputCacheState {
+    fn reset_history_and_input(&mut self) {
+        self.history_ring.reset();
+        self.prev_frame_captured_at = -1;
+        self.last_frame_captured_at = -1;
+        self.last_input_tex = None;
+        self.last_input_slot = None;
+        self.last_fallback_tex = None;
+    }
+}
+
+pub struct CrtFilterRenderer {
+    programs: RendererPrograms,
+    buffers: RendererBuffers,
+    anime4k_small: Anime4kUpscaler,
+    anime4k_medium: Anime4kUpscaler,
+    anime4k_large: Anime4kUpscaler,
+    fsr1: Fsr1Upscaler,
+    framegen: FfxFrameGen,
+    pub halo: HaloRenderer,
+    pub beam: BeamRenderer,
+
+    last_video_texture: Option<glow::Texture>,
+    last_video_texture_res: (u32, u32),
+    last_video_tex_base_filter: i32,
+    current_source_frame_id: i64,
+    mipmap_tracking: Cell<MipmapTrackingState>,
+    last_pixelate_key: Option<MipmapKey>,
+
+    pub popup_primitives: Vec<egui::ClippedPrimitive>,
+    /// Niconico chat comments, drawn under the CRT post effects and kept in
+    /// replays/mining captures.
+    pub comment_primitives: Vec<egui::ClippedPrimitive>,
+    /// Twitch video alerts, drawn under the CRT post effects and kept in
+    /// replays/mining captures.
+    pub alert_primitives: Vec<egui::ClippedPrimitive>,
+    overlay_batch: OverlayBatchBuffers,
+
+    last_post_size: (u32, u32),
+    cache: InputCacheState,
+
     pub fallback_captured_at_next_paint: Option<i64>,
     pub framegen_next_paint: Option<FrameGenPaintRequest>,
     pub render_fft_spectrum_next_paint: bool,
@@ -329,10 +1571,7 @@ pub struct CrtFilterRenderer {
     pub capture_ocr_async_next_paint: bool,
     pub ocr_recycled_buffer: Option<Vec<u8>>,
     pub last_ocr_capture: Option<(Vec<u8>, u32, u32)>,
-    ocr_fbo: glow::Framebuffer,
-    ocr_texture: glow::Texture,
     last_ocr_fbo_size: (u32, u32),
-    ocr_pbo: glow::Buffer,
     ocr_pbo_size: usize,
     ocr_pending_readback: Option<PendingOcrReadback>,
 }
@@ -346,6 +1585,26 @@ struct PendingOcrReadback {
 // SAFETY: `glow::Fence` is an opaque GL sync handle only accessed on the main thread
 // while the owning GL context is current (in `paint`, `draw_passthrough`, and `destroy`).
 unsafe impl Send for PendingOcrReadback {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MipmapKey {
+    texture: glow::Texture,
+    frame_id: i64,
+    res: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MipmapTrackingState {
+    last_mipmapped: Option<MipmapKey>,
+    generated_this_paint: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MipmapCheckInput {
+    texture: glow::Texture,
+    source_frame_id: i64,
+    res: (u32, u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputSourceKind {
@@ -386,6 +1645,42 @@ struct PreprocessCacheSig {
     fft_gen: u64,
 }
 
+struct PreprocessCacheKeyInput {
+    raw_captured_at: Option<i64>,
+    fallback_texture: Option<glow::Texture>,
+    fallback_captured_at: Option<i64>,
+    resolution: (u32, u32),
+    effective_res: (u32, u32),
+    scaler_filter: u8,
+    fsr1_sharpness_bits: u32,
+    allow_srgb_passthrough_fastpath: bool,
+    scan_and_color: [u32; 6],
+    deinterlace_enabled: bool,
+    deinterlace_mode: u8,
+    deinterlace_params: [u32; 4],
+    framegen_enabled: bool,
+    framegen_show_interpolated: bool,
+    framegen_params: [u32; 3],
+    median_enabled: bool,
+    median_mix_bits: u32,
+    fft_enabled: bool,
+    fft_thresholds: [u32; 2],
+    fft_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreprocessOutput {
+    texture: glow::Texture,
+    res: (u32, u32),
+    input_is_srgb: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HistorySlotRequest {
+    deinterlace_enabled: bool,
+    is_new_frame: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeinterlaceHistoryRing {
     slots: [usize; 3],
@@ -407,12 +1702,12 @@ impl DeinterlaceHistoryRing {
         self.count = 0;
     }
 
-    fn select_write_slot(&mut self, deinterlace_enabled: bool, is_new_frame: bool) -> usize {
-        if !deinterlace_enabled {
+    fn select_write_slot(&mut self, req: HistorySlotRequest) -> usize {
+        if !req.deinterlace_enabled {
             self.reset();
             return self.slots[0];
         }
-        if is_new_frame {
+        if req.is_new_frame {
             if self.count >= 1 {
                 self.head = (self.head + 1) % 3;
             }
@@ -446,6 +1741,356 @@ struct OverlayDrawCmd {
     index_count: i32,
 }
 
+#[derive(Default)]
+struct OverlayBatchBuffers {
+    vertices: Vec<egui::epaint::Vertex>,
+    indices: Vec<u32>,
+    draws: Vec<OverlayDrawCmd>,
+}
+
+impl OverlayBatchBuffers {
+    fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+        self.draws.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverlayBatchGeometry {
+    widget_rect: egui::Rect,
+    output_size: (f32, f32),
+    clip_limit: Option<[i32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverlayCrtAppearance {
+    shadow_mask: f32,
+    scanline_strength: f32,
+    brightboost: f32,
+}
+
+impl Default for OverlayCrtAppearance {
+    fn default() -> Self {
+        Self {
+            shadow_mask: 0.0,
+            scanline_strength: 0.0,
+            brightboost: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CallerGlState {
+    fbo: Option<glow::Framebuffer>,
+    vao: Option<glow::VertexArray>,
+    scissor_enabled: bool,
+    scissor: [i32; 4],
+    blend_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PostprocessTargets {
+    upstream_fbo: Option<glow::Framebuffer>,
+    needs_post_fbo: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PostprocessActiveFlags {
+    cathode: bool,
+    audio_reactive: bool,
+    glass: bool,
+}
+
+struct FrameInputUploadRequest {
+    is_new_frame: bool,
+    target_slot: usize,
+    deinterlace_filter_enabled: bool,
+    target_dims: TexDims,
+    scan_color: ScanColorAdjustments,
+    fft: FftFilterRequest,
+    render_fft_spectrum: bool,
+}
+
+struct HistoryInputRequest {
+    keep_history: bool,
+    target_dims: TexDims,
+    scan_color: ScanColorAdjustments,
+    fft: FftFilterRequest,
+    render_fft_spectrum: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FallbackLinearizeSpec {
+    fallback_texture: glow::Texture,
+    target_slot: usize,
+    target_dims: TexDims,
+    brightness: f32,
+    gamma: f32,
+}
+
+struct PreprocessChainRequest {
+    fallback_texture: Option<glow::Texture>,
+    fallback_captured_at: Option<i64>,
+    resolution: (u32, u32),
+    output_size: (f32, f32),
+    scaler_filter: u8,
+    fsr1_sharpness: f32,
+    scan_color: ScanColorAdjustments,
+    deinterlace: DeinterlaceSettings,
+    framegen: FrameGenPaintRequest,
+    median: MedianSettings,
+    fft: FftFilterRequest,
+    render_fft_spectrum: bool,
+    allow_srgb_passthrough_fastpath: bool,
+}
+
+impl PreprocessChainRequest {
+    fn from_paint(
+        req: &PaintFrameRequest,
+        framegen: FrameGenPaintRequest,
+        allow_fastpath: bool,
+    ) -> Self {
+        Self {
+            fallback_texture: req.fallback_texture,
+            fallback_captured_at: req.params.fallback_captured_at,
+            resolution: req.resolution,
+            output_size: req.output_size,
+            scaler_filter: req.params.scaler_filter,
+            fsr1_sharpness: req.params.fsr1_sharpness,
+            scan_color: ScanColorAdjustments::from_shader_params(&req.params),
+            deinterlace: DeinterlaceSettings::from_shader_params(&req.params),
+            framegen,
+            median: MedianSettings::from_shader_params(&req.params),
+            fft: req.fft.clone(),
+            render_fft_spectrum: req.params.render_fft_spectrum,
+            allow_srgb_passthrough_fastpath: allow_fastpath,
+        }
+    }
+
+    fn from_passthrough(
+        req: &PassthroughDrawRequest,
+        fallback_captured_at: Option<i64>,
+        framegen: FrameGenPaintRequest,
+        render_fft_spectrum: bool,
+    ) -> Self {
+        Self {
+            fallback_texture: req.fallback_texture,
+            fallback_captured_at,
+            resolution: req.resolution,
+            output_size: req.output_size,
+            scaler_filter: req.scaler_filter,
+            fsr1_sharpness: req.fsr1_sharpness,
+            scan_color: req.scan_color,
+            deinterlace: req.deinterlace,
+            framegen,
+            median: req.median,
+            fft: req.fft.clone(),
+            render_fft_spectrum,
+            allow_srgb_passthrough_fastpath: true,
+        }
+    }
+}
+
+struct PostprocessPresentRequest {
+    widget_rect: egui::Rect,
+    output_size: (f32, f32),
+    final_input_res: (u32, u32),
+    horizontal_stretch: f32,
+    appearance: OverlayCrtAppearance,
+    effects: PostEffectsInput,
+    time: f32,
+    skip_popup: bool,
+    mouse: SoftwareMouseOverlay,
+    caller: CallerGlState,
+    needs_post_fbo: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PassthroughInternalRequest {
+    video_texture: glow::Texture,
+    resolution: (u32, u32),
+    output_size: (f32, f32),
+    background_color: [f32; 3],
+    horizontal_stretch: f32,
+    vibrance: f32,
+    scaler_filter: u8,
+    border_crop: [f32; 4],
+    target_fbo: Option<glow::Framebuffer>,
+    input_is_srgb: bool,
+    ocr_projection: OcrProjection,
+}
+
+impl PassthroughInternalRequest {
+    fn from_passthrough(
+        req: &PassthroughDrawRequest,
+        pre: PreprocessOutput,
+        target_fbo: Option<glow::Framebuffer>,
+    ) -> Self {
+        Self {
+            video_texture: pre.texture,
+            resolution: pre.res,
+            output_size: req.output_size,
+            background_color: req.background_color,
+            horizontal_stretch: req.horizontal_stretch,
+            vibrance: req.vibrance,
+            scaler_filter: req.scaler_filter,
+            border_crop: req.border_crop,
+            target_fbo,
+            input_is_srgb: pre.input_is_srgb,
+            ocr_projection: OcrProjection::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CathodePassTarget {
+    input_texture: glow::Texture,
+    output_size: (f32, f32),
+    resolution: (u32, u32),
+    horizontal_stretch: f32,
+    time: f32,
+    target_fbo: Option<glow::Framebuffer>,
+    scissor_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioReactivePassTarget {
+    input_texture: glow::Texture,
+    output_size: (f32, f32),
+    resolution: (u32, u32),
+    time: f32,
+    target_fbo: Option<glow::Framebuffer>,
+    scissor_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GlassPassTarget {
+    input_texture: glow::Texture,
+    output_size: (f32, f32),
+    resolution: (u32, u32),
+    time: f32,
+    target_fbo: Option<glow::Framebuffer>,
+    scissor_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverlayBatchDrawSpec {
+    output_size: (f32, f32),
+    widget_rect: egui::Rect,
+    appearance: OverlayCrtAppearance,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SoftwareMouseSpec {
+    cursor_pos: (f32, f32),
+    output_size: (f32, f32),
+    appearance: OverlayCrtAppearance,
+    ppp: f32,
+    clip_rect: Option<[i32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FramebufferSetupSpec {
+    source: TexDims,
+    target: TexDims,
+    scaler_filter: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlaneUploadSpec {
+    unit: u32,
+    plane_idx: usize,
+    internal_format: i32,
+    format: u32,
+    dims: TexDims,
+    needs_realloc: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AsyncOcrCaptureSpec {
+    source: PreprocessOutput,
+    use_real_video: bool,
+    run_pixelate: bool,
+    source_area: Option<RenderedArea>,
+    output_size: (f32, f32),
+    horizontal_stretch: f32,
+    scaler_filter: u8,
+    border_crop: [f32; 4],
+    ocr_projection: OcrProjection,
+    disable_scissor_before_draw: bool,
+    restore_fbo: Option<glow::Framebuffer>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedOcrTarget {
+    source: PreprocessOutput,
+    src_res: (u32, u32),
+    target_dims: TexDims,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SyncOcrCaptureSpec {
+    source: PreprocessOutput,
+    use_real_video: bool,
+    run_pixelate: bool,
+    output_size: (f32, f32),
+    horizontal_stretch: f32,
+    scaler_filter: u8,
+    border_crop: [f32; 4],
+    ocr_projection: OcrProjection,
+    restore_fbo: Option<glow::Framebuffer>,
+}
+
+struct OverlayRenderTarget {
+    fbo: Option<glow::Framebuffer>,
+    clip_limit: Option<[i32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawUploadOutcome {
+    Rendered,
+    InvalidData,
+    UnsupportedFormat,
+}
+
+struct SavedPixelPackState {
+    old_pbo: i32,
+    alignment: i32,
+    row_length: i32,
+    skip_rows: i32,
+    skip_pixels: i32,
+}
+
+impl SavedPixelPackState {
+    unsafe fn capture_and_reset(gl: &glow::Context) -> Self {
+        let state = Self {
+            old_pbo: gl.get_parameter_i32(glow::PIXEL_PACK_BUFFER_BINDING),
+            alignment: gl.get_parameter_i32(glow::PACK_ALIGNMENT),
+            row_length: gl.get_parameter_i32(glow::PACK_ROW_LENGTH),
+            skip_rows: gl.get_parameter_i32(glow::PACK_SKIP_ROWS),
+            skip_pixels: gl.get_parameter_i32(glow::PACK_SKIP_PIXELS),
+        };
+        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        state
+    }
+
+    unsafe fn restore(self, gl: &glow::Context) {
+        gl.bind_buffer(
+            glow::PIXEL_PACK_BUFFER,
+            std::num::NonZeroU32::new(self.old_pbo as u32).map(glow::NativeBuffer),
+        );
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, self.alignment);
+        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, self.row_length);
+        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, self.skip_rows);
+        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, self.skip_pixels);
+    }
+}
+
 fn intersect_scissor_rects(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
     let x0 = a[0].max(b[0]);
     let y0 = a[1].max(b[1]);
@@ -458,171 +2103,148 @@ fn intersect_scissor_rects(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
     }
 }
 
-fn check_and_record_mipmap(
-    last_mipmapped: &mut Option<(glow::Texture, i64, (u32, u32))>,
-    generated_this_paint: &mut bool,
-    tex: glow::Texture,
-    source_frame_id: i64,
-    res: (u32, u32),
-) -> bool {
-    if source_frame_id > 0 {
-        let key = (tex, source_frame_id, res);
-        if *last_mipmapped == Some(key) {
+fn check_and_record_mipmap(state: &mut MipmapTrackingState, input: MipmapCheckInput) -> bool {
+    if input.source_frame_id > 0 {
+        let key = MipmapKey {
+            texture: input.texture,
+            frame_id: input.source_frame_id,
+            res: input.res,
+        };
+        if state.last_mipmapped == Some(key) {
             return false;
         }
-        *last_mipmapped = Some(key);
-        *generated_this_paint = true;
+        state.last_mipmapped = Some(key);
+        state.generated_this_paint = true;
         true
+    } else if state.generated_this_paint {
+        false
     } else {
-        if *generated_this_paint {
-            return false;
-        }
-        *generated_this_paint = true;
-        *last_mipmapped = None;
+        state.generated_this_paint = true;
+        state.last_mipmapped = None;
         true
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_preprocess_cache_sig(
-    raw_frame: Option<&RawFrame>,
+fn resolve_preprocess_source_sig(
+    raw_captured_at: Option<i64>,
     fallback_texture: Option<glow::Texture>,
     fallback_captured_at: Option<i64>,
-    resolution: (u32, u32),
-    effective_res: (u32, u32),
-    scaler_filter: u8,
-    fsr1_sharpness: u32,
-    allow_srgb_passthrough_fastpath: bool,
-    scan_and_color: [u32; 6],
-    deinterlace_enabled: bool,
-    deinterlace_mode: u8,
-    deinterlace_params: [u32; 4],
-    framegen_enabled: bool,
-    framegen_show_interpolated: bool,
-    framegen_params: [u32; 3],
-    median_enabled: bool,
-    median_mix: u32,
-    fft_enabled: bool,
-    fft_thresholds: [u32; 2],
-    fft_gen: u64,
-) -> Option<PreprocessCacheSig> {
-    let source = if let Some(f) = raw_frame {
-        if f.captured_at > 0 {
-            PreprocessSourceSig::Raw {
-                captured_at: f.captured_at,
-            }
-        } else {
-            return None;
-        }
-    } else if let (Some(tex), Some(captured_at)) = (fallback_texture, fallback_captured_at) {
-        if captured_at > 0 {
-            PreprocessSourceSig::Fallback { tex, captured_at }
-        } else {
-            return None;
-        }
-    } else {
-        return None;
-    };
+) -> Option<PreprocessSourceSig> {
+    if let Some(captured_at) = raw_captured_at {
+        return (captured_at > 0).then_some(PreprocessSourceSig::Raw { captured_at });
+    }
+    let tex = fallback_texture?;
+    let captured_at = fallback_captured_at.filter(|&ts| ts > 0)?;
+    Some(PreprocessSourceSig::Fallback { tex, captured_at })
+}
 
+fn build_preprocess_cache_sig(input: &PreprocessCacheKeyInput) -> Option<PreprocessCacheSig> {
+    let source = resolve_preprocess_source_sig(
+        input.raw_captured_at,
+        input.fallback_texture,
+        input.fallback_captured_at,
+    )?;
     Some(PreprocessCacheSig {
         source,
-        resolution,
-        effective_res,
-        scaler_filter,
-        fsr1_sharpness,
-        allow_srgb_passthrough_fastpath,
-        scan_and_color,
-        deinterlace_enabled,
-        deinterlace_mode,
-        deinterlace_params,
-        framegen_enabled,
-        framegen_show_interpolated,
-        framegen_params,
-        median_enabled,
-        median_mix,
-        fft_enabled,
-        fft_thresholds,
-        fft_gen,
+        resolution: input.resolution,
+        effective_res: input.effective_res,
+        scaler_filter: input.scaler_filter,
+        fsr1_sharpness: input.fsr1_sharpness_bits,
+        allow_srgb_passthrough_fastpath: input.allow_srgb_passthrough_fastpath,
+        scan_and_color: input.scan_and_color,
+        deinterlace_enabled: input.deinterlace_enabled,
+        deinterlace_mode: input.deinterlace_mode,
+        deinterlace_params: input.deinterlace_params,
+        framegen_enabled: input.framegen_enabled,
+        framegen_show_interpolated: input.framegen_show_interpolated,
+        framegen_params: input.framegen_params,
+        median_enabled: input.median_enabled,
+        median_mix: input.median_mix_bits,
+        fft_enabled: input.fft_enabled,
+        fft_thresholds: input.fft_thresholds,
+        fft_gen: input.fft_gen,
     })
+}
+
+fn compute_primitive_scissor(
+    clip_rect: egui::Rect,
+    geom: OverlayBatchGeometry,
+) -> Option<[i32; 4]> {
+    let ppp = geom.output_size.0 / geom.widget_rect.width();
+    let out_w = geom.output_size.0 as i32;
+    let out_h = geom.output_size.1 as i32;
+    let min_x = (((clip_rect.min.x - geom.widget_rect.min.x) * ppp).round() as i32).clamp(0, out_w);
+    let min_y = (((clip_rect.min.y - geom.widget_rect.min.y) * ppp).round() as i32).clamp(0, out_h);
+    let max_x =
+        (((clip_rect.max.x - geom.widget_rect.min.x) * ppp).round() as i32).clamp(min_x, out_w);
+    let max_y =
+        (((clip_rect.max.y - geom.widget_rect.min.y) * ppp).round() as i32).clamp(min_y, out_h);
+    let scissor_w = max_x - min_x;
+    let scissor_h = max_y - min_y;
+    if scissor_w <= 0 || scissor_h <= 0 {
+        return None;
+    }
+    let raw_scissor = [min_x, out_h - max_y, scissor_w, scissor_h];
+    match geom.clip_limit {
+        Some(limit) => intersect_scissor_rects(raw_scissor, limit),
+        None => Some(raw_scissor),
+    }
+}
+
+fn append_overlay_mesh(mesh: &egui::Mesh, scissor: [i32; 4], out: &mut OverlayBatchBuffers) {
+    let base_vertex = out.vertices.len() as u32;
+    let first_index = out.indices.len();
+    let index_count = mesh.indices.len() as i32;
+    out.vertices.extend_from_slice(&mesh.vertices);
+    out.indices
+        .extend(mesh.indices.iter().map(|&idx| idx + base_vertex));
+    let can_coalesce = out
+        .draws
+        .last()
+        .is_some_and(|last| last.texture_id == mesh.texture_id && last.scissor == scissor);
+    if can_coalesce {
+        if let Some(last) = out.draws.last_mut() {
+            last.index_count += index_count;
+        }
+        return;
+    }
+    out.draws.push(OverlayDrawCmd {
+        texture_id: mesh.texture_id,
+        scissor,
+        first_index,
+        index_count,
+    });
+}
+
+fn process_overlay_primitive(
+    primitive: &egui::ClippedPrimitive,
+    geom: OverlayBatchGeometry,
+    out: &mut OverlayBatchBuffers,
+) {
+    let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else {
+        return;
+    };
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return;
+    }
+    if let Some(scissor) = compute_primitive_scissor(primitive.clip_rect, geom) {
+        append_overlay_mesh(mesh, scissor, out);
+    }
 }
 
 fn assemble_overlay_batch(
     primitive_groups: &[&[egui::ClippedPrimitive]],
-    widget_rect: egui::Rect,
-    output_size: (f32, f32),
-    clip_limit: Option<[i32; 4]>,
-    vertices_out: &mut Vec<egui::epaint::Vertex>,
-    indices_out: &mut Vec<u32>,
-    draws_out: &mut Vec<OverlayDrawCmd>,
+    geom: OverlayBatchGeometry,
+    out: &mut OverlayBatchBuffers,
 ) {
-    vertices_out.clear();
-    indices_out.clear();
-    draws_out.clear();
-
-    if widget_rect.width() <= 0.0 || widget_rect.height() <= 0.0 {
+    out.clear();
+    if geom.widget_rect.width() <= 0.0 || geom.widget_rect.height() <= 0.0 {
         return;
     }
-
-    let ppp = output_size.0 / widget_rect.width();
-    let out_w = output_size.0 as i32;
-    let out_h = output_size.1 as i32;
-
-    for primitives in primitive_groups {
-        for primitive in *primitives {
-            if let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive {
-                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-                    continue;
-                }
-
-                let clip_rect = primitive.clip_rect;
-                let clip_min_x = ((clip_rect.min.x - widget_rect.min.x) * ppp).round() as i32;
-                let clip_min_y = ((clip_rect.min.y - widget_rect.min.y) * ppp).round() as i32;
-                let clip_max_x = ((clip_rect.max.x - widget_rect.min.x) * ppp).round() as i32;
-                let clip_max_y = ((clip_rect.max.y - widget_rect.min.y) * ppp).round() as i32;
-
-                let clip_min_x = clip_min_x.clamp(0, out_w);
-                let clip_min_y = clip_min_y.clamp(0, out_h);
-                let clip_max_x = clip_max_x.clamp(clip_min_x, out_w);
-                let clip_max_y = clip_max_y.clamp(clip_min_y, out_h);
-
-                let scissor_w = clip_max_x - clip_min_x;
-                let scissor_h = clip_max_y - clip_min_y;
-                if scissor_w <= 0 || scissor_h <= 0 {
-                    continue;
-                }
-
-                let scissor_y = out_h - clip_max_y;
-                let raw_scissor = [clip_min_x, scissor_y, scissor_w, scissor_h];
-                let Some(scissor) = (match clip_limit {
-                    Some(limit) => intersect_scissor_rects(raw_scissor, limit),
-                    None => Some(raw_scissor),
-                }) else {
-                    continue;
-                };
-
-                let base_vertex = vertices_out.len() as u32;
-                let first_index = indices_out.len();
-                let index_count = mesh.indices.len() as i32;
-
-                vertices_out.extend_from_slice(&mesh.vertices);
-                indices_out.extend(mesh.indices.iter().map(|&idx| idx + base_vertex));
-
-                if let Some(last) = draws_out.last_mut() {
-                    if last.texture_id == mesh.texture_id && last.scissor == scissor {
-                        last.index_count += index_count;
-                        continue;
-                    }
-                }
-
-                draws_out.push(OverlayDrawCmd {
-                    texture_id: mesh.texture_id,
-                    scissor,
-                    first_index,
-                    index_count,
-                });
-            }
-        }
-    }
+    primitive_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .for_each(|primitive| process_overlay_primitive(primitive, geom, out));
 }
 
 pub fn read_framebuffer_pixels_raw(
@@ -634,18 +2256,7 @@ pub fn read_framebuffer_pixels_raw(
     }
     let mut raw_pixels = vec![0u8; (area.width * area.height * 4) as usize];
     unsafe {
-        let old_pbo = gl.get_parameter_i32(glow::PIXEL_PACK_BUFFER_BINDING);
-        let alignment = gl.get_parameter_i32(glow::PACK_ALIGNMENT);
-        let row_length = gl.get_parameter_i32(glow::PACK_ROW_LENGTH);
-        let skip_rows = gl.get_parameter_i32(glow::PACK_SKIP_ROWS);
-        let skip_pixels = gl.get_parameter_i32(glow::PACK_SKIP_PIXELS);
-
-        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
-        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
-        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
-        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
-
+        let saved = SavedPixelPackState::capture_and_reset(gl);
         gl.read_pixels(
             area.x as i32,
             area.y as i32,
@@ -655,17 +2266,8 @@ pub fn read_framebuffer_pixels_raw(
             glow::UNSIGNED_BYTE,
             glow::PixelPackData::Slice(&mut raw_pixels),
         );
-
-        gl.bind_buffer(
-            glow::PIXEL_PACK_BUFFER,
-            std::num::NonZeroU32::new(old_pbo as u32).map(glow::NativeBuffer),
-        );
-        gl.pixel_store_i32(glow::PACK_ALIGNMENT, alignment);
-        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, row_length);
-        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, skip_rows);
-        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, skip_pixels);
+        saved.restore(gl);
     }
-
     Some((raw_pixels, area.width, area.height))
 }
 
@@ -678,8 +2280,8 @@ fn intermediate_texture_internal_format(pass_index: usize) -> u32 {
     }
 }
 
-fn pixelate_subrender_size(width: u32, height: u32) -> (u32, u32) {
-    super::geometry::pixelate_size((width, height))
+fn pixelate_subrender_size(dims: TexDims) -> (u32, u32) {
+    super::geometry::pixelate_size(dims.as_tuple())
 }
 
 fn pass_texture_dimensions(
@@ -690,826 +2292,162 @@ fn pass_texture_dimensions(
     match pass_index {
         // PASS_PIXELATE is the low-scale pixelate subrender. The final pass samples it
         // back to the output surface, preserving the existing shader order.
-        PASS_PIXELATE => pixelate_subrender_size(effective_size.0, effective_size.1),
+        PASS_PIXELATE => pixelate_subrender_size(TexDims::from(effective_size)),
         // History (0: t-1, 2: t-2), Deinterlace (1), Median (4), and Input (5) happen before any upscaling.
         PASS_HIST_1 | PASS_DEINTERLACE | PASS_HIST_2 | PASS_MEDIAN | PASS_INPUT => source_size,
         _ => effective_size,
     }
 }
 
+fn is_planar_yuv_format(format: Pixel) -> bool {
+    matches!(
+        format,
+        Pixel::YUV422P | Pixel::YUV420P | Pixel::YUVJ422P | Pixel::YUVJ420P
+    )
+}
+
+fn planar_yuv_layout(frame: &RawFrame) -> Option<(usize, usize, TexDims, TexDims)> {
+    let y_end = (frame.width * frame.height) as usize;
+    let chroma_w = frame.width.div_ceil(2);
+    let is_422 = matches!(frame.format, Pixel::YUV422P | Pixel::YUVJ422P);
+    let chroma_h = if is_422 {
+        frame.height
+    } else {
+        frame.height.div_ceil(2)
+    };
+    let chroma_len = (chroma_w * chroma_h) as usize;
+    let expected_len = y_end + 2 * chroma_len;
+    if frame.data.len() != expected_len {
+        tracing::warn!(
+            "Skipping frame with invalid planar data length: expected {}, got {}",
+            expected_len,
+            frame.data.len()
+        );
+        return None;
+    }
+    Some((
+        y_end,
+        y_end + chroma_len,
+        TexDims::from((frame.width, frame.height)),
+        TexDims::from((chroma_w, chroma_h)),
+    ))
+}
+
+unsafe fn set_tex_filter_2d(gl: &glow::Context, tex: glow::Texture, filter: i32) {
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+}
+
+fn scaler_base_filter(scaler_filter: u8) -> i32 {
+    if scaler_filter == ScalerFilter::Point as u8 {
+        glow::NEAREST as i32
+    } else {
+        glow::LINEAR as i32
+    }
+}
+
+fn compute_ocr_projection(req: &PaintFrameRequest) -> OcrProjection {
+    if req.flags.run_lottes {
+        OcrProjection::lottes(req.params.warp_x, req.params.warp_y)
+    } else if req.flags.run_halo {
+        OcrProjection::halo(req.halo_params.curvature, req.halo_params.halo_zoom)
+    } else if req.flags.run_beam {
+        OcrProjection::beam(BeamProjectionConfig {
+            curvature: req.beam_params.curvature,
+            warp: [req.beam_params.warp_x, req.beam_params.warp_y],
+            zoom_percent: req.beam_params.screen_scale,
+        })
+    } else {
+        OcrProjection::default()
+    }
+}
+
+fn compute_overlay_appearance(req: &PaintFrameRequest) -> OverlayCrtAppearance {
+    if req.flags.run_lottes {
+        OverlayCrtAppearance {
+            shadow_mask: req.params.shadow_mask,
+            scanline_strength: (req.params.hard_scan / 30.0).clamp(0.0, 1.0),
+            brightboost: req.params.brightboost.max(1.0),
+        }
+    } else if req.flags.run_halo {
+        OverlayCrtAppearance {
+            shadow_mask: req.halo_params.shadow_mask,
+            scanline_strength: 0.5,
+            brightboost: req.halo_params.brightboost.max(1.0),
+        }
+    } else if req.flags.run_beam {
+        OverlayCrtAppearance {
+            shadow_mask: req.beam_params.shadow_mask,
+            scanline_strength: req.beam_params.scanline_strength.clamp(0.0, 1.0),
+            brightboost: req.beam_params.brightboost.max(1.0),
+        }
+    } else {
+        OverlayCrtAppearance::default()
+    }
+}
+
+fn compute_postprocess_active(effects: &PostEffectsInput) -> PostprocessActiveFlags {
+    PostprocessActiveFlags {
+        cathode: effects
+            .cathode
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.intensity > 0.001),
+        audio_reactive: effects
+            .audio_reactive
+            .as_ref()
+            .is_some_and(|a| a.enabled && a.master_intensity > 0.001),
+        glass: effects
+            .glass
+            .as_ref()
+            .is_some_and(|g| g.enabled && g.intensity > 0.001),
+    }
+}
+
+unsafe fn allocate_rgba8_fbo_target(
+    gl: &glow::Context,
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+    dims: TexDims,
+) {
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA8 as i32,
+        dims.width as i32,
+        dims.height as i32,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        None,
+    );
+    configure_tex_2d_sampling(gl, glow::LINEAR);
+    bind_fbo_color_texture(gl, fbo, tex);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+}
+
+unsafe fn restore_egui_blend_state(gl: &glow::Context, blend_enabled: bool) {
+    if blend_enabled {
+        gl.blend_func_separate(
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE_MINUS_DST_ALPHA,
+            glow::ONE,
+        );
+    } else {
+        gl.disable(glow::BLEND);
+    }
+}
+
 impl CrtFilterRenderer {
     pub fn new(gl: &glow::Context) -> Self {
         unsafe {
-            let passthrough_prog = compile_program(gl, VS_SRC, FS_PASSTHROUGH);
-            let pixelate_prog = compile_program(gl, VS_SRC, FS_PIXELATE);
-            let median_prog = compile_program(gl, VS_SRC, FS_MEDIAN_3X1);
-            let deinterlace_prog = compile_program(gl, VS_SRC, FS_DEINTERLACE);
-            let final_prog = compile_program(gl, VS_SRC, FS_FINAL);
-            let yuv_planar_prog = compile_program(gl, VS_SRC, FS_YUV_PLANAR);
-            let yuyv_packed_prog = compile_program(gl, VS_SRC, FS_YUYV_PACKED);
-            let cathode_prog = compile_program(gl, VS_SRC, FS_CATHODE_INTERFERENCE);
-            let retro_frame_prog = compile_program(gl, VS_SRC, FS_RETRO_FRAME);
-
-            let retro_output_res_loc =
-                gl.get_uniform_location(retro_frame_prog, "outputResolution");
-            let retro_source_size_loc = gl.get_uniform_location(retro_frame_prog, "source_size");
-            let retro_horizontal_stretch_loc =
-                gl.get_uniform_location(retro_frame_prog, "horizontal_stretch");
-            let retro_border_crop_loc = gl.get_uniform_location(retro_frame_prog, "border_crop");
-            let retro_warp_loc = gl.get_uniform_location(retro_frame_prog, "warp");
-            let retro_corner_size_loc = gl.get_uniform_location(retro_frame_prog, "corner_size");
-            let retro_filter_type_loc = gl.get_uniform_location(retro_frame_prog, "filter_type");
-            let retro_time_loc = gl.get_uniform_location(retro_frame_prog, "time");
-            let retro_ambient_glow_loc = gl.get_uniform_location(retro_frame_prog, "ambient_glow");
-            let retro_dark_mode_loc = gl.get_uniform_location(retro_frame_prog, "dark_mode");
-
-            gl.use_program(Some(retro_frame_prog));
-            if let Some(loc) = gl.get_uniform_location(retro_frame_prog, "bezel_texture") {
-                gl.uniform_1_i32(Some(&loc), 0);
-            }
-            if let Some(loc) = gl.get_uniform_location(retro_frame_prog, "video_texture") {
-                gl.uniform_1_i32(Some(&loc), 1);
-            }
-            gl.use_program(None);
-
-            let crt_glass_prog = compile_program(gl, VS_SRC, FS_CRT_GLASS);
-            let glass_output_res_loc = gl.get_uniform_location(crt_glass_prog, "outputResolution");
-            let glass_source_size_loc = gl.get_uniform_location(crt_glass_prog, "source_size");
-            let glass_horizontal_stretch_loc =
-                gl.get_uniform_location(crt_glass_prog, "horizontal_stretch");
-            let glass_border_crop_loc = gl.get_uniform_location(crt_glass_prog, "border_crop");
-            let glass_warp_loc = gl.get_uniform_location(crt_glass_prog, "warp");
-            let glass_corner_size_loc = gl.get_uniform_location(crt_glass_prog, "corner_size");
-            let glass_filter_type_loc = gl.get_uniform_location(crt_glass_prog, "filter_type");
-            let glass_intensity_loc = gl.get_uniform_location(crt_glass_prog, "intensity");
-            let glass_glossiness_loc = gl.get_uniform_location(crt_glass_prog, "glossiness");
-            let glass_time_loc = gl.get_uniform_location(crt_glass_prog, "time");
-            let glass_ceiling_light_enabled_loc =
-                gl.get_uniform_location(crt_glass_prog, "ceiling_light_enabled");
-            let glass_photographer_enabled_loc =
-                gl.get_uniform_location(crt_glass_prog, "photographer_enabled");
-            let glass_photographer_intensity_loc =
-                gl.get_uniform_location(crt_glass_prog, "photographer_intensity");
-            let glass_flash_enabled_loc = gl.get_uniform_location(crt_glass_prog, "flash_enabled");
-            let glass_flash_intensity_loc =
-                gl.get_uniform_location(crt_glass_prog, "flash_intensity");
-
-            gl.use_program(Some(crt_glass_prog));
-            if let Some(loc) = gl.get_uniform_location(crt_glass_prog, "video_texture") {
-                gl.uniform_1_i32(Some(&loc), 0);
-            }
-            if let Some(loc) = gl.get_uniform_location(crt_glass_prog, "silhouette_texture") {
-                gl.uniform_1_i32(Some(&loc), 1);
-            }
-            gl.use_program(None);
-
-            let night_glow_prog = compile_program(gl, VS_SRC, FS_NIGHT_GLOW);
-            let night_glow_output_res_loc =
-                gl.get_uniform_location(night_glow_prog, "outputResolution");
-            let night_glow_source_size_loc =
-                gl.get_uniform_location(night_glow_prog, "source_size");
-            let night_glow_horizontal_stretch_loc =
-                gl.get_uniform_location(night_glow_prog, "horizontal_stretch");
-            let night_glow_border_crop_loc =
-                gl.get_uniform_location(night_glow_prog, "border_crop");
-            let night_glow_warp_loc = gl.get_uniform_location(night_glow_prog, "warp");
-            let night_glow_corner_size_loc =
-                gl.get_uniform_location(night_glow_prog, "corner_size");
-            let night_glow_filter_type_loc =
-                gl.get_uniform_location(night_glow_prog, "filter_type");
-            let night_glow_intensity_loc =
-                gl.get_uniform_location(night_glow_prog, "glow_intensity");
-
-            gl.use_program(Some(night_glow_prog));
-            if let Some(loc) = gl.get_uniform_location(night_glow_prog, "video_texture") {
-                gl.uniform_1_i32(Some(&loc), 0);
-            }
-            gl.use_program(None);
-
-            let popup_prog = compile_program(gl, VS_POPUP, FS_POPUP);
-            let popup_screen_size_loc = gl.get_uniform_location(popup_prog, "u_screen_size");
-            let popup_offset_loc = gl.get_uniform_location(popup_prog, "u_offset");
-            let popup_sampler_loc = gl.get_uniform_location(popup_prog, "u_sampler");
-            let popup_shadow_mask_loc = gl.get_uniform_location(popup_prog, "u_shadow_mask");
-            let popup_scanline_strength_loc =
-                gl.get_uniform_location(popup_prog, "u_scanline_strength");
-            let popup_scanline_freq_loc = gl.get_uniform_location(popup_prog, "u_scanline_freq");
-            let popup_brightboost_loc = gl.get_uniform_location(popup_prog, "u_brightboost");
-
-            gl.use_program(Some(popup_prog));
-            if let Some(ref loc) = popup_sampler_loc {
-                gl.uniform_1_i32(Some(loc), 0);
-            }
-            gl.use_program(None);
-
-            let blit_prog = compile_program(gl, VS_SRC, FS_BLIT);
-            gl.use_program(Some(blit_prog));
-            if let Some(loc) = gl.get_uniform_location(blit_prog, "u_texture") {
-                gl.uniform_1_i32(Some(&loc), 0);
-            }
-            gl.use_program(None);
-
-            let retro_mouse_prog = compile_program(gl, VS_RETRO_MOUSE, FS_RETRO_MOUSE);
-            let retro_mouse_screen_size_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_screen_size");
-            let retro_mouse_cursor_pos_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_cursor_pos");
-            let retro_mouse_cursor_size_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_cursor_size");
-            let retro_mouse_sampler_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_cursor_sampler");
-            let retro_mouse_shadow_mask_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_shadow_mask");
-            let retro_mouse_scanline_strength_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_scanline_strength");
-            let retro_mouse_scanline_freq_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_scanline_freq");
-            let retro_mouse_brightboost_loc =
-                gl.get_uniform_location(retro_mouse_prog, "u_brightboost");
-
-            gl.use_program(Some(retro_mouse_prog));
-            if let Some(ref loc) = retro_mouse_sampler_loc {
-                gl.uniform_1_i32(Some(loc), 0);
-            }
-            gl.use_program(None);
-
-            let linearize_prog = compile_program(gl, VS_SRC, FS_LINEARIZE);
-            let linearize_sampler_loc = gl.get_uniform_location(linearize_prog, "srgb_tex");
-            let linearize_overscan_loc = gl.get_uniform_location(linearize_prog, "overscan_offset");
-            let linearize_underscan_loc =
-                gl.get_uniform_location(linearize_prog, "underscan_stretch");
-            let linearize_brightness_loc = gl.get_uniform_location(linearize_prog, "brightness");
-            let linearize_gamma_loc = gl.get_uniform_location(linearize_prog, "gamma");
-            gl.use_program(Some(linearize_prog));
-            if let Some(ref loc) = linearize_sampler_loc {
-                gl.uniform_1_i32(Some(loc), 0);
-            }
-            if let Some(ref loc) = linearize_overscan_loc {
-                gl.uniform_2_f32(Some(loc), 0.0, 0.0);
-            }
-            if let Some(ref loc) = linearize_underscan_loc {
-                gl.uniform_2_f32(Some(loc), 1.0, 1.0);
-            }
-            if let Some(ref loc) = linearize_brightness_loc {
-                gl.uniform_1_f32(Some(loc), 1.0);
-            }
-            if let Some(ref loc) = linearize_gamma_loc {
-                gl.uniform_1_f32(Some(loc), 1.0);
-            }
-            gl.use_program(None);
-
-            let retro_mouse_texture = gl
-                .create_texture()
-                .expect("Cannot create retro mouse texture");
-            gl.bind_texture(glow::TEXTURE_2D, Some(retro_mouse_texture));
-            let cursor_pixels = generate_retro_cursor_pixels();
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA as i32,
-                RETRO_CURSOR_WIDTH as i32,
-                RETRO_CURSOR_HEIGHT as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                Some(&cursor_pixels),
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
-
-            let p_passthrough_output_res_loc = gl
-                .get_uniform_location(passthrough_prog, "outputResolution")
-                .unwrap();
-            let passthrough_scaler_filter_loc = gl
-                .get_uniform_location(passthrough_prog, "scaler_filter")
-                .unwrap();
-            let p_pixelate_target_res_loc = gl
-                .get_uniform_location(pixelate_prog, "target_resolution")
-                .unwrap();
-            let median_mix_loc = gl.get_uniform_location(median_prog, "mix_amount").unwrap();
-
-            gl.use_program(Some(median_prog));
-            gl.uniform_1_i32(
-                Some(
-                    &gl.get_uniform_location(median_prog, "video_texture")
-                        .unwrap(),
-                ),
-                0,
-            );
-            gl.use_program(None);
-
-            let deinterlace_mode_loc = gl.get_uniform_location(deinterlace_prog, "mode").unwrap();
-            let deinterlace_blend_loc = gl
-                .get_uniform_location(deinterlace_prog, "blend_amount")
-                .unwrap();
-            let deinterlace_motion_thresh_loc = gl
-                .get_uniform_location(deinterlace_prog, "motion_threshold")
-                .unwrap();
-            let deinterlace_line_spacing_loc = gl
-                .get_uniform_location(deinterlace_prog, "line_spacing")
-                .unwrap();
-            let deinterlace_spatial_mix_loc = gl
-                .get_uniform_location(deinterlace_prog, "spatial_mix")
-                .unwrap();
-            let deinterlace_current_frame_loc =
-                gl.get_uniform_location(deinterlace_prog, "current_frame");
-            let deinterlace_prev_frame_loc =
-                gl.get_uniform_location(deinterlace_prog, "prev_frame");
-            let deinterlace_prev_frame_2_loc =
-                gl.get_uniform_location(deinterlace_prog, "prev_frame_2");
-            let deinterlace_has_prev2_loc = gl.get_uniform_location(deinterlace_prog, "has_prev2");
-
-            gl.use_program(Some(deinterlace_prog));
-            if let Some(loc) = &deinterlace_current_frame_loc {
-                gl.uniform_1_i32(Some(loc), 0);
-            }
-            if let Some(loc) = &deinterlace_prev_frame_loc {
-                gl.uniform_1_i32(Some(loc), 1);
-            }
-            if let Some(loc) = &deinterlace_prev_frame_2_loc {
-                gl.uniform_1_i32(Some(loc), 2);
-            }
-            gl.use_program(None);
-
-            let final_output_res_loc = gl
-                .get_uniform_location(final_prog, "outputResolution")
-                .unwrap();
-            let final_hard_scan_loc = gl.get_uniform_location(final_prog, "hardScan").unwrap();
-            let final_hard_pix_loc = gl.get_uniform_location(final_prog, "hardPix").unwrap();
-            let final_warp_x_loc = gl.get_uniform_location(final_prog, "warpX").unwrap();
-            let final_warp_y_loc = gl.get_uniform_location(final_prog, "warpY").unwrap();
-            let final_shadow_mask_loc = gl.get_uniform_location(final_prog, "shadowMask").unwrap();
-            let final_brightboost_loc = gl.get_uniform_location(final_prog, "brightboost").unwrap();
-            let final_hard_bloom_pix_loc =
-                gl.get_uniform_location(final_prog, "hardBloomPix").unwrap();
-            let final_hard_bloom_scan_loc = gl
-                .get_uniform_location(final_prog, "hardBloomScan")
-                .unwrap();
-            let final_bloom_amount_loc =
-                gl.get_uniform_location(final_prog, "bloomAmount").unwrap();
-            let final_shape_loc = gl.get_uniform_location(final_prog, "shape").unwrap();
-            let final_background_color_loc = gl
-                .get_uniform_location(final_prog, "background_color")
-                .unwrap();
-            let passthrough_background_color_loc = gl
-                .get_uniform_location(passthrough_prog, "background_color")
-                .unwrap();
-            let final_horizontal_stretch_loc = gl
-                .get_uniform_location(final_prog, "horizontal_stretch")
-                .unwrap();
-            let passthrough_horizontal_stretch_loc = gl
-                .get_uniform_location(passthrough_prog, "horizontal_stretch")
-                .unwrap();
-            let final_vibrance_loc = gl.get_uniform_location(final_prog, "vibrance").unwrap();
-            let passthrough_vibrance_loc = gl
-                .get_uniform_location(passthrough_prog, "vibrance")
-                .unwrap();
-            let final_border_crop_loc = gl.get_uniform_location(final_prog, "border_crop").unwrap();
-            let passthrough_border_crop_loc = gl
-                .get_uniform_location(passthrough_prog, "border_crop")
-                .unwrap();
-            let passthrough_input_is_srgb_loc =
-                gl.get_uniform_location(passthrough_prog, "input_is_srgb");
-            let passthrough_ocr_warp_loc = gl
-                .get_uniform_location(passthrough_prog, "ocr_warp")
-                .unwrap();
-            let passthrough_ocr_zoom_loc = gl
-                .get_uniform_location(passthrough_prog, "ocr_zoom")
-                .unwrap();
-            let passthrough_image_aspect_loc = gl
-                .get_uniform_location(passthrough_prog, "image_aspect")
-                .unwrap();
-
-            let cathode_output_res_loc = gl
-                .get_uniform_location(cathode_prog, "outputResolution")
-                .unwrap();
-            let cathode_source_size_loc = gl
-                .get_uniform_location(cathode_prog, "source_size")
-                .unwrap();
-            let cathode_horizontal_stretch_loc = gl
-                .get_uniform_location(cathode_prog, "horizontal_stretch")
-                .unwrap();
-            let cathode_time_loc = gl.get_uniform_location(cathode_prog, "time").unwrap();
-            let cathode_intensity_loc = gl.get_uniform_location(cathode_prog, "intensity").unwrap();
-            let cathode_frequency_loc = gl.get_uniform_location(cathode_prog, "frequency").unwrap();
-            let cathode_randomization_loc = gl
-                .get_uniform_location(cathode_prog, "randomization")
-                .unwrap();
-            let cathode_electricity_glow_loc = gl
-                .get_uniform_location(cathode_prog, "electricity_glow")
-                .unwrap();
-            let cathode_flicker_depth_loc = gl
-                .get_uniform_location(cathode_prog, "flicker_depth")
-                .unwrap();
-            let cathode_interference_loc = gl
-                .get_uniform_location(cathode_prog, "interference")
-                .unwrap();
-            let cathode_lightbulb_effect_loc = gl
-                .get_uniform_location(cathode_prog, "lightbulb_effect")
-                .unwrap();
-            let cathode_border_crop_loc = gl
-                .get_uniform_location(cathode_prog, "border_crop")
-                .unwrap();
-
-            gl.use_program(Some(cathode_prog));
-            gl.uniform_1_i32(
-                Some(
-                    &gl.get_uniform_location(cathode_prog, "input_texture")
-                        .unwrap(),
-                ),
-                0,
-            );
-
-            let audio_reactive_prog = compile_program(gl, VS_SRC, FS_AUDIO_REACTIVE);
-            let ar_output_res_loc =
-                gl.get_uniform_location(audio_reactive_prog, "outputResolution");
-            let ar_source_size_loc = gl.get_uniform_location(audio_reactive_prog, "source_size");
-            let ar_horizontal_stretch_loc =
-                gl.get_uniform_location(audio_reactive_prog, "horizontal_stretch");
-            let ar_border_crop_loc = gl.get_uniform_location(audio_reactive_prog, "border_crop");
-            let ar_warp_loc = gl.get_uniform_location(audio_reactive_prog, "warp");
-            let ar_corner_size_loc = gl.get_uniform_location(audio_reactive_prog, "corner_size");
-            let ar_filter_type_loc = gl.get_uniform_location(audio_reactive_prog, "filter_type");
-            let ar_time_loc = gl.get_uniform_location(audio_reactive_prog, "time");
-            let ar_master_intensity_loc =
-                gl.get_uniform_location(audio_reactive_prog, "master_intensity");
-            let ar_low_env_loc = gl.get_uniform_location(audio_reactive_prog, "low_env");
-            let ar_mid_env_loc = gl.get_uniform_location(audio_reactive_prog, "mid_env");
-            let ar_high_env_loc = gl.get_uniform_location(audio_reactive_prog, "high_env");
-            let ar_transient_env_loc =
-                gl.get_uniform_location(audio_reactive_prog, "transient_env");
-            let ar_stereo_balance_loc =
-                gl.get_uniform_location(audio_reactive_prog, "stereo_balance");
-            let ar_spring_pos_loc = gl.get_uniform_location(audio_reactive_prog, "spring_pos");
-            let ar_phase_accum_loc = gl.get_uniform_location(audio_reactive_prog, "phase_accum");
-            let ar_deflection_shake_loc =
-                gl.get_uniform_location(audio_reactive_prog, "deflection_shake");
-            let ar_stereo_tug_loc = gl.get_uniform_location(audio_reactive_prog, "stereo_tug");
-            let ar_flyback_pump_loc = gl.get_uniform_location(audio_reactive_prog, "flyback_pump");
-            let ar_rgb_deconvergence_loc =
-                gl.get_uniform_location(audio_reactive_prog, "rgb_deconvergence");
-            let ar_scanline_wave_loc =
-                gl.get_uniform_location(audio_reactive_prog, "scanline_wave");
-            let ar_phosphor_surge_loc =
-                gl.get_uniform_location(audio_reactive_prog, "phosphor_surge");
-            let ar_sync_tear_loc = gl.get_uniform_location(audio_reactive_prog, "sync_tear");
-
-            gl.use_program(Some(audio_reactive_prog));
-            if let Some(loc) = gl.get_uniform_location(audio_reactive_prog, "input_texture") {
-                gl.uniform_1_i32(Some(&loc), 0);
-            }
-
-            gl.use_program(Some(passthrough_prog));
-            gl.uniform_1_i32(
-                Some(
-                    &gl.get_uniform_location(passthrough_prog, "video_texture")
-                        .unwrap(),
-                ),
-                0,
-            );
-            gl.use_program(Some(pixelate_prog));
-            gl.uniform_1_i32(
-                Some(
-                    &gl.get_uniform_location(pixelate_prog, "video_texture")
-                        .unwrap(),
-                ),
-                0,
-            );
-            gl.use_program(Some(median_prog));
-            gl.uniform_1_i32(
-                Some(
-                    &gl.get_uniform_location(median_prog, "video_texture")
-                        .unwrap(),
-                ),
-                0,
-            );
-            gl.use_program(Some(final_prog));
-            gl.uniform_1_i32(
-                Some(
-                    &gl.get_uniform_location(final_prog, "video_texture")
-                        .unwrap(),
-                ),
-                0,
-            );
-
-            gl.use_program(Some(yuv_planar_prog));
-            gl.uniform_1_i32(
-                Some(&gl.get_uniform_location(yuv_planar_prog, "y_tex").unwrap()),
-                0,
-            );
-            gl.uniform_1_i32(
-                Some(&gl.get_uniform_location(yuv_planar_prog, "u_tex").unwrap()),
-                1,
-            );
-            gl.uniform_1_i32(
-                Some(&gl.get_uniform_location(yuv_planar_prog, "v_tex").unwrap()),
-                2,
-            );
-
-            gl.use_program(Some(yuyv_packed_prog));
-            gl.uniform_1_i32(
-                Some(
-                    &gl.get_uniform_location(yuyv_packed_prog, "raw_tex")
-                        .unwrap(),
-                ),
-                0,
-            );
-            let yuyv_range_loc = gl
-                .get_uniform_location(yuyv_packed_prog, "input_range")
-                .unwrap();
-            let yuyv_overscan_loc = gl
-                .get_uniform_location(yuyv_packed_prog, "overscan_offset")
-                .unwrap();
-            let yuyv_underscan_loc = gl
-                .get_uniform_location(yuyv_packed_prog, "underscan_stretch")
-                .unwrap();
-            let yuyv_brightness_loc = gl
-                .get_uniform_location(yuyv_packed_prog, "brightness")
-                .unwrap();
-            let yuyv_gamma_loc = gl.get_uniform_location(yuyv_packed_prog, "gamma").unwrap();
-
-            gl.use_program(Some(yuv_planar_prog));
-            let yuv_range_loc = gl
-                .get_uniform_location(yuv_planar_prog, "input_range")
-                .unwrap();
-            let yuv_overscan_loc = gl
-                .get_uniform_location(yuv_planar_prog, "overscan_offset")
-                .unwrap();
-            let yuv_underscan_loc = gl
-                .get_uniform_location(yuv_planar_prog, "underscan_stretch")
-                .unwrap();
-            let yuv_brightness_loc = gl
-                .get_uniform_location(yuv_planar_prog, "brightness")
-                .unwrap();
-            let yuv_gamma_loc = gl.get_uniform_location(yuv_planar_prog, "gamma").unwrap();
-
-            gl.use_program(None);
-
-            let fbos = [
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-            ];
-            let pass_textures = [
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-            ];
-            let yuv_planes = [
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-            ];
-            let pbos = [
-                gl.create_buffer().unwrap(),
-                gl.create_buffer().unwrap(),
-                gl.create_buffer().unwrap(),
-            ];
-
-            let post_fbos = [
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-            ];
-            let post_textures = [gl.create_texture().unwrap(), gl.create_texture().unwrap()];
-            let ocr_fbo = gl.create_framebuffer().unwrap();
-            let ocr_texture = gl.create_texture().unwrap();
-            let ocr_pbo = gl.create_buffer().unwrap();
-
-            let vertex_array = gl
-                .create_vertex_array()
-                .expect("Cannot create vertex array");
-            let vertices: [f32; 16] = [
-                -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-            ];
-            let vbo = gl.create_buffer().unwrap();
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&vertices),
-                glow::STATIC_DRAW,
-            );
-
-            gl.bind_vertex_array(Some(vertex_array));
-            gl.vertex_attrib_pointer_f32(
-                0,
-                2,
-                glow::FLOAT,
-                false,
-                4 * std::mem::size_of::<f32>() as i32,
-                0,
-            );
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(
-                1,
-                2,
-                glow::FLOAT,
-                false,
-                4 * std::mem::size_of::<f32>() as i32,
-                (2 * std::mem::size_of::<f32>()) as i32,
-            );
-            gl.enable_vertex_attrib_array(1);
-
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_vertex_array(None);
-
-            let popup_vao = gl.create_vertex_array().expect("Cannot create popup VAO");
-            let popup_vbo = gl.create_buffer().unwrap();
-            let popup_ebo = gl.create_buffer().unwrap();
-            gl.bind_vertex_array(Some(popup_vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(popup_vbo));
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(popup_ebo));
-            let popup_stride = std::mem::size_of::<egui::epaint::Vertex>() as i32;
-            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, popup_stride, 0);
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, popup_stride, 8);
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_BYTE, false, popup_stride, 16);
-            gl.enable_vertex_attrib_array(2);
-            gl.bind_vertex_array(None);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
-
-            let mut bezel_img =
-                image::load_from_memory(include_bytes!("../../../assets/nec_pc98_bezel.png"))
-                    .expect("Failed to load nec_pc98_bezel.png")
-                    .to_rgba8();
-            image::imageops::flip_vertical_in_place(&mut bezel_img);
-            let (bw, bh) = (bezel_img.width(), bezel_img.height());
-            let bezel_texture = gl.create_texture().unwrap();
-            gl.bind_texture(glow::TEXTURE_2D, Some(bezel_texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA as i32,
-                bw as i32,
-                bh as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                Some(&bezel_img.into_raw()),
-            );
-            gl.generate_mipmap(glow::TEXTURE_2D);
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR_MIPMAP_LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-
-            let mut sil_img = image::load_from_memory(include_bytes!(
-                "../../../assets/crt_reflection_silhouette.png"
-            ))
-            .expect("Failed to load crt_reflection_silhouette.png")
-            .to_rgba8();
-            image::imageops::flip_vertical_in_place(&mut sil_img);
-            let (sw, sh) = (sil_img.width(), sil_img.height());
-            let silhouette_texture = gl.create_texture().unwrap();
-            gl.bind_texture(glow::TEXTURE_2D, Some(silhouette_texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA as i32,
-                sw as i32,
-                sh as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                Some(&sil_img.into_raw()),
-            );
-            gl.generate_mipmap(glow::TEXTURE_2D);
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR_MIPMAP_LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
-
             Self {
-                passthrough_prog,
-                retro_frame_prog,
-                bezel_texture,
-                retro_output_res_loc,
-                retro_source_size_loc,
-                retro_horizontal_stretch_loc,
-                retro_border_crop_loc,
-                retro_warp_loc,
-                retro_corner_size_loc,
-                retro_filter_type_loc,
-                retro_time_loc,
-                retro_ambient_glow_loc,
-                retro_dark_mode_loc,
-                last_video_texture: None,
-                last_video_texture_res: (0, 0),
-                last_video_tex_base_filter: glow::LINEAR as i32,
-                current_source_frame_id: 0,
-                last_mipmapped_frame: std::cell::Cell::new(None),
-                mipmap_generated_this_paint: std::cell::Cell::new(false),
-                last_pixelate_key: None,
-                pixelate_prog,
-                final_prog,
-                yuv_planar_prog,
-                yuyv_packed_prog,
-                yuv_range_loc,
-                yuyv_range_loc,
-                yuv_overscan_loc,
-                yuyv_overscan_loc,
-                yuv_underscan_loc,
-                yuyv_underscan_loc,
-                yuv_brightness_loc,
-                yuyv_brightness_loc,
-                yuv_gamma_loc,
-                yuyv_gamma_loc,
-                fbos,
-                pass_textures,
-                yuv_planes,
-                pbos,
-                vertex_array,
-                vbo,
-                p_passthrough_output_res_loc,
-                p_pixelate_target_res_loc,
-                final_output_res_loc,
-                final_hard_scan_loc,
-                final_hard_pix_loc,
-                final_warp_x_loc,
-                final_warp_y_loc,
-                final_shadow_mask_loc,
-                final_brightboost_loc,
-                final_hard_bloom_pix_loc,
-                final_hard_bloom_scan_loc,
-                final_bloom_amount_loc,
-                final_shape_loc,
-                final_background_color_loc,
-                passthrough_background_color_loc,
-                final_horizontal_stretch_loc,
-                passthrough_horizontal_stretch_loc,
-                final_vibrance_loc,
-                passthrough_vibrance_loc,
-                passthrough_scaler_filter_loc,
-                final_border_crop_loc,
-                passthrough_border_crop_loc,
-                passthrough_input_is_srgb_loc,
-                passthrough_ocr_warp_loc,
-                passthrough_ocr_zoom_loc,
-                passthrough_image_aspect_loc,
-                median_prog,
-                median_mix_loc,
-                deinterlace_prog,
-                deinterlace_current_frame_loc,
-                deinterlace_prev_frame_loc,
-                deinterlace_prev_frame_2_loc,
-                deinterlace_has_prev2_loc,
-                deinterlace_mode_loc,
-                deinterlace_blend_loc,
-                deinterlace_motion_thresh_loc,
-                deinterlace_line_spacing_loc,
-                deinterlace_spatial_mix_loc,
-                cathode_prog,
-                cathode_output_res_loc,
-                cathode_source_size_loc,
-                cathode_horizontal_stretch_loc,
-                cathode_time_loc,
-                cathode_intensity_loc,
-                cathode_frequency_loc,
-                cathode_randomization_loc,
-                cathode_electricity_glow_loc,
-                cathode_flicker_depth_loc,
-                cathode_interference_loc,
-                cathode_lightbulb_effect_loc,
-                cathode_border_crop_loc,
-                audio_reactive_prog,
-                ar_output_res_loc,
-                ar_source_size_loc,
-                ar_horizontal_stretch_loc,
-                ar_border_crop_loc,
-                ar_warp_loc,
-                ar_corner_size_loc,
-                ar_filter_type_loc,
-                ar_time_loc,
-                ar_master_intensity_loc,
-                ar_low_env_loc,
-                ar_mid_env_loc,
-                ar_high_env_loc,
-                ar_transient_env_loc,
-                ar_stereo_balance_loc,
-                ar_spring_pos_loc,
-                ar_phase_accum_loc,
-                ar_deflection_shake_loc,
-                ar_stereo_tug_loc,
-                ar_flyback_pump_loc,
-                ar_rgb_deconvergence_loc,
-                ar_scanline_wave_loc,
-                ar_phosphor_surge_loc,
-                ar_sync_tear_loc,
-                crt_glass_prog,
-                glass_output_res_loc,
-                glass_source_size_loc,
-                glass_horizontal_stretch_loc,
-                glass_border_crop_loc,
-                glass_warp_loc,
-                glass_corner_size_loc,
-                glass_filter_type_loc,
-                glass_intensity_loc,
-                glass_glossiness_loc,
-                glass_time_loc,
-                glass_ceiling_light_enabled_loc,
-                glass_photographer_enabled_loc,
-                glass_photographer_intensity_loc,
-                glass_flash_enabled_loc,
-                glass_flash_intensity_loc,
-                silhouette_texture,
-                night_glow_prog,
-                night_glow_output_res_loc,
-                night_glow_source_size_loc,
-                night_glow_horizontal_stretch_loc,
-                night_glow_border_crop_loc,
-                night_glow_warp_loc,
-                night_glow_corner_size_loc,
-                night_glow_filter_type_loc,
-                night_glow_intensity_loc,
-                popup_primitives: Vec::new(),
-                comment_primitives: Vec::new(),
-                alert_primitives: Vec::new(),
-                popup_prog,
-                popup_vao,
-                popup_vbo,
-                popup_ebo,
-                overlay_vertices_scratch: Vec::new(),
-                overlay_indices_scratch: Vec::new(),
-                overlay_draws_scratch: Vec::new(),
-                popup_screen_size_loc,
-                popup_offset_loc,
-                popup_sampler_loc,
-                popup_shadow_mask_loc,
-                popup_scanline_strength_loc,
-                popup_scanline_freq_loc,
-                popup_brightboost_loc,
-                blit_prog,
-                retro_mouse_prog,
-                retro_mouse_texture,
-                retro_mouse_screen_size_loc,
-                retro_mouse_cursor_pos_loc,
-                retro_mouse_cursor_size_loc,
-                retro_mouse_sampler_loc,
-                retro_mouse_shadow_mask_loc,
-                retro_mouse_scanline_strength_loc,
-                retro_mouse_scanline_freq_loc,
-                retro_mouse_brightboost_loc,
-                linearize_prog,
-                linearize_sampler_loc,
-                linearize_overscan_loc,
-                linearize_underscan_loc,
-                linearize_brightness_loc,
-                linearize_gamma_loc,
-                post_fbos,
-                post_textures,
-                last_post_size: (0, 0),
+                programs: RendererPrograms::new(gl),
+                buffers: RendererBuffers::new(gl),
                 anime4k_small: Anime4kUpscaler::new(gl, Anime4kVariant::Small),
                 anime4k_medium: Anime4kUpscaler::new(gl, Anime4kVariant::Medium),
                 anime4k_large: Anime4kUpscaler::new(gl, Anime4kVariant::Large),
@@ -1517,30 +2455,18 @@ impl CrtFilterRenderer {
                 framegen: FfxFrameGen::new(gl),
                 halo: HaloRenderer::new(gl),
                 beam: BeamRenderer::new(gl),
-                last_size: (0, 0),
-                last_scaler_filter: None,
-                last_pass_res: (0, 0),
-                last_frame_size: (0, 0),
-                last_frame_format: None,
-                last_frame_captured_at: -1,
-                prev_frame_captured_at: -1,
-                last_input_color_range: None,
-                last_input_scan: (0.0, 0.0, 0.0, 0.0),
-                last_input_color_adj: (1.0, 1.0),
-                last_fft_enabled: false,
-                last_fft_thresholds: (0.0, 0.0),
-                last_fft_mask_gen: 0,
-                last_fft_spectrum_rendered: false,
-                last_input_tex: None,
-                last_input_slot: None,
-                last_source_kind: None,
-                last_fallback_tex: None,
-                last_preprocess_sig: None,
-                last_preprocess_out: None,
-                last_real_video_texture: None,
-                last_fsr1_active: false,
-                last_framegen_active: false,
-                history_ring: DeinterlaceHistoryRing::new(HISTORY_SLOTS),
+                last_video_texture: None,
+                last_video_texture_res: (0, 0),
+                last_video_tex_base_filter: glow::LINEAR as i32,
+                current_source_frame_id: 0,
+                mipmap_tracking: Cell::new(MipmapTrackingState::default()),
+                last_pixelate_key: None,
+                popup_primitives: Vec::new(),
+                comment_primitives: Vec::new(),
+                alert_primitives: Vec::new(),
+                overlay_batch: OverlayBatchBuffers::default(),
+                last_post_size: (0, 0),
+                cache: InputCacheState::default(),
                 fallback_captured_at_next_paint: None,
                 framegen_next_paint: None,
                 render_fft_spectrum_next_paint: false,
@@ -1548,10 +2474,7 @@ impl CrtFilterRenderer {
                 capture_ocr_async_next_paint: false,
                 ocr_recycled_buffer: None,
                 last_ocr_capture: None,
-                ocr_fbo,
-                ocr_texture,
                 last_ocr_fbo_size: (0, 0),
-                ocr_pbo,
                 ocr_pbo_size: 0,
                 ocr_pending_readback: None,
             }
@@ -1560,7 +2483,7 @@ impl CrtFilterRenderer {
 
     /// Returns telemetry from the most recent FSR 1.0 GPU pass if FSR 1.0 produced the active frame.
     pub fn last_fsr1_run(&self) -> Option<Fsr1RunInfo> {
-        if self.last_fsr1_active {
+        if self.cache.last_fsr1_active {
             self.fsr1.last_run()
         } else {
             None
@@ -1569,7 +2492,7 @@ impl CrtFilterRenderer {
 
     /// Returns telemetry from the most recent AMD FidelityFX Frame Gen pass when active.
     pub fn last_framegen_run(&self) -> Option<FfxFrameGenRunInfo> {
-        if self.last_framegen_active {
+        if self.cache.last_framegen_active {
             self.framegen.last_run()
         } else {
             None
@@ -1585,701 +2508,466 @@ impl CrtFilterRenderer {
         self.framegen.flush_scd_telemetry_sync(gl);
     }
 
+    pub fn has_pending_ocr_readback(&self) -> bool {
+        self.ocr_pending_readback.is_some()
+    }
+
+    fn clear_mipmap_cache(&self) {
+        let mut tracking = self.mipmap_tracking.get();
+        tracking.last_mipmapped = None;
+        self.mipmap_tracking.set(tracking);
+    }
+
+    fn reset_mipmap_paint_flag(&self) {
+        let mut tracking = self.mipmap_tracking.get();
+        tracking.generated_this_paint = false;
+        self.mipmap_tracking.set(tracking);
+    }
+
+    fn fft_params_changed(&self, fft: &FftFilterRequest, render_fft_spectrum: bool) -> bool {
+        let Some(fft_arc) = fft.filter.as_ref() else {
+            return false;
+        };
+        let mask_gen = fft_arc.lock().unwrap().mask_generation();
+        let thresholds = (fft.mask_threshold, fft.black_threshold);
+        !self.cache.last_fft_enabled
+            || thresholds != self.cache.last_fft_thresholds
+            || mask_gen != self.cache.last_fft_mask_gen
+            || (render_fft_spectrum && !self.cache.last_fft_spectrum_rendered)
+    }
+
+    fn needs_yuv_upload(
+        &self,
+        frame: &RawFrame,
+        req: &FrameInputUploadRequest,
+        fft_changed: bool,
+    ) -> bool {
+        req.is_new_frame
+            || self.cache.last_input_slot != Some(req.target_slot)
+            || self.cache.last_input_tex.is_none()
+            || (self.cache.last_fft_enabled && req.fft.filter.is_none())
+            || (self.cache.last_fft_enabled && req.deinterlace_filter_enabled && fft_changed)
+            || (frame.width, frame.height) != self.cache.last_frame_size
+            || Some(frame.format) != self.cache.last_frame_format
+            || Some(frame.color_range) != self.cache.last_input_color_range
+            || req.scan_color != self.cache.last_input_scan_color
+    }
+
+    fn frame_needs_plane_realloc(&self, frame: &RawFrame) -> bool {
+        (frame.width, frame.height) != self.cache.last_frame_size
+            || Some(frame.format) != self.cache.last_frame_format
+    }
+
+    unsafe fn stage_pbo_bytes(&self, gl: &glow::Context, plane_idx: usize, data: &[u8]) {
+        gl.bind_buffer(
+            glow::PIXEL_UNPACK_BUFFER,
+            Some(self.buffers.pbos[plane_idx]),
+        );
+        gl.buffer_data_size(
+            glow::PIXEL_UNPACK_BUFFER,
+            data.len() as i32,
+            glow::STREAM_DRAW,
+        );
+        gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, data);
+    }
+
+    unsafe fn upload_plane_via_pbo(&self, gl: &glow::Context, spec: PlaneUploadSpec, data: &[u8]) {
+        let (w, h) = (spec.dims.width as i32, spec.dims.height as i32);
+        gl.active_texture(spec.unit);
+        gl.bind_texture(
+            glow::TEXTURE_2D,
+            Some(self.buffers.yuv_planes[spec.plane_idx]),
+        );
+        if spec.needs_realloc {
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                spec.internal_format,
+                w,
+                h,
+                0,
+                spec.format,
+                glow::UNSIGNED_BYTE,
+                None,
+            );
+        }
+        self.stage_pbo_bytes(gl, spec.plane_idx, data);
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            w,
+            h,
+            spec.format,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::BufferOffset(0),
+        );
+    }
+
+    unsafe fn upload_yuv_planar_frame(
+        &mut self,
+        gl: &glow::Context,
+        frame: &RawFrame,
+        scan_color: ScanColorAdjustments,
+    ) -> RawUploadOutcome {
+        let Some(layout) = planar_yuv_layout(frame) else {
+            return RawUploadOutcome::InvalidData;
+        };
+        let needs_realloc = self.frame_needs_plane_realloc(frame);
+        gl.use_program(Some(self.programs.yuv_planar.prog));
+        self.upload_planar_planes(gl, frame, layout, needs_realloc);
+        gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+        self.programs
+            .yuv_planar
+            .apply_uniforms(gl, frame.color_range, scan_color);
+        if needs_realloc {
+            self.cache.last_frame_size = (frame.width, frame.height);
+            self.cache.last_frame_format = Some(frame.format);
+        }
+        RawUploadOutcome::Rendered
+    }
+
+    unsafe fn upload_planar_planes(
+        &self,
+        gl: &glow::Context,
+        frame: &RawFrame,
+        layout: (usize, usize, TexDims, TexDims),
+        needs_realloc: bool,
+    ) {
+        let (y_end, u_end, luma_dims, chroma_dims) = layout;
+        let planes = [
+            (glow::TEXTURE0, 0, luma_dims, &frame.data[0..y_end]),
+            (glow::TEXTURE1, 1, chroma_dims, &frame.data[y_end..u_end]),
+            (glow::TEXTURE2, 2, chroma_dims, &frame.data[u_end..]),
+        ];
+        planes.iter().for_each(|&(unit, plane_idx, dims, data)| {
+            let spec = PlaneUploadSpec {
+                unit,
+                plane_idx,
+                internal_format: glow::R8 as i32,
+                format: glow::RED,
+                dims,
+                needs_realloc,
+            };
+            self.upload_plane_via_pbo(gl, spec, data);
+        });
+    }
+
+    unsafe fn upload_packed_rgba_plane(
+        &mut self,
+        gl: &glow::Context,
+        frame: &RawFrame,
+        dims: TexDims,
+    ) {
+        let needs_realloc = self.frame_needs_plane_realloc(frame);
+        let spec = PlaneUploadSpec {
+            unit: glow::TEXTURE0,
+            plane_idx: 0,
+            internal_format: glow::RGBA8 as i32,
+            format: glow::RGBA,
+            dims,
+            needs_realloc,
+        };
+        self.upload_plane_via_pbo(gl, spec, &frame.data);
+        gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+        if needs_realloc {
+            self.cache.last_frame_size = (frame.width, frame.height);
+            self.cache.last_frame_format = Some(frame.format);
+        }
+    }
+
+    unsafe fn upload_yuyv_packed_frame(
+        &mut self,
+        gl: &glow::Context,
+        frame: &RawFrame,
+        scan_color: ScanColorAdjustments,
+    ) -> RawUploadOutcome {
+        let expected_len = (frame.width * frame.height * 2) as usize;
+        if frame.data.len() != expected_len {
+            tracing::warn!(
+                "Skipping frame with invalid YUYV data length: expected {}, got {}",
+                expected_len,
+                frame.data.len()
+            );
+            return RawUploadOutcome::InvalidData;
+        }
+        gl.use_program(Some(self.programs.yuyv_packed.prog));
+        self.upload_packed_rgba_plane(gl, frame, TexDims::from((frame.width / 2, frame.height)));
+        self.programs
+            .yuyv_packed
+            .apply_uniforms(gl, frame.color_range, scan_color);
+        RawUploadOutcome::Rendered
+    }
+
+    unsafe fn upload_rgba_linearize_frame(
+        &mut self,
+        gl: &glow::Context,
+        frame: &RawFrame,
+        scan_color: ScanColorAdjustments,
+    ) -> RawUploadOutcome {
+        let expected_len = (frame.width * frame.height * 4) as usize;
+        if frame.data.len() != expected_len {
+            tracing::warn!(
+                "Skipping frame with invalid RGBA data length: expected {}, got {}",
+                expected_len,
+                frame.data.len()
+            );
+            return RawUploadOutcome::InvalidData;
+        }
+        gl.use_program(Some(self.programs.linearize.prog));
+        self.upload_packed_rgba_plane(gl, frame, TexDims::from((frame.width, frame.height)));
+        self.programs.linearize.apply_uniforms(gl, scan_color);
+        RawUploadOutcome::Rendered
+    }
+
+    unsafe fn upload_raw_frame_to_slot(
+        &mut self,
+        gl: &glow::Context,
+        frame: &RawFrame,
+        req: &FrameInputUploadRequest,
+    ) -> RawUploadOutcome {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.buffers.fbos[req.target_slot]));
+        gl.viewport(
+            0,
+            0,
+            req.target_dims.width as i32,
+            req.target_dims.height as i32,
+        );
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        let outcome = if is_planar_yuv_format(frame.format) {
+            self.upload_yuv_planar_frame(gl, frame, req.scan_color)
+        } else if frame.format == Pixel::YUYV422 {
+            self.upload_yuyv_packed_frame(gl, frame, req.scan_color)
+        } else if frame.format == Pixel::RGBA {
+            self.upload_rgba_linearize_frame(gl, frame, req.scan_color)
+        } else {
+            tracing::warn!("Skipping unsupported pixel format: {:?}", frame.format);
+            RawUploadOutcome::UnsupportedFormat
+        };
+        if outcome == RawUploadOutcome::Rendered {
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            self.cache.last_input_slot = Some(req.target_slot);
+            self.cache.last_input_color_range = Some(frame.color_range);
+            self.cache.last_input_scan_color = req.scan_color;
+        }
+        outcome
+    }
+
+    unsafe fn persist_fft_for_history(
+        &self,
+        gl: &glow::Context,
+        tex: glow::Texture,
+        req: &FrameInputUploadRequest,
+    ) -> glow::Texture {
+        if !req.deinterlace_filter_enabled || tex == self.buffers.pass_textures[req.target_slot] {
+            return tex;
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.buffers.fbos[req.target_slot]));
+        gl.viewport(
+            0,
+            0,
+            req.target_dims.width as i32,
+            req.target_dims.height as i32,
+        );
+        gl.use_program(Some(self.programs.blit));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        self.buffers.pass_textures[req.target_slot]
+    }
+
+    unsafe fn apply_fft_if_enabled(
+        &mut self,
+        gl: &glow::Context,
+        frame_dims: TexDims,
+        req: &FrameInputUploadRequest,
+        need_fft: bool,
+    ) -> glow::Texture {
+        let input_tex = self.buffers.pass_textures[req.target_slot];
+        let Some(fft_arc) = req.fft.filter.as_ref() else {
+            self.cache.last_fft_enabled = false;
+            self.cache.last_fft_spectrum_rendered = false;
+            return input_tex;
+        };
+        if !need_fft {
+            return self.cache.last_input_tex.unwrap_or(input_tex);
+        }
+        let mut fft = fft_arc.lock().unwrap();
+        let mask_gen = fft.mask_generation();
+        let fft_req = FftApplyRequest {
+            input_texture: input_tex,
+            orig_size: frame_dims,
+            mask_threshold: req.fft.mask_threshold,
+            black_threshold: req.fft.black_threshold,
+            render_spectrum: req.render_fft_spectrum,
+        };
+        let mut tex = fft.apply(gl, fft_req);
+        let filter = scaler_base_filter(self.cache.last_scaler_filter.unwrap_or(0));
+        set_tex_filter_2d(gl, tex, filter);
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        tex = self.persist_fft_for_history(gl, tex, req);
+        self.cache.last_fft_enabled = true;
+        self.cache.last_fft_thresholds = (req.fft.mask_threshold, req.fft.black_threshold);
+        self.cache.last_fft_mask_gen = mask_gen;
+        self.cache.last_fft_spectrum_rendered = req.render_fft_spectrum;
+        tex
+    }
+
     /// Private helper to decode a raw YUV frame into an RGB texture and optionally apply the FFT filter.
-    /// Returns the texture containing the result (`self.pass_textures[target_slot]` or the FFT output).
-    #[allow(clippy::too_many_arguments)]
+    /// Returns the texture containing the result (`self.buffers.pass_textures[target_slot]` or the FFT output).
     unsafe fn prepare_input_texture(
         &mut self,
         gl: &glow::Context,
         frame: &RawFrame,
-        is_new_frame: bool,
-        target_slot: usize,
-        deinterlace_filter_enabled: bool,
-        target_width: u32,
-        target_height: u32,
-        overscan_x: f32,
-        overscan_y: f32,
-        underscan_x: f32,
-        underscan_y: f32,
-        brightness: f32,
-        gamma: f32,
-        fft_filter: Option<&Arc<Mutex<FftFilter>>>,
-        fft_mask_threshold: f32,
-        fft_black_threshold: f32,
-        render_fft_spectrum: bool,
+        req: &FrameInputUploadRequest,
     ) -> glow::Texture {
-        let scan_tuple = (overscan_x, overscan_y, underscan_x, underscan_y);
-        let color_adj_tuple = (brightness, gamma);
-        let fft_params_changed = if let Some(fft_arc) = fft_filter {
-            let fft = fft_arc.lock().unwrap();
-            let mask_gen = fft.mask_generation();
-            let thresholds = (fft_mask_threshold, fft_black_threshold);
-            !self.last_fft_enabled
-                || thresholds != self.last_fft_thresholds
-                || mask_gen != self.last_fft_mask_gen
-                || (render_fft_spectrum && !self.last_fft_spectrum_rendered)
-        } else {
-            false
-        };
-        let need_yuv_upload = is_new_frame
-            || self.last_input_slot != Some(target_slot)
-            || self.last_input_tex.is_none()
-            || (self.last_fft_enabled && fft_filter.is_none())
-            || (self.last_fft_enabled && deinterlace_filter_enabled && fft_params_changed)
-            || frame.width != self.last_frame_size.0
-            || frame.height != self.last_frame_size.1
-            || Some(frame.format) != self.last_frame_format
-            || Some(frame.color_range) != self.last_input_color_range
-            || scan_tuple != self.last_input_scan
-            || color_adj_tuple != self.last_input_color_adj;
-
-        if need_yuv_upload {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[target_slot]));
-            gl.viewport(0, 0, target_width as i32, target_height as i32);
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-
-            let mut rendered_input = false;
-
-            if frame.format == Pixel::YUV422P
-                || frame.format == Pixel::YUV420P
-                || frame.format == Pixel::YUVJ422P
-                || frame.format == Pixel::YUVJ420P
-            {
-                gl.use_program(Some(self.yuv_planar_prog));
-                let y_end = (frame.width * frame.height) as usize;
-                let chroma_width = frame.width.div_ceil(2);
-                let chroma_height =
-                    if frame.format == Pixel::YUV422P || frame.format == Pixel::YUVJ422P {
-                        frame.height
-                    } else {
-                        frame.height.div_ceil(2)
-                    };
-                let chroma_plane_len = (chroma_width * chroma_height) as usize;
-                let u_end = y_end + chroma_plane_len;
-                let expected_len = y_end + 2 * chroma_plane_len;
-
-                if frame.data.len() != expected_len {
-                    tracing::warn!(
-                        "Skipping frame with invalid planar data length: expected {}, got {}",
-                        expected_len,
-                        frame.data.len()
-                    );
-                    return self.pass_textures[target_slot];
-                }
-
-                let y_data = &frame.data[0..y_end];
-                let u_data = &frame.data[y_end..u_end];
-                let v_data = &frame.data[u_end..];
-
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_planes[0]));
-                let needs_realloc = frame.width != self.last_frame_size.0
-                    || frame.height != self.last_frame_size.1
-                    || Some(frame.format) != self.last_frame_format;
-                if needs_realloc {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::R8 as i32,
-                        frame.width as i32,
-                        frame.height as i32,
-                        0,
-                        glow::RED,
-                        glow::UNSIGNED_BYTE,
-                        None,
-                    );
-                }
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.pbos[0]));
-                gl.buffer_data_size(
-                    glow::PIXEL_UNPACK_BUFFER,
-                    y_data.len() as i32,
-                    glow::STREAM_DRAW,
-                );
-                gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, y_data);
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    frame.width as i32,
-                    frame.height as i32,
-                    glow::RED,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::BufferOffset(0),
-                );
-
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_planes[1]));
-                if needs_realloc {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::R8 as i32,
-                        chroma_width as i32,
-                        chroma_height as i32,
-                        0,
-                        glow::RED,
-                        glow::UNSIGNED_BYTE,
-                        None,
-                    );
-                }
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.pbos[1]));
-                gl.buffer_data_size(
-                    glow::PIXEL_UNPACK_BUFFER,
-                    u_data.len() as i32,
-                    glow::STREAM_DRAW,
-                );
-                gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, u_data);
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    chroma_width as i32,
-                    chroma_height as i32,
-                    glow::RED,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::BufferOffset(0),
-                );
-
-                gl.active_texture(glow::TEXTURE2);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_planes[2]));
-                if needs_realloc {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::R8 as i32,
-                        chroma_width as i32,
-                        chroma_height as i32,
-                        0,
-                        glow::RED,
-                        glow::UNSIGNED_BYTE,
-                        None,
-                    );
-                }
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.pbos[2]));
-                gl.buffer_data_size(
-                    glow::PIXEL_UNPACK_BUFFER,
-                    v_data.len() as i32,
-                    glow::STREAM_DRAW,
-                );
-                gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, v_data);
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    chroma_width as i32,
-                    chroma_height as i32,
-                    glow::RED,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::BufferOffset(0),
-                );
-
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-                gl.uniform_1_i32(Some(&self.yuv_range_loc), frame.color_range as i32);
-                gl.uniform_2_f32(Some(&self.yuv_overscan_loc), overscan_x, overscan_y);
-                gl.uniform_2_f32(
-                    Some(&self.yuv_underscan_loc),
-                    (1.0 + underscan_x).max(0.01),
-                    (1.0 + underscan_y).max(0.01),
-                );
-                gl.uniform_1_f32(Some(&self.yuv_brightness_loc), brightness);
-                gl.uniform_1_f32(Some(&self.yuv_gamma_loc), gamma);
-                if needs_realloc {
-                    self.last_frame_size = (frame.width, frame.height);
-                    self.last_frame_format = Some(frame.format);
-                }
-                rendered_input = true;
-            } else if frame.format == Pixel::YUYV422 {
-                let expected_len = (frame.width * frame.height * 2) as usize;
-                if frame.data.len() != expected_len {
-                    tracing::warn!(
-                        "Skipping frame with invalid YUYV data length: expected {}, got {}",
-                        expected_len,
-                        frame.data.len()
-                    );
-                    return self.pass_textures[target_slot];
-                }
-
-                gl.use_program(Some(self.yuyv_packed_prog));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_planes[0]));
-                let needs_realloc = frame.width != self.last_frame_size.0
-                    || frame.height != self.last_frame_size.1
-                    || Some(frame.format) != self.last_frame_format;
-                if needs_realloc {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        (frame.width / 2) as i32,
-                        frame.height as i32,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        None,
-                    );
-                }
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.pbos[0]));
-                gl.buffer_data_size(
-                    glow::PIXEL_UNPACK_BUFFER,
-                    frame.data.len() as i32,
-                    glow::STREAM_DRAW,
-                );
-                gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, &frame.data);
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    (frame.width / 2) as i32,
-                    frame.height as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::BufferOffset(0),
-                );
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-                if needs_realloc {
-                    self.last_frame_size = (frame.width, frame.height);
-                    self.last_frame_format = Some(frame.format);
-                }
-                gl.uniform_1_i32(Some(&self.yuyv_range_loc), frame.color_range as i32);
-                gl.uniform_2_f32(Some(&self.yuyv_overscan_loc), overscan_x, overscan_y);
-                gl.uniform_2_f32(
-                    Some(&self.yuyv_underscan_loc),
-                    (1.0 + underscan_x).max(0.01),
-                    (1.0 + underscan_y).max(0.01),
-                );
-                gl.uniform_1_f32(Some(&self.yuyv_brightness_loc), brightness);
-                gl.uniform_1_f32(Some(&self.yuyv_gamma_loc), gamma);
-                rendered_input = true;
-            } else if frame.format == Pixel::RGBA {
-                let expected_len = (frame.width * frame.height * 4) as usize;
-                if frame.data.len() != expected_len {
-                    tracing::warn!(
-                        "Skipping frame with invalid RGBA data length: expected {}, got {}",
-                        expected_len,
-                        frame.data.len()
-                    );
-                    return self.pass_textures[target_slot];
-                }
-
-                gl.use_program(Some(self.linearize_prog));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.yuv_planes[0]));
-                let needs_realloc = frame.width != self.last_frame_size.0
-                    || frame.height != self.last_frame_size.1
-                    || Some(frame.format) != self.last_frame_format;
-                if needs_realloc {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        frame.width as i32,
-                        frame.height as i32,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        None,
-                    );
-                }
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.pbos[0]));
-                gl.buffer_data_size(
-                    glow::PIXEL_UNPACK_BUFFER,
-                    frame.data.len() as i32,
-                    glow::STREAM_DRAW,
-                );
-                gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, &frame.data);
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    frame.width as i32,
-                    frame.height as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::BufferOffset(0),
-                );
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-                if needs_realloc {
-                    self.last_frame_size = (frame.width, frame.height);
-                    self.last_frame_format = Some(frame.format);
-                }
-                if let Some(ref loc) = self.linearize_sampler_loc {
-                    gl.uniform_1_i32(Some(loc), 0);
-                }
-                if let Some(ref loc) = self.linearize_overscan_loc {
-                    gl.uniform_2_f32(Some(loc), overscan_x, overscan_y);
-                }
-                if let Some(ref loc) = self.linearize_underscan_loc {
-                    gl.uniform_2_f32(
-                        Some(loc),
-                        (1.0 + underscan_x).max(0.01),
-                        (1.0 + underscan_y).max(0.01),
-                    );
-                }
-                if let Some(ref loc) = self.linearize_brightness_loc {
-                    gl.uniform_1_f32(Some(loc), brightness);
-                }
-                if let Some(ref loc) = self.linearize_gamma_loc {
-                    gl.uniform_1_f32(Some(loc), gamma);
-                }
-                rendered_input = true;
-            } else {
-                tracing::warn!("Skipping unsupported pixel format: {:?}", frame.format);
-            }
-
-            if rendered_input {
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                self.last_input_slot = Some(target_slot);
-                self.last_input_color_range = Some(frame.color_range);
-                self.last_input_scan = scan_tuple;
-                self.last_input_color_adj = color_adj_tuple;
-            }
+        let fft_changed = self.fft_params_changed(&req.fft, req.render_fft_spectrum);
+        let need_yuv_upload = self.needs_yuv_upload(frame, req, fft_changed);
+        if need_yuv_upload
+            && self.upload_raw_frame_to_slot(gl, frame, req) == RawUploadOutcome::InvalidData
+        {
+            return self.buffers.pass_textures[req.target_slot];
         }
-
-        let mut tex = self.pass_textures[target_slot];
-
-        // Apply FFT filter to raw frame data (at capture card resolution, before any scaling)
-        if let Some(fft_arc) = fft_filter {
-            let mut fft = fft_arc.lock().unwrap();
-            let mask_gen = fft.mask_generation();
-            let thresholds = (fft_mask_threshold, fft_black_threshold);
-            let need_fft = need_yuv_upload || fft_params_changed;
-
-            if need_fft {
-                tex = fft.apply(
-                    gl,
-                    tex,
-                    frame.width,
-                    frame.height,
-                    fft_mask_threshold,
-                    fft_black_threshold,
-                    render_fft_spectrum,
-                );
-
-                // Set filtering mode dynamically based on current params.scaler_filter
-                let current_filter = if self.last_scaler_filter
-                    == Some(crate::video::types::ScalerFilter::Point as u8)
-                {
-                    glow::NEAREST as i32
-                } else {
-                    glow::LINEAR as i32
-                };
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, current_filter);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, current_filter);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-
-                // Restore our VAO after FFT used its own
-                gl.bind_vertex_array(Some(self.vertex_array));
-
-                // If deinterlace history rotation is active, persist the post-FFT frame into
-                // `target_slot` so future frames read the FFT-filtered `prev1`/`prev2` slot.
-                if deinterlace_filter_enabled && tex != self.pass_textures[target_slot] {
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[target_slot]));
-                    gl.viewport(0, 0, target_width as i32, target_height as i32);
-                    gl.use_program(Some(self.blit_prog));
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                    tex = self.pass_textures[target_slot];
-                }
-
-                self.last_fft_enabled = true;
-                self.last_fft_thresholds = thresholds;
-                self.last_fft_mask_gen = mask_gen;
-                self.last_fft_spectrum_rendered = render_fft_spectrum;
-            } else if let Some(cached) = self.last_input_tex {
-                tex = cached;
-            }
-        } else {
-            self.last_fft_enabled = false;
-            self.last_fft_spectrum_rendered = false;
-        }
-
-        self.last_input_tex = Some(tex);
+        let frame_dims = TexDims::from((frame.width, frame.height));
+        let tex = self.apply_fft_if_enabled(gl, frame_dims, req, need_yuv_upload || fft_changed);
+        self.cache.last_input_tex = Some(tex);
         tex
     }
 
     unsafe fn linearize_fallback_texture_into(
         &mut self,
         gl: &glow::Context,
-        fallback_texture: glow::Texture,
-        target_slot: usize,
-        target_width: u32,
-        target_height: u32,
-        brightness: f32,
-        gamma: f32,
+        spec: &FallbackLinearizeSpec,
     ) -> glow::Texture {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[target_slot]));
-        gl.viewport(0, 0, target_width as i32, target_height as i32);
-        gl.bind_vertex_array(Some(self.vertex_array));
-        gl.use_program(Some(self.linearize_prog));
-        if let Some(loc) = &self.linearize_sampler_loc {
-            gl.uniform_1_i32(Some(loc), 0);
-        }
-        if let Some(loc) = &self.linearize_overscan_loc {
-            gl.uniform_2_f32(Some(loc), 0.0, 0.0);
-        }
-        if let Some(loc) = &self.linearize_underscan_loc {
-            gl.uniform_2_f32(Some(loc), 1.0, 1.0);
-        }
-        if let Some(loc) = &self.linearize_brightness_loc {
-            gl.uniform_1_f32(Some(loc), brightness);
-        }
-        if let Some(loc) = &self.linearize_gamma_loc {
-            gl.uniform_1_f32(Some(loc), gamma);
-        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.buffers.fbos[spec.target_slot]));
+        gl.viewport(
+            0,
+            0,
+            spec.target_dims.width as i32,
+            spec.target_dims.height as i32,
+        );
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.use_program(Some(self.programs.linearize.prog));
+        self.programs.linearize.apply_uniforms(
+            gl,
+            ScanColorAdjustments {
+                brightness: spec.brightness,
+                gamma: spec.gamma,
+                ..Default::default()
+            },
+        );
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(fallback_texture));
+        gl.bind_texture(glow::TEXTURE_2D, Some(spec.fallback_texture));
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.bind_texture(glow::TEXTURE_2D, None);
-        self.pass_textures[target_slot]
+        self.buffers.pass_textures[spec.target_slot]
     }
 
-    /// Linearizes an incoming sRGB framebuffer texture (e.g. from Gamescope DMA-BUF)
-    /// into `self.pass_textures[PASS_INPUT]` (half-float RGBA16F) so that all CRT filters,
-    /// deinterlace, and passthrough presentation shaders receive linear RGB.
-    #[allow(dead_code)]
-    pub unsafe fn linearize_fallback_texture(
-        &mut self,
-        gl: &glow::Context,
-        fallback_texture: glow::Texture,
-        target_width: u32,
-        target_height: u32,
-        brightness: f32,
-        gamma: f32,
-    ) -> glow::Texture {
-        self.history_ring.reset();
-        self.last_frame_captured_at = -1;
-        self.last_input_tex = None;
-        self.last_input_slot = None;
-        self.last_source_kind = Some(InputSourceKind::Fallback);
-        self.last_fallback_tex = Some(fallback_texture);
-        let tex = self.linearize_fallback_texture_into(
-            gl,
-            fallback_texture,
-            PASS_INPUT,
-            target_width,
-            target_height,
-            brightness,
-            gamma,
-        );
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        tex
-    }
-
-    #[allow(clippy::too_many_arguments)]
     unsafe fn update_frame_history_and_prepare_input(
         &mut self,
         gl: &glow::Context,
         raw_frame: Option<&RawFrame>,
-        keep_history: bool,
-        target_width: u32,
-        target_height: u32,
-        overscan_x: f32,
-        overscan_y: f32,
-        underscan_x: f32,
-        underscan_y: f32,
-        brightness: f32,
-        gamma: f32,
-        fft_filter: Option<&Arc<Mutex<FftFilter>>>,
-        fft_mask_threshold: f32,
-        fft_black_threshold: f32,
-        render_fft_spectrum: bool,
+        req: &HistoryInputRequest,
     ) -> Option<glow::Texture> {
         let frame = raw_frame?;
-        if self.last_source_kind != Some(InputSourceKind::Raw) {
-            self.history_ring.reset();
-            self.last_frame_captured_at = -1;
-            self.prev_frame_captured_at = -1;
-            self.last_input_tex = None;
-            self.last_input_slot = None;
-            self.last_fallback_tex = None;
-            self.last_source_kind = Some(InputSourceKind::Raw);
+        if self.cache.last_source_kind != Some(InputSourceKind::Raw) {
+            self.cache.reset_history_and_input();
+            self.cache.last_source_kind = Some(InputSourceKind::Raw);
         }
-
-        let is_new_frame = frame.captured_at != self.last_frame_captured_at;
-        let target_slot = self
-            .history_ring
-            .select_write_slot(keep_history, is_new_frame);
-
-        let tex = self.prepare_input_texture(
-            gl,
-            frame,
+        let is_new_frame = frame.captured_at != self.cache.last_frame_captured_at;
+        let slot_req = HistorySlotRequest {
+            deinterlace_enabled: req.keep_history,
+            is_new_frame,
+        };
+        let target_slot = self.cache.history_ring.select_write_slot(slot_req);
+        let upload_req = FrameInputUploadRequest {
             is_new_frame,
             target_slot,
-            keep_history,
-            target_width,
-            target_height,
-            overscan_x,
-            overscan_y,
-            underscan_x,
-            underscan_y,
-            brightness,
-            gamma,
-            fft_filter,
-            fft_mask_threshold,
-            fft_black_threshold,
-            render_fft_spectrum,
-        );
-
+            deinterlace_filter_enabled: req.keep_history,
+            target_dims: req.target_dims,
+            scan_color: req.scan_color,
+            fft: req.fft.clone(),
+            render_fft_spectrum: req.render_fft_spectrum,
+        };
+        let tex = self.prepare_input_texture(gl, frame, &upload_req);
         if is_new_frame {
-            self.prev_frame_captured_at = self.last_frame_captured_at;
-            self.last_frame_captured_at = frame.captured_at;
+            self.cache.prev_frame_captured_at = self.cache.last_frame_captured_at;
+            self.cache.last_frame_captured_at = frame.captured_at;
         }
-
-        gl.viewport(0, 0, target_width as i32, target_height as i32);
+        gl.viewport(
+            0,
+            0,
+            req.target_dims.width as i32,
+            req.target_dims.height as i32,
+        );
         Some(tex)
     }
 
-    unsafe fn setup_post_framebuffer(
+    unsafe fn setup_post_framebuffer(&mut self, gl: &glow::Context, dims: TexDims) {
+        let clamped = dims.clamped();
+        if clamped.as_tuple() == self.last_post_size {
+            return;
+        }
+        self.buffers
+            .post_fbos
+            .iter()
+            .zip(self.buffers.post_textures.iter())
+            .for_each(|(&fbo, &tex)| allocate_rgba8_fbo_target(gl, fbo, tex, clamped));
+        self.last_post_size = clamped.as_tuple();
+    }
+
+    unsafe fn setup_ocr_framebuffer(&mut self, gl: &glow::Context, dims: TexDims) {
+        let clamped = dims.clamped();
+        if clamped.as_tuple() == self.last_ocr_fbo_size {
+            return;
+        }
+        allocate_rgba8_fbo_target(gl, self.buffers.ocr_fbo, self.buffers.ocr_texture, clamped);
+        self.last_ocr_fbo_size = clamped.as_tuple();
+    }
+
+    unsafe fn finish_async_ocr_readback(
         &mut self,
         gl: &glow::Context,
-        target_width: u32,
-        target_height: u32,
+        pending: PendingOcrReadback,
     ) {
-        let w = target_width.max(1);
-        let h = target_height.max(1);
-        if (w, h) != self.last_post_size {
-            for i in 0..2 {
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.post_textures[i]));
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA8 as i32,
-                    w as i32,
-                    h as i32,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    None,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::LINEAR as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::LINEAR as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_S,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_T,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.post_fbos[i]));
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    Some(self.post_textures[i]),
-                    0,
-                );
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            }
-            self.last_post_size = (w, h);
+        gl.delete_sync(pending.fence);
+        let byte_len = (pending.width as usize) * (pending.height as usize) * 4;
+        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.buffers.ocr_pbo));
+        let mut buf = self.ocr_recycled_buffer.take().unwrap_or_default();
+        if buf.len() != byte_len {
+            buf.resize(byte_len, 0);
         }
-    }
-
-    pub fn has_pending_ocr_readback(&self) -> bool {
-        self.ocr_pending_readback.is_some()
-    }
-
-    unsafe fn setup_ocr_framebuffer(&mut self, gl: &glow::Context, w: u32, h: u32) {
-        let w = w.max(1);
-        let h = h.max(1);
-        if (w, h) != self.last_ocr_fbo_size {
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.ocr_texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                w as i32,
-                h as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.ocr_fbo));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(self.ocr_texture),
-                0,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            self.last_ocr_fbo_size = (w, h);
+        let ptr = gl.map_buffer_range(
+            glow::PIXEL_PACK_BUFFER,
+            0,
+            byte_len as i32,
+            glow::MAP_READ_BIT,
+        );
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), byte_len);
+            gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            self.last_ocr_capture = Some((buf, pending.width, pending.height));
+        } else {
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            self.ocr_recycled_buffer = Some(buf);
         }
     }
 
     unsafe fn poll_async_ocr_readback(&mut self, gl: &glow::Context) {
-        if let Some(pending) = &self.ocr_pending_readback {
-            let status = gl.client_wait_sync(pending.fence, 0, 0);
-            if status == glow::ALREADY_SIGNALED || status == glow::CONDITION_SATISFIED {
-                let pending = self.ocr_pending_readback.take().unwrap();
-                gl.delete_sync(pending.fence);
-                let byte_len = (pending.width as usize) * (pending.height as usize) * 4;
-                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.ocr_pbo));
-                let mut buf = self.ocr_recycled_buffer.take().unwrap_or_default();
-                if buf.len() != byte_len {
-                    buf.resize(byte_len, 0);
-                }
-                let ptr = gl.map_buffer_range(
-                    glow::PIXEL_PACK_BUFFER,
-                    0,
-                    byte_len as i32,
-                    glow::MAP_READ_BIT,
-                );
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), byte_len);
-                    gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
-                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-                    self.last_ocr_capture = Some((buf, pending.width, pending.height));
-                } else {
-                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-                    self.ocr_recycled_buffer = Some(buf);
-                }
-            } else if status == glow::WAIT_FAILED {
-                let pending = self.ocr_pending_readback.take().unwrap();
-                gl.delete_sync(pending.fence);
-            }
+        let Some(pending) = &self.ocr_pending_readback else {
+            return;
+        };
+        let status = gl.client_wait_sync(pending.fence, 0, 0);
+        if status == glow::ALREADY_SIGNALED || status == glow::CONDITION_SATISFIED {
+            let pending = self.ocr_pending_readback.take().unwrap();
+            self.finish_async_ocr_readback(gl, pending);
+        } else if status == glow::WAIT_FAILED {
+            let pending = self.ocr_pending_readback.take().unwrap();
+            gl.delete_sync(pending.fence);
         }
     }
 
@@ -2288,7 +2976,7 @@ impl CrtFilterRenderer {
             return;
         }
         let byte_len = (area.width as usize) * (area.height as usize) * 4;
-        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.ocr_pbo));
+        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.buffers.ocr_pbo));
         if self.ocr_pbo_size != byte_len {
             gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, byte_len as i32, glow::STREAM_READ);
             self.ocr_pbo_size = byte_len;
@@ -2313,463 +3001,586 @@ impl CrtFilterRenderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn select_ocr_source(
+        &self,
+        fallback: PreprocessOutput,
+        use_real_video: bool,
+    ) -> PreprocessOutput {
+        if use_real_video {
+            self.cache.last_real_video_texture.unwrap_or(fallback)
+        } else {
+            fallback
+        }
+    }
+
+    unsafe fn capture_ocr_async_if_requested(
+        &mut self,
+        gl: &glow::Context,
+        spec: &AsyncOcrCaptureSpec,
+    ) {
+        if !self.capture_ocr_async_next_paint {
+            return;
+        }
+        self.capture_ocr_async_next_paint = false;
+        if self.ocr_pending_readback.is_some() || self.last_ocr_capture.is_some() {
+            return;
+        }
+        let ocr_source = self.select_ocr_source(spec.source, spec.use_real_video);
+        let ocr_res = if spec.run_pixelate {
+            pixelate_subrender_size(TexDims::from(ocr_source.res))
+        } else {
+            ocr_source.res
+        };
+        let area = spec.source_area.unwrap_or_else(|| {
+            RenderedArea::fit(ocr_res, spec.output_size, spec.horizontal_stretch)
+        });
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let ocr_max_dim = ocr_res.0.max(ocr_res.1).clamp(1280, 1920);
+        let scaled = crate::ocr::screen_ai::calculate_screen_ai_target_dimensions(
+            crate::ocr::models::ImageSize {
+                width: area.width,
+                height: area.height,
+            },
+            ocr_max_dim,
+        );
+        let target = ResolvedOcrTarget {
+            source: ocr_source,
+            src_res: ocr_res,
+            target_dims: TexDims::from((scaled.width, scaled.height)).clamped(),
+        };
+        self.dispatch_async_ocr_capture(gl, target, spec);
+    }
+
+    unsafe fn dispatch_async_ocr_capture(
+        &mut self,
+        gl: &glow::Context,
+        target: ResolvedOcrTarget,
+        spec: &AsyncOcrCaptureSpec,
+    ) {
+        self.setup_ocr_framebuffer(gl, target.target_dims);
+        let (tw, th) = (target.target_dims.width, target.target_dims.height);
+        let stretch = if target.src_res.0 > 0 && target.src_res.1 > 0 {
+            (tw as f32 * target.src_res.1 as f32) / (th as f32 * target.src_res.0 as f32)
+        } else {
+            spec.horizontal_stretch
+        };
+        if spec.disable_scissor_before_draw {
+            gl.disable(glow::SCISSOR_TEST);
+        }
+        let pass_req = PassthroughInternalRequest {
+            video_texture: target.source.texture,
+            resolution: target.src_res,
+            output_size: (tw as f32, th as f32),
+            background_color: [0.0, 0.0, 0.0],
+            horizontal_stretch: stretch,
+            vibrance: 1.0,
+            scaler_filter: spec.scaler_filter,
+            border_crop: spec.border_crop,
+            target_fbo: Some(self.buffers.ocr_fbo),
+            input_is_srgb: target.source.input_is_srgb,
+            ocr_projection: spec.ocr_projection,
+        };
+        let _ = self.draw_passthrough_internal(gl, &pass_req);
+        let area = RenderedArea {
+            x: 0,
+            y: 0,
+            width: tw,
+            height: th,
+        };
+        self.start_async_ocr_readback(gl, area);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, spec.restore_fbo);
+    }
+
+    unsafe fn capture_ocr_sync_in_paint(&mut self, gl: &glow::Context, spec: &SyncOcrCaptureSpec) {
+        if !self.capture_ocr_next_paint {
+            return;
+        }
+        self.capture_ocr_next_paint = false;
+        let ocr_source = self.select_ocr_source(spec.source, spec.use_real_video);
+        let ocr_res = if spec.run_pixelate {
+            pixelate_subrender_size(TexDims::from(ocr_source.res))
+        } else {
+            ocr_source.res
+        };
+        self.setup_post_framebuffer(
+            gl,
+            TexDims::from((spec.output_size.0 as u32, spec.output_size.1 as u32)),
+        );
+        let clean_area = self.draw_passthrough_internal(
+            gl,
+            &PassthroughInternalRequest {
+                video_texture: ocr_source.texture,
+                resolution: ocr_res,
+                output_size: spec.output_size,
+                background_color: [0.0, 0.0, 0.0],
+                horizontal_stretch: spec.horizontal_stretch,
+                vibrance: 1.0,
+                scaler_filter: spec.scaler_filter,
+                border_crop: spec.border_crop,
+                target_fbo: Some(self.buffers.post_fbos[0]),
+                input_is_srgb: ocr_source.input_is_srgb,
+                ocr_projection: spec.ocr_projection,
+            },
+        );
+        self.last_ocr_capture = read_framebuffer_pixels_raw(gl, clean_area);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, spec.restore_fbo);
+    }
+
+    fn compute_effective_res(
+        &self,
+        scaler: ScalerFilter,
+        src_dims: TexDims,
+        dst_dims: TexDims,
+    ) -> (u32, u32) {
+        match scaler {
+            ScalerFilter::Anime4kSmall => self.anime4k_small.get_upscaled_size(src_dims, dst_dims),
+            ScalerFilter::Anime4kMedium => {
+                self.anime4k_medium.get_upscaled_size(src_dims, dst_dims)
+            }
+            ScalerFilter::Anime4kLarge => self.anime4k_large.get_upscaled_size(src_dims, dst_dims),
+            ScalerFilter::Fsr1 => self.fsr1.get_upscaled_size(src_dims, dst_dims),
+            _ => src_dims.as_tuple(),
+        }
+    }
+
+    unsafe fn ensure_chain_framebuffers(
+        &mut self,
+        gl: &glow::Context,
+        req: &PreprocessChainRequest,
+        effective_res: (u32, u32),
+    ) {
+        if self.cache.last_size == req.resolution
+            && self.cache.last_scaler_filter == Some(req.scaler_filter)
+            && self.cache.last_pass_res == effective_res
+        {
+            return;
+        }
+        self.setup_framebuffers(
+            gl,
+            FramebufferSetupSpec {
+                source: TexDims::from(req.resolution),
+                target: TexDims::from((req.output_size.0 as u32, req.output_size.1 as u32)),
+                scaler_filter: req.scaler_filter,
+            },
+        );
+        self.cache.last_size = req.resolution;
+        self.cache.last_scaler_filter = Some(req.scaler_filter);
+        self.cache.last_pass_res = effective_res;
+        self.cache.last_preprocess_sig = None;
+        self.cache.last_preprocess_out = None;
+        self.cache.last_real_video_texture = None;
+        self.clear_mipmap_cache();
+        self.last_pixelate_key = None;
+        self.cache.reset_history_and_input();
+        self.framegen.reset_history();
+    }
+
+    fn chain_fft_generation(raw_captured_at: Option<i64>, fft: &FftFilterRequest) -> u64 {
+        raw_captured_at
+            .and(fft.filter.as_ref())
+            .and_then(|arc| arc.lock().ok().map(|f| f.mask_generation()))
+            .unwrap_or(0)
+    }
+
+    fn fsr1_cache_bits(scaler_filter: u8, sharpness: f32) -> u32 {
+        if ScalerFilter::from_u8(scaler_filter) == ScalerFilter::Fsr1 {
+            sharpness.to_bits()
+        } else {
+            0
+        }
+    }
+
+    fn framegen_cache_bits(fg: FrameGenPaintRequest) -> [u32; 3] {
+        if fg.enabled {
+            fg.params.cache_bits()
+        } else {
+            [0; 3]
+        }
+    }
+
+    fn build_chain_cache_key_input(
+        raw_captured_at: Option<i64>,
+        req: &PreprocessChainRequest,
+        effective_res: (u32, u32),
+        allow_fastpath: bool,
+    ) -> PreprocessCacheKeyInput {
+        let fg = req.framegen;
+        let fft_thresholds = [
+            req.fft.mask_threshold.to_bits(),
+            req.fft.black_threshold.to_bits(),
+        ];
+        PreprocessCacheKeyInput {
+            raw_captured_at,
+            fallback_texture: req.fallback_texture,
+            fallback_captured_at: req.fallback_captured_at,
+            resolution: req.resolution,
+            effective_res,
+            scaler_filter: req.scaler_filter,
+            fsr1_sharpness_bits: Self::fsr1_cache_bits(req.scaler_filter, req.fsr1_sharpness),
+            allow_srgb_passthrough_fastpath: allow_fastpath,
+            scan_and_color: req.scan_color.cache_bits(),
+            deinterlace_enabled: req.deinterlace.enabled,
+            deinterlace_mode: req.deinterlace.mode,
+            deinterlace_params: req.deinterlace.cache_bits(),
+            framegen_enabled: fg.enabled,
+            framegen_show_interpolated: fg.enabled && fg.show_interpolated,
+            framegen_params: Self::framegen_cache_bits(fg),
+            median_enabled: req.median.enabled,
+            median_mix_bits: req.median.mix.to_bits(),
+            fft_enabled: raw_captured_at.is_some() && req.fft.filter.is_some(),
+            fft_thresholds,
+            fft_gen: Self::chain_fft_generation(raw_captured_at, &req.fft),
+        }
+    }
+
+    fn compute_chain_cache_sig(
+        &self,
+        raw_captured_at: Option<i64>,
+        req: &PreprocessChainRequest,
+        effective_res: (u32, u32),
+        allow_fastpath: bool,
+    ) -> Option<PreprocessCacheSig> {
+        let key_in =
+            Self::build_chain_cache_key_input(raw_captured_at, req, effective_res, allow_fastpath);
+        build_preprocess_cache_sig(&key_in)
+    }
+
+    fn can_use_fallback_fastpath(req: &PreprocessChainRequest, allow_fastpath: bool) -> bool {
+        let scaler = ScalerFilter::from_u8(req.scaler_filter);
+        let is_gpu_upscaler = matches!(
+            scaler,
+            ScalerFilter::Anime4kSmall
+                | ScalerFilter::Anime4kMedium
+                | ScalerFilter::Anime4kLarge
+                | ScalerFilter::Fsr1
+        );
+        allow_fastpath
+            && !req.deinterlace.enabled
+            && !req.framegen.enabled
+            && !req.median.enabled
+            && !is_gpu_upscaler
+            && (req.scan_color.brightness - 1.0).abs() <= 0.0001
+            && (req.scan_color.gamma - 1.0).abs() <= 0.0001
+    }
+
+    fn apply_fallback_fastpath(
+        &mut self,
+        tex: glow::Texture,
+        captured_at: Option<i64>,
+    ) -> (glow::Texture, bool) {
+        self.cache.reset_history_and_input();
+        self.cache.last_source_kind = Some(InputSourceKind::Fallback);
+        self.cache.last_fallback_tex = Some(tex);
+        self.cache.last_frame_captured_at = captured_at.unwrap_or(-1);
+        (tex, true)
+    }
+
+    fn record_fallback_linearized(
+        &mut self,
+        tex: glow::Texture,
+        target_slot: usize,
+        is_new: bool,
+        captured_at: Option<i64>,
+    ) {
+        self.cache.last_fallback_tex = Some(tex);
+        self.cache.last_input_slot = Some(target_slot);
+        self.cache.last_input_tex = None;
+        if is_new {
+            self.cache.prev_frame_captured_at = self.cache.last_frame_captured_at;
+        }
+        self.cache.last_frame_captured_at = captured_at.unwrap_or(-1);
+    }
+
+    unsafe fn prepare_fallback_texture_input(
+        &mut self,
+        gl: &glow::Context,
+        tex: glow::Texture,
+        req: &PreprocessChainRequest,
+        allow_fastpath: bool,
+    ) -> (glow::Texture, bool) {
+        let captured_at = req.fallback_captured_at.filter(|&ts| ts > 0);
+        if Self::can_use_fallback_fastpath(req, allow_fastpath) {
+            return self.apply_fallback_fastpath(tex, captured_at);
+        }
+        if self.cache.last_source_kind != Some(InputSourceKind::Fallback) {
+            self.cache.reset_history_and_input();
+            self.cache.last_source_kind = Some(InputSourceKind::Fallback);
+        }
+        let is_new = captured_at.is_none_or(|ts| {
+            ts != self.cache.last_frame_captured_at || self.cache.last_fallback_tex != Some(tex)
+        });
+        let slot_req = HistorySlotRequest {
+            deinterlace_enabled: req.deinterlace.enabled || req.framegen.enabled,
+            is_new_frame: is_new,
+        };
+        let target_slot = self.cache.history_ring.select_write_slot(slot_req);
+        let spec = FallbackLinearizeSpec {
+            fallback_texture: tex,
+            target_slot,
+            target_dims: TexDims::from(req.resolution),
+            brightness: req.scan_color.brightness,
+            gamma: req.scan_color.gamma,
+        };
+        let out_tex = self.linearize_fallback_texture_into(gl, &spec);
+        self.record_fallback_linearized(tex, target_slot, is_new, captured_at);
+        (out_tex, false)
+    }
+
+    unsafe fn run_deinterlace_pass(
+        &self,
+        gl: &glow::Context,
+        current_tex: glow::Texture,
+        resolution: (u32, u32),
+        deinterlace: DeinterlaceSettings,
+    ) -> glow::Texture {
+        let (_, prev1_slot, prev2_slot, has_prev2) = self.cache.history_ring.active_slots();
+        let prev1_tex = if self.cache.history_ring.count >= 2 {
+            self.buffers.pass_textures[prev1_slot]
+        } else {
+            current_tex
+        };
+        let prev2_tex = if has_prev2 {
+            self.buffers.pass_textures[prev2_slot]
+        } else {
+            prev1_tex
+        };
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.buffers.fbos[PASS_DEINTERLACE]));
+        gl.viewport(0, 0, resolution.0 as i32, resolution.1 as i32);
+        gl.use_program(Some(self.programs.deinterlace.prog));
+        self.programs
+            .deinterlace
+            .apply_uniforms(gl, deinterlace, has_prev2);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(current_tex));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(prev1_tex));
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(prev2_tex));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+        self.buffers.pass_textures[PASS_DEINTERLACE]
+    }
+
+    unsafe fn run_framegen_pass(
+        &mut self,
+        gl: &glow::Context,
+        curr_captured_at: i64,
+        req: &PreprocessChainRequest,
+        current_tex: glow::Texture,
+    ) -> glow::Texture {
+        if !req.framegen.enabled {
+            if self.cache.last_framegen_active {
+                self.framegen.reset_history();
+            }
+            self.cache.last_framegen_active = false;
+            return current_tex;
+        }
+        let (_, prev1_slot, _, _) = self.cache.history_ring.active_slots();
+        let has_prev = self.cache.history_ring.count >= 2 && self.cache.prev_frame_captured_at > 0;
+        let prev_tex = if has_prev {
+            self.buffers.pass_textures[prev1_slot]
+        } else {
+            current_tex
+        };
+        let fg_req = FrameGenRequest {
+            prev_tex,
+            curr_tex: current_tex,
+            prev_captured_at: self.cache.prev_frame_captured_at,
+            curr_captured_at,
+            size: TexDims::from(req.resolution),
+            show_interpolated: req.framegen.show_interpolated && has_prev,
+            params: req.framegen.params,
+        };
+        let interp_out = self.framegen.interpolate(gl, fg_req);
+        if interp_out != current_tex {
+            set_tex_filter_2d(gl, interp_out, scaler_base_filter(req.scaler_filter));
+        }
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.viewport(0, 0, req.resolution.0 as i32, req.resolution.1 as i32);
+        self.cache.last_framegen_active = true;
+        interp_out
+    }
+
+    unsafe fn run_median_pass(
+        &self,
+        gl: &glow::Context,
+        current_tex: glow::Texture,
+        current_res: (u32, u32),
+        median: MedianSettings,
+    ) -> glow::Texture {
+        if !median.enabled {
+            return current_tex;
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.buffers.fbos[PASS_MEDIAN]));
+        gl.viewport(0, 0, current_res.0 as i32, current_res.1 as i32);
+        gl.use_program(Some(self.programs.median.prog));
+        gl.uniform_1_f32(Some(&self.programs.median.mix_amount), median.mix);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(current_tex));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        self.buffers.pass_textures[PASS_MEDIAN]
+    }
+
+    unsafe fn run_upscaler_pass(
+        &mut self,
+        gl: &glow::Context,
+        req: &PreprocessChainRequest,
+        current_tex: glow::Texture,
+        current_res: (u32, u32),
+    ) -> (glow::Texture, (u32, u32)) {
+        let scaler = ScalerFilter::from_u8(req.scaler_filter);
+        let source = TexDims::from(current_res);
+        let target = TexDims::from((req.output_size.0 as u32, req.output_size.1 as u32));
+        let anime4k_req = Anime4kUpscaleRequest {
+            input_tex: current_tex,
+            source,
+            target,
+        };
+        let upscaled = match scaler {
+            ScalerFilter::Anime4kSmall => Some(self.anime4k_small.upscale(gl, anime4k_req)),
+            ScalerFilter::Anime4kMedium => Some(self.anime4k_medium.upscale(gl, anime4k_req)),
+            ScalerFilter::Anime4kLarge => Some(self.anime4k_large.upscale(gl, anime4k_req)),
+            ScalerFilter::Fsr1 => Some(self.fsr1.upscale(
+                gl,
+                Fsr1UpscaleRequest {
+                    input_tex: current_tex,
+                    source,
+                    target,
+                    sharpness: req.fsr1_sharpness,
+                },
+            )),
+            _ => None,
+        };
+        match upscaled {
+            Some((tex, w, h)) => (tex, (w, h)),
+            None => (current_tex, current_res),
+        }
+    }
+
+    unsafe fn resolve_chain_input(
+        &mut self,
+        gl: &glow::Context,
+        raw_frame: Option<&RawFrame>,
+        req: &PreprocessChainRequest,
+        allow_fastpath: bool,
+    ) -> (glow::Texture, bool) {
+        let hist_req = HistoryInputRequest {
+            keep_history: req.deinterlace.enabled || req.framegen.enabled,
+            target_dims: TexDims::from(req.resolution),
+            scan_color: req.scan_color,
+            fft: req.fft.clone(),
+            render_fft_spectrum: req.render_fft_spectrum,
+        };
+        if let Some(tex) = self.update_frame_history_and_prepare_input(gl, raw_frame, &hist_req) {
+            (tex, false)
+        } else if let Some(tex) = req.fallback_texture {
+            self.prepare_fallback_texture_input(gl, tex, req, allow_fastpath)
+        } else {
+            panic!("No video texture available");
+        }
+    }
+
+    fn try_hit_preprocess_cache(
+        &self,
+        has_raw: bool,
+        req: &PreprocessChainRequest,
+        current_sig: Option<PreprocessCacheSig>,
+    ) -> Option<PreprocessOutput> {
+        let need_spectrum = has_raw
+            && req.fft.filter.is_some()
+            && req.render_fft_spectrum
+            && !self.cache.last_fft_spectrum_rendered;
+        if need_spectrum || current_sig.is_none() || self.cache.last_preprocess_sig != current_sig {
+            return None;
+        }
+        self.cache.last_preprocess_out
+    }
+
+    unsafe fn run_preprocess_filter_stages(
+        &mut self,
+        gl: &glow::Context,
+        req: &PreprocessChainRequest,
+        input: (glow::Texture, bool),
+        curr_ts: i64,
+    ) -> PreprocessOutput {
+        let (input_tex, input_is_srgb) = input;
+        let mut tex = if req.deinterlace.enabled {
+            self.run_deinterlace_pass(gl, input_tex, req.resolution, req.deinterlace)
+        } else {
+            input_tex
+        };
+        self.cache.last_real_video_texture = Some(PreprocessOutput {
+            texture: tex,
+            res: req.resolution,
+            input_is_srgb,
+        });
+        tex = self.run_framegen_pass(gl, curr_ts, req, tex);
+        tex = self.run_median_pass(gl, tex, req.resolution, req.median);
+        let (texture, res) = self.run_upscaler_pass(gl, req, tex, req.resolution);
+        PreprocessOutput {
+            texture,
+            res,
+            input_is_srgb,
+        }
+    }
+
     unsafe fn preprocess_video_chain(
         &mut self,
         gl: &glow::Context,
         raw_frame: Option<&RawFrame>,
-        fallback_texture: Option<glow::Texture>,
-        fallback_captured_at: Option<i64>,
-        resolution: (u32, u32),
-        output_size: (f32, f32),
-        scaler_filter: u8,
-        fsr1_sharpness: f32,
-        overscan_x: f32,
-        overscan_y: f32,
-        underscan_x: f32,
-        underscan_y: f32,
-        brightness: f32,
-        gamma: f32,
-        deinterlace_filter_enabled: bool,
-        deinterlace_mode: u8,
-        deinterlace_blend: f32,
-        deinterlace_motion_threshold: f32,
-        deinterlace_line_spacing: f32,
-        deinterlace_spatial_mix: f32,
-        framegen_req: FrameGenPaintRequest,
-        median_filter_enabled: bool,
-        median_mix: f32,
-        fft_filter: Option<&Arc<Mutex<FftFilter>>>,
-        fft_mask_threshold: f32,
-        fft_black_threshold: f32,
-        render_fft_spectrum: bool,
-        allow_srgb_passthrough_fastpath: bool,
-    ) -> (glow::Texture, (u32, u32), bool) {
-        let mut video_texture = fallback_texture;
-        let framegen_enabled = framegen_req.enabled;
-        let framegen_show_interpolated = framegen_req.enabled && framegen_req.show_interpolated;
-        let keep_history = deinterlace_filter_enabled || framegen_enabled;
-        let allow_srgb_passthrough_fastpath = allow_srgb_passthrough_fastpath && !framegen_enabled;
-
-        let scaler = ScalerFilter::from_u8(scaler_filter);
-        let is_anime4k = matches!(
-            scaler,
-            ScalerFilter::Anime4kSmall | ScalerFilter::Anime4kMedium | ScalerFilter::Anime4kLarge
-        );
-        let is_fsr1 = scaler == ScalerFilter::Fsr1;
-        let is_gpu_upscaler = is_anime4k || is_fsr1;
-
-        let effective_res = if is_anime4k {
-            match scaler {
-                ScalerFilter::Anime4kSmall => self.anime4k_small.get_upscaled_size(
-                    resolution.0,
-                    resolution.1,
-                    output_size.0 as u32,
-                    output_size.1 as u32,
-                ),
-                ScalerFilter::Anime4kMedium => self.anime4k_medium.get_upscaled_size(
-                    resolution.0,
-                    resolution.1,
-                    output_size.0 as u32,
-                    output_size.1 as u32,
-                ),
-                ScalerFilter::Anime4kLarge => self.anime4k_large.get_upscaled_size(
-                    resolution.0,
-                    resolution.1,
-                    output_size.0 as u32,
-                    output_size.1 as u32,
-                ),
-                _ => unreachable!(),
-            }
-        } else if is_fsr1 {
-            self.fsr1.get_upscaled_size(
-                resolution.0,
-                resolution.1,
-                output_size.0 as u32,
-                output_size.1 as u32,
-            )
-        } else {
-            resolution
-        };
-
-        if self.last_size != resolution
-            || self.last_scaler_filter != Some(scaler_filter)
-            || self.last_pass_res != effective_res
-        {
-            self.setup_framebuffers(
-                gl,
-                resolution.0,
-                resolution.1,
-                output_size.0 as u32,
-                output_size.1 as u32,
-                scaler_filter,
-            );
-            self.last_size = resolution;
-            self.last_scaler_filter = Some(scaler_filter);
-            self.last_pass_res = effective_res;
-            self.last_preprocess_sig = None;
-            self.last_preprocess_out = None;
-            self.last_real_video_texture = None;
-            self.last_mipmapped_frame.set(None);
-            self.last_pixelate_key = None;
-            // Reallocating pass textures invalidates prior GPU history slots.
-            self.history_ring.reset();
-            self.prev_frame_captured_at = -1;
-            self.last_frame_captured_at = -1;
-            self.last_input_tex = None;
-            self.last_input_slot = None;
-            self.framegen.reset_history();
+        req: &PreprocessChainRequest,
+    ) -> PreprocessOutput {
+        let allow_fastpath = req.allow_srgb_passthrough_fastpath && !req.framegen.enabled;
+        let scaler = ScalerFilter::from_u8(req.scaler_filter);
+        let dst = TexDims::from((req.output_size.0 as u32, req.output_size.1 as u32));
+        let eff_res = self.compute_effective_res(scaler, TexDims::from(req.resolution), dst);
+        self.ensure_chain_framebuffers(gl, req, eff_res);
+        let raw_ts = raw_frame.map(|f| f.captured_at);
+        let current_sig = self.compute_chain_cache_sig(raw_ts, req, eff_res, allow_fastpath);
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.viewport(0, 0, req.resolution.0 as i32, req.resolution.1 as i32);
+        if let Some(cached) = self.try_hit_preprocess_cache(raw_ts.is_some(), req, current_sig) {
+            return cached;
         }
-
-        let fft_gen = if raw_frame.is_some() {
-            fft_filter
-                .and_then(|arc| arc.lock().ok().map(|fft| fft.mask_generation()))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let current_sig = build_preprocess_cache_sig(
-            raw_frame,
-            fallback_texture,
-            fallback_captured_at,
-            resolution,
-            effective_res,
-            scaler_filter,
-            if is_fsr1 { fsr1_sharpness.to_bits() } else { 0 },
-            allow_srgb_passthrough_fastpath,
-            [
-                overscan_x.to_bits(),
-                overscan_y.to_bits(),
-                underscan_x.to_bits(),
-                underscan_y.to_bits(),
-                brightness.to_bits(),
-                gamma.to_bits(),
-            ],
-            deinterlace_filter_enabled,
-            deinterlace_mode,
-            [
-                deinterlace_blend.to_bits(),
-                deinterlace_motion_threshold.to_bits(),
-                deinterlace_line_spacing.to_bits(),
-                deinterlace_spatial_mix.to_bits(),
-            ],
-            framegen_enabled,
-            framegen_show_interpolated,
-            if framegen_enabled {
-                framegen_req.params.cache_bits()
-            } else {
-                [0; 3]
-            },
-            median_filter_enabled,
-            median_mix.to_bits(),
-            raw_frame.is_some() && fft_filter.is_some(),
-            [fft_mask_threshold.to_bits(), fft_black_threshold.to_bits()],
-            fft_gen,
-        );
-        gl.bind_vertex_array(Some(self.vertex_array));
-        gl.viewport(0, 0, resolution.0 as i32, resolution.1 as i32);
-
-        let need_spectrum_refresh = raw_frame.is_some()
-            && fft_filter.is_some()
-            && render_fft_spectrum
-            && !self.last_fft_spectrum_rendered;
-        if !need_spectrum_refresh {
-            if let (Some(sig), Some(cached_out)) = (current_sig, self.last_preprocess_out) {
-                if self.last_preprocess_sig == Some(sig) {
-                    return cached_out;
-                }
-            }
-        }
-
-        self.last_mipmapped_frame.set(None);
+        self.clear_mipmap_cache();
         self.last_pixelate_key = None;
-
-        let mut input_is_srgb = false;
-        if let Some(tex) = self.update_frame_history_and_prepare_input(
-            gl,
-            raw_frame,
-            keep_history,
-            resolution.0,
-            resolution.1,
-            overscan_x,
-            overscan_y,
-            underscan_x,
-            underscan_y,
-            brightness,
-            gamma,
-            fft_filter,
-            fft_mask_threshold,
-            fft_black_threshold,
-            render_fft_spectrum,
-        ) {
-            video_texture = Some(tex);
-        } else if let Some(tex) = fallback_texture {
-            if allow_srgb_passthrough_fastpath
-                && !deinterlace_filter_enabled
-                && !framegen_enabled
-                && !median_filter_enabled
-                && !is_gpu_upscaler
-                && (brightness - 1.0).abs() <= 0.0001
-                && (gamma - 1.0).abs() <= 0.0001
-            {
-                self.history_ring.reset();
-                self.last_source_kind = Some(InputSourceKind::Fallback);
-                self.last_fallback_tex = Some(tex);
-                self.last_input_slot = None;
-                self.last_input_tex = None;
-                self.prev_frame_captured_at = -1;
-                self.last_frame_captured_at =
-                    fallback_captured_at.filter(|&ts| ts > 0).unwrap_or(-1);
-                video_texture = Some(tex);
-                input_is_srgb = true;
-            } else {
-                if self.last_source_kind != Some(InputSourceKind::Fallback) {
-                    self.history_ring.reset();
-                    self.prev_frame_captured_at = -1;
-                    self.last_frame_captured_at = -1;
-                    self.last_input_slot = None;
-                    self.last_input_tex = None;
-                    self.last_fallback_tex = None;
-                    self.last_source_kind = Some(InputSourceKind::Fallback);
-                }
-                let is_new_fallback_frame = match fallback_captured_at.filter(|&ts| ts > 0) {
-                    Some(ts) => {
-                        ts != self.last_frame_captured_at || self.last_fallback_tex != Some(tex)
-                    }
-                    None => true,
-                };
-                let target_slot = self
-                    .history_ring
-                    .select_write_slot(keep_history, is_new_fallback_frame);
-                video_texture = Some(self.linearize_fallback_texture_into(
-                    gl,
-                    tex,
-                    target_slot,
-                    resolution.0,
-                    resolution.1,
-                    brightness,
-                    gamma,
-                ));
-                self.last_fallback_tex = Some(tex);
-                self.last_input_slot = Some(target_slot);
-                self.last_input_tex = None;
-                if is_new_fallback_frame {
-                    self.prev_frame_captured_at = self.last_frame_captured_at;
-                }
-                self.last_frame_captured_at =
-                    fallback_captured_at.filter(|&ts| ts > 0).unwrap_or(-1);
-            }
-        }
-
-        let input_texture = video_texture.expect("No video texture available");
-        let mut current_video_texture = input_texture;
-        let mut current_res = resolution;
-
-        // Apply Deinterlace filter before median / upscaling
-        if deinterlace_filter_enabled {
-            let (_, prev1_slot, prev2_slot, has_prev2) = self.history_ring.active_slots();
-            let prev1_tex = if self.history_ring.count >= 2 {
-                self.pass_textures[prev1_slot]
-            } else {
-                current_video_texture
-            };
-            let prev2_tex = if has_prev2 {
-                self.pass_textures[prev2_slot]
-            } else {
-                prev1_tex
-            };
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[PASS_DEINTERLACE]));
-            gl.viewport(0, 0, resolution.0 as i32, resolution.1 as i32);
-            gl.use_program(Some(self.deinterlace_prog));
-            if let Some(loc) = &self.deinterlace_current_frame_loc {
-                gl.uniform_1_i32(Some(loc), 0);
-            }
-            if let Some(loc) = &self.deinterlace_prev_frame_loc {
-                gl.uniform_1_i32(Some(loc), 1);
-            }
-            if let Some(loc) = &self.deinterlace_prev_frame_2_loc {
-                gl.uniform_1_i32(Some(loc), 2);
-            }
-            if let Some(loc) = &self.deinterlace_has_prev2_loc {
-                gl.uniform_1_i32(Some(loc), if has_prev2 { 1 } else { 0 });
-            }
-            gl.uniform_1_i32(Some(&self.deinterlace_mode_loc), deinterlace_mode as i32);
-            gl.uniform_1_f32(Some(&self.deinterlace_blend_loc), deinterlace_blend);
-            gl.uniform_1_f32(
-                Some(&self.deinterlace_motion_thresh_loc),
-                deinterlace_motion_threshold,
-            );
-            gl.uniform_1_f32(
-                Some(&self.deinterlace_line_spacing_loc),
-                deinterlace_line_spacing,
-            );
-            gl.uniform_1_f32(
-                Some(&self.deinterlace_spatial_mix_loc),
-                deinterlace_spatial_mix,
-            );
-
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(current_video_texture));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(prev1_tex));
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, Some(prev2_tex));
-
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-
-            current_video_texture = self.pass_textures[PASS_DEINTERLACE];
-        }
-
-        // Snapshot the crisp un-interpolated real video texture before framegen so async/constant
-        // OCR can always read the exact real frame without dropping an interpolated beat on screen.
-        self.last_real_video_texture = Some((current_video_texture, current_res, input_is_srgb));
-
-        // Apply AMD FidelityFX Optical Flow frame interpolation before median / upscaling / CRT.
-        if framegen_enabled {
-            let curr_captured_at = raw_frame
-                .map(|f| f.captured_at)
-                .or(fallback_captured_at)
-                .unwrap_or(0);
-            let (_, prev1_slot, _, _) = self.history_ring.active_slots();
-            let has_prev = self.history_ring.count >= 2 && self.prev_frame_captured_at > 0;
-            let prev_tex = if has_prev {
-                self.pass_textures[prev1_slot]
-            } else {
-                current_video_texture
-            };
-            let interp_out = self.framegen.interpolate(
-                gl,
-                prev_tex,
-                current_video_texture,
-                self.prev_frame_captured_at,
-                curr_captured_at,
-                current_res.0,
-                current_res.1,
-                framegen_show_interpolated && has_prev,
-                framegen_req.params,
-            );
-            if interp_out != current_video_texture {
-                let filter_mode = if scaler == ScalerFilter::Point {
-                    glow::NEAREST as i32
-                } else {
-                    glow::LINEAR as i32
-                };
-                gl.bind_texture(glow::TEXTURE_2D, Some(interp_out));
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter_mode);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter_mode);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-            }
-            gl.bind_vertex_array(Some(self.vertex_array));
-            gl.viewport(0, 0, current_res.0 as i32, current_res.1 as i32);
-            current_video_texture = interp_out;
-            self.last_framegen_active = true;
-        } else {
-            if self.last_framegen_active {
-                self.framegen.reset_history();
-            }
-            self.last_framegen_active = false;
-        }
-
-        // Apply Median filter before upscaling
-        if median_filter_enabled {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[PASS_MEDIAN]));
-            gl.viewport(0, 0, current_res.0 as i32, current_res.1 as i32);
-            gl.use_program(Some(self.median_prog));
-            gl.uniform_1_f32(Some(&self.median_mix_loc), median_mix);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(current_video_texture));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            current_video_texture = self.pass_textures[PASS_MEDIAN];
-        }
-
-        if is_anime4k {
-            let upscaled = match scaler {
-                ScalerFilter::Anime4kSmall => self.anime4k_small.upscale(
-                    gl,
-                    current_video_texture,
-                    current_res.0,
-                    current_res.1,
-                    output_size.0 as u32,
-                    output_size.1 as u32,
-                ),
-                ScalerFilter::Anime4kMedium => self.anime4k_medium.upscale(
-                    gl,
-                    current_video_texture,
-                    current_res.0,
-                    current_res.1,
-                    output_size.0 as u32,
-                    output_size.1 as u32,
-                ),
-                ScalerFilter::Anime4kLarge => self.anime4k_large.upscale(
-                    gl,
-                    current_video_texture,
-                    current_res.0,
-                    current_res.1,
-                    output_size.0 as u32,
-                    output_size.1 as u32,
-                ),
-                _ => unreachable!(),
-            };
-            current_video_texture = upscaled.0;
-            current_res = (upscaled.1, upscaled.2);
-        } else if is_fsr1 {
-            let upscaled = self.fsr1.upscale(
-                gl,
-                current_video_texture,
-                current_res.0,
-                current_res.1,
-                output_size.0 as u32,
-                output_size.1 as u32,
-                fsr1_sharpness,
-            );
-            current_video_texture = upscaled.0;
-            current_res = (upscaled.1, upscaled.2);
-        }
-
-        let out = (current_video_texture, current_res, input_is_srgb);
-        self.last_fsr1_active = is_fsr1;
-        self.last_preprocess_sig = current_sig;
-        self.last_preprocess_out = Some(out);
+        let input = self.resolve_chain_input(gl, raw_frame, req, allow_fastpath);
+        let curr_ts = raw_ts.or(req.fallback_captured_at).unwrap_or(0);
+        let out = self.run_preprocess_filter_stages(gl, req, input, curr_ts);
+        self.cache.last_fsr1_active = scaler == ScalerFilter::Fsr1;
+        self.cache.last_preprocess_sig = current_sig;
+        self.cache.last_preprocess_out = Some(out);
         out
     }
 
-    unsafe fn capture_caller_gl_state(
-        gl: &glow::Context,
-    ) -> (
-        Option<glow::Framebuffer>,
-        Option<glow::VertexArray>,
-        bool,
-        [i32; 4],
-        bool,
-    ) {
-        let caller_fbo = NonZero::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
+    unsafe fn capture_caller_gl_state(gl: &glow::Context) -> CallerGlState {
+        let fbo = NonZero::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
             .map(glow::NativeFramebuffer);
-        let old_vao = NonZero::new(gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) as u32)
+        let vao = NonZero::new(gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) as u32)
             .map(glow::NativeVertexArray);
         let scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
-        let mut caller_scissor = [0i32; 4];
+        let mut scissor = [0i32; 4];
         if scissor_enabled {
-            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut caller_scissor);
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor);
             gl.disable(glow::SCISSOR_TEST);
         }
         let blend_enabled = gl.is_enabled(glow::BLEND);
         if blend_enabled {
             gl.disable(glow::BLEND);
         }
-        (
-            caller_fbo,
-            old_vao,
+        CallerGlState {
+            fbo,
+            vao,
             scissor_enabled,
-            caller_scissor,
+            scissor,
             blend_enabled,
-        )
+        }
     }
 
     unsafe fn prepare_postprocess_targets(
@@ -2777,1063 +3588,706 @@ impl CrtFilterRenderer {
         gl: &glow::Context,
         output_size: (f32, f32),
         caller_fbo: Option<glow::Framebuffer>,
-        cathode_params: Option<&CathodeInterferenceShaderParams>,
-        audio_reactive_params: Option<&AudioReactiveShaderParams>,
-        glass_params: Option<&GlassShaderParams>,
-    ) -> (Option<glow::Framebuffer>, bool) {
-        let run_cathode = cathode_params
-            .map(|c| c.enabled && c.intensity > 0.001)
-            .unwrap_or(false);
-        let run_audio_reactive = audio_reactive_params
-            .map(|a| a.enabled && a.master_intensity > 0.001)
-            .unwrap_or(false);
-        let run_glass = glass_params
-            .map(|g| g.enabled && g.intensity > 0.001)
-            .unwrap_or(false);
-        let needs_post_fbo = run_cathode || run_audio_reactive || run_glass;
-
-        let upstream_target_fbo = if needs_post_fbo {
-            self.setup_post_framebuffer(gl, output_size.0 as u32, output_size.1 as u32);
-            Some(self.post_fbos[0])
+        effects: &PostEffectsInput,
+    ) -> PostprocessTargets {
+        let active = compute_postprocess_active(effects);
+        let needs_post_fbo = active.cathode || active.audio_reactive || active.glass;
+        let upstream_fbo = if needs_post_fbo {
+            let dims = TexDims::from((output_size.0 as u32, output_size.1 as u32));
+            self.setup_post_framebuffer(gl, dims);
+            Some(self.buffers.post_fbos[0])
         } else {
             caller_fbo
         };
-
-        (upstream_target_fbo, needs_post_fbo)
+        PostprocessTargets {
+            upstream_fbo,
+            needs_post_fbo,
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn postprocess_and_present(
+    fn assemble_active_overlays(
         &mut self,
-        gl: &glow::Context,
-        painter: &egui_glow::Painter,
-        widget_rect: egui::Rect,
-        output_size: (f32, f32),
-        final_input_res: (u32, u32),
-        horizontal_stretch: f32,
-        s_mask: f32,
-        scan_str: f32,
-        b_boost: f32,
-        cathode_params: Option<&CathodeInterferenceShaderParams>,
-        audio_reactive_params: Option<&AudioReactiveShaderParams>,
-        glass_params: Option<&GlassShaderParams>,
-        time: f32,
+        geom: OverlayBatchGeometry,
         skip_popup: bool,
-        software_mouse_pos: Option<(f32, f32)>,
-        software_mouse_clip: Option<[i32; 4]>,
-        caller_fbo: Option<glow::Framebuffer>,
-        needs_post_fbo: bool,
-        scissor_enabled: bool,
-        caller_scissor: [i32; 4],
-        blend_enabled: bool,
-        old_vao: Option<glow::VertexArray>,
-    ) {
-        let run_cathode = cathode_params
-            .map(|c| c.enabled && c.intensity > 0.001)
-            .unwrap_or(false);
-        let run_audio_reactive = audio_reactive_params
-            .map(|a| a.enabled && a.master_intensity > 0.001)
-            .unwrap_or(false);
-        let run_glass = glass_params
-            .map(|g| g.enabled && g.intensity > 0.001)
-            .unwrap_or(false);
+    ) -> (bool, bool, bool) {
         let has_popup = !skip_popup && !self.popup_primitives.is_empty();
         let has_comments = !self.comment_primitives.is_empty();
         let has_alerts = !self.alert_primitives.is_empty();
-        let has_overlay = has_popup || has_comments || has_alerts;
+        if !has_popup && !has_comments && !has_alerts {
+            return (false, false, false);
+        }
+        let mut groups: [&[egui::ClippedPrimitive]; 3] = [&[], &[], &[]];
+        let mut count = 0;
+        if has_comments {
+            groups[count] = &self.comment_primitives;
+            count += 1;
+        }
+        if has_alerts {
+            groups[count] = &self.alert_primitives;
+            count += 1;
+        }
+        if has_popup {
+            groups[count] = &self.popup_primitives;
+            count += 1;
+        }
+        assemble_overlay_batch(&groups[..count], geom, &mut self.overlay_batch);
+        (has_comments, has_alerts, has_popup)
+    }
 
-        // Ensure no stale scissor remains enabled if an upstream pass turned it on.
-        gl.disable(glow::SCISSOR_TEST);
+    unsafe fn render_overlays_if_active(
+        &mut self,
+        gl: &glow::Context,
+        painter: &egui_glow::Painter,
+        req: &PostprocessPresentRequest,
+        target: &OverlayRenderTarget,
+    ) -> (bool, bool) {
+        let geom = OverlayBatchGeometry {
+            widget_rect: req.widget_rect,
+            output_size: req.output_size,
+            clip_limit: target.clip_limit,
+        };
+        let (has_comments, has_alerts, has_popup) =
+            self.assemble_active_overlays(geom, req.skip_popup);
+        if !has_comments && !has_alerts && !has_popup {
+            return (false, false);
+        }
+        let flushed = !self.overlay_batch.draws.is_empty();
+        if flushed {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target.fbo);
+            gl.viewport(0, 0, req.output_size.0 as i32, req.output_size.1 as i32);
+            let spec = OverlayBatchDrawSpec {
+                output_size: req.output_size,
+                widget_rect: req.widget_rect,
+                appearance: req.appearance,
+            };
+            self.flush_overlay_batch_gl(gl, painter, &spec);
+        }
+        if has_comments {
+            self.comment_primitives.clear();
+        }
+        if has_alerts {
+            self.alert_primitives.clear();
+        }
+        if has_popup {
+            self.popup_primitives.clear();
+        }
+        (flushed, flushed)
+    }
 
-        let overlay_target_fbo = if needs_post_fbo {
-            Some(self.post_fbos[0])
+    unsafe fn render_software_mouse_if_active(
+        &self,
+        gl: &glow::Context,
+        req: &PostprocessPresentRequest,
+        target: &OverlayRenderTarget,
+    ) -> (bool, bool) {
+        let Some(cursor_pos) = req.mouse.pos else {
+            return (false, false);
+        };
+        let has_constraint = req.mouse.clip.is_some() || target.clip_limit.is_some();
+        let effective_clip = match (req.mouse.clip, target.clip_limit) {
+            (Some(a), Some(b)) => intersect_scissor_rects(a, b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if has_constraint && effective_clip.is_none() {
+            return (false, false);
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, target.fbo);
+        gl.viewport(0, 0, req.output_size.0 as i32, req.output_size.1 as i32);
+        self.draw_software_mouse_internal(
+            gl,
+            &SoftwareMouseSpec {
+                cursor_pos,
+                output_size: req.output_size,
+                appearance: req.appearance,
+                ppp: req.output_size.0 / req.widget_rect.width(),
+                clip_rect: effective_clip,
+            },
+        );
+        (effective_clip.is_some(), true)
+    }
+
+    fn post_stage_fbo(
+        &self,
+        idx: usize,
+        has_more: bool,
+        caller_fbo: Option<glow::Framebuffer>,
+    ) -> Option<glow::Framebuffer> {
+        if has_more {
+            Some(self.buffers.post_fbos[1 - idx])
         } else {
             caller_fbo
+        }
+    }
+
+    unsafe fn run_cathode_stage(
+        &self,
+        gl: &glow::Context,
+        req: &PostprocessPresentRequest,
+        idx: usize,
+        has_more: bool,
+    ) -> usize {
+        let target = CathodePassTarget {
+            input_texture: self.buffers.post_textures[idx],
+            output_size: req.output_size,
+            resolution: req.final_input_res,
+            horizontal_stretch: req.horizontal_stretch,
+            time: req.time,
+            target_fbo: self.post_stage_fbo(idx, has_more, req.caller.fbo),
+            scissor_enabled: req.caller.scissor_enabled && !has_more,
         };
-        let overlay_clip_limit = if !needs_post_fbo && scissor_enabled {
-            Some(caller_scissor)
+        self.draw_cathode_pass(gl, &target, req.effects.cathode.as_ref().unwrap());
+        if has_more {
+            1 - idx
         } else {
-            None
+            idx
+        }
+    }
+
+    unsafe fn run_audio_reactive_stage(
+        &self,
+        gl: &glow::Context,
+        req: &PostprocessPresentRequest,
+        idx: usize,
+        has_more: bool,
+    ) -> usize {
+        let target = AudioReactivePassTarget {
+            input_texture: self.buffers.post_textures[idx],
+            output_size: req.output_size,
+            resolution: req.final_input_res,
+            time: req.time,
+            target_fbo: self.post_stage_fbo(idx, has_more, req.caller.fbo),
+            scissor_enabled: req.caller.scissor_enabled && !has_more,
         };
-        let mut scissor_dirty = false;
-        let mut blend_dirty = false;
-
-        // Niconico comments and alerts sit on the CRT image (below the dictionary
-        // popup) and are kept in mining captures, unlike the popup. Batch all active
-        // overlay groups into one VBO upload and one EBO upload while preserving order.
-        if has_overlay {
-            let mut groups: [&[egui::ClippedPrimitive]; 3] = [&[], &[], &[]];
-            let mut group_count = 0;
-            if has_comments {
-                groups[group_count] = &self.comment_primitives;
-                group_count += 1;
-            }
-            if has_alerts {
-                groups[group_count] = &self.alert_primitives;
-                group_count += 1;
-            }
-            if has_popup {
-                groups[group_count] = &self.popup_primitives;
-                group_count += 1;
-            }
-
-            assemble_overlay_batch(
-                &groups[..group_count],
-                widget_rect,
-                output_size,
-                overlay_clip_limit,
-                &mut self.overlay_vertices_scratch,
-                &mut self.overlay_indices_scratch,
-                &mut self.overlay_draws_scratch,
-            );
-
-            if !self.overlay_draws_scratch.is_empty() {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, overlay_target_fbo);
-                gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-                self.flush_overlay_batch_gl(
-                    gl,
-                    painter,
-                    output_size,
-                    widget_rect,
-                    s_mask,
-                    scan_str,
-                    b_boost,
-                );
-                scissor_dirty = true;
-                blend_dirty = true;
-            }
-
-            if has_comments {
-                self.comment_primitives.clear();
-            }
-            if has_alerts {
-                self.alert_primitives.clear();
-            }
-            if has_popup {
-                self.popup_primitives.clear();
-            }
+        self.draw_audio_reactive_pass(gl, &target, req.effects.audio_reactive.as_ref().unwrap());
+        if has_more {
+            1 - idx
+        } else {
+            idx
         }
+    }
 
-        if let Some(mouse_pos) = software_mouse_pos {
-            let has_clip_constraint = software_mouse_clip.is_some() || overlay_clip_limit.is_some();
-            let effective_mouse_clip = match (software_mouse_clip, overlay_clip_limit) {
-                (Some(a), Some(b)) => intersect_scissor_rects(a, b),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
+    unsafe fn run_postprocess_chain(
+        &self,
+        gl: &glow::Context,
+        req: &PostprocessPresentRequest,
+        active: PostprocessActiveFlags,
+    ) {
+        let mut idx: usize = 0;
+        if active.cathode {
+            idx = self.run_cathode_stage(gl, req, idx, active.audio_reactive || active.glass);
+        }
+        if active.audio_reactive {
+            idx = self.run_audio_reactive_stage(gl, req, idx, active.glass);
+        }
+        if active.glass {
+            let target = GlassPassTarget {
+                input_texture: self.buffers.post_textures[idx],
+                output_size: req.output_size,
+                resolution: req.final_input_res,
+                time: req.time,
+                target_fbo: req.caller.fbo,
+                scissor_enabled: req.caller.scissor_enabled,
             };
-            if !has_clip_constraint || effective_mouse_clip.is_some() {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, overlay_target_fbo);
-                gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-                self.draw_software_mouse_internal(
-                    gl,
-                    mouse_pos,
-                    output_size,
-                    s_mask,
-                    scan_str,
-                    b_boost,
-                    output_size.0 / widget_rect.width(),
-                    effective_mouse_clip,
-                );
-                if effective_mouse_clip.is_some() {
-                    scissor_dirty = true;
-                }
-                blend_dirty = true;
-            }
+            self.draw_glass_pass(gl, &target, req.effects.glass.as_ref().unwrap());
         }
+    }
 
-        if scissor_enabled && scissor_dirty {
-            gl.scissor(
-                caller_scissor[0],
-                caller_scissor[1],
-                caller_scissor[2],
-                caller_scissor[3],
-            );
-        }
-
-        let mut current_tex_idx: usize = 0;
-
-        if run_cathode {
-            let cp = cathode_params.unwrap();
-            let cathode_input = self.post_textures[current_tex_idx];
-            let has_more_passes = run_audio_reactive || run_glass;
-            let target_fbo = if has_more_passes {
-                Some(self.post_fbos[1 - current_tex_idx])
-            } else {
-                caller_fbo
-            };
-            let scissor_cathode = scissor_enabled && !has_more_passes;
-            self.draw_cathode_pass(
-                gl,
-                cathode_input,
-                output_size,
-                final_input_res,
-                horizontal_stretch,
-                time,
-                cp,
-                target_fbo,
-                scissor_cathode,
-            );
-            if has_more_passes {
-                current_tex_idx = 1 - current_tex_idx;
-            }
-        }
-
-        if run_audio_reactive {
-            let arp = audio_reactive_params.unwrap();
-            let ar_input = self.post_textures[current_tex_idx];
-            let has_more_passes = run_glass;
-            let target_fbo = if has_more_passes {
-                Some(self.post_fbos[1 - current_tex_idx])
-            } else {
-                caller_fbo
-            };
-            let scissor_ar = scissor_enabled && !has_more_passes;
-            self.draw_audio_reactive_pass(
-                gl,
-                ar_input,
-                output_size,
-                final_input_res,
-                arp,
-                time,
-                target_fbo,
-                scissor_ar,
-            );
-            if has_more_passes {
-                current_tex_idx = 1 - current_tex_idx;
-            }
-        }
-
-        if run_glass {
-            let gp = glass_params.unwrap();
-            let glass_input = self.post_textures[current_tex_idx];
-            let scissor_glass = scissor_enabled;
-            self.draw_glass_pass(
-                gl,
-                glass_input,
-                output_size,
-                final_input_res,
-                gp,
-                time,
-                caller_fbo,
-                scissor_glass,
-            );
-        }
-
-        self.mipmap_generated_this_paint.set(false);
-
-        if scissor_enabled {
+    unsafe fn restore_caller_gl_state(
+        gl: &glow::Context,
+        caller: CallerGlState,
+        blend_dirty: bool,
+    ) {
+        if caller.scissor_enabled {
             gl.enable(glow::SCISSOR_TEST);
         } else {
             gl.disable(glow::SCISSOR_TEST);
         }
-
-        if blend_dirty && blend_enabled {
-            gl.blend_func_separate(
-                glow::ONE,
-                glow::ONE_MINUS_SRC_ALPHA,
-                glow::ONE_MINUS_DST_ALPHA,
-                glow::ONE,
-            );
+        if blend_dirty && caller.blend_enabled {
+            restore_egui_blend_state(gl, true);
         }
-        if blend_enabled {
+        if caller.blend_enabled {
             gl.enable(glow::BLEND);
         } else {
             gl.disable(glow::BLEND);
         }
-
-        gl.bind_vertex_array(old_vao);
+        gl.bind_vertex_array(caller.vao);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    unsafe fn postprocess_and_present(
+        &mut self,
+        gl: &glow::Context,
+        painter: &egui_glow::Painter,
+        req: &PostprocessPresentRequest,
+    ) {
+        let active = compute_postprocess_active(&req.effects);
+        gl.disable(glow::SCISSOR_TEST);
+        let overlay_target = OverlayRenderTarget {
+            fbo: if req.needs_post_fbo {
+                Some(self.buffers.post_fbos[0])
+            } else {
+                req.caller.fbo
+            },
+            clip_limit: (!req.needs_post_fbo && req.caller.scissor_enabled)
+                .then_some(req.caller.scissor),
+        };
+        let (ov_scissor, ov_blend) =
+            self.render_overlays_if_active(gl, painter, req, &overlay_target);
+        let (ms_scissor, ms_blend) = self.render_software_mouse_if_active(gl, req, &overlay_target);
+        if req.caller.scissor_enabled && (ov_scissor || ms_scissor) {
+            let s = req.caller.scissor;
+            gl.scissor(s[0], s[1], s[2], s[3]);
+        }
+        self.run_postprocess_chain(gl, req, active);
+        self.reset_mipmap_paint_flag();
+        Self::restore_caller_gl_state(gl, req.caller, ov_blend || ms_blend);
+    }
+
+    unsafe fn run_pixelate_pass_if_needed(
+        &mut self,
+        gl: &glow::Context,
+        input_tex: glow::Texture,
+        input_res: (u32, u32),
+    ) -> (glow::Texture, (u32, u32)) {
+        let pixelate_res = pixelate_subrender_size(TexDims::from(input_res));
+        let key = MipmapKey {
+            texture: input_tex,
+            frame_id: self.current_source_frame_id,
+            res: pixelate_res,
+        };
+        let need_pixelate =
+            self.current_source_frame_id <= 0 || self.last_pixelate_key != Some(key);
+        if need_pixelate {
+            gl.bind_vertex_array(Some(self.buffers.vertex_array));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.buffers.fbos[PASS_PIXELATE]));
+            gl.viewport(0, 0, pixelate_res.0 as i32, pixelate_res.1 as i32);
+            gl.use_program(Some(self.programs.pixelate.prog));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(input_tex));
+            gl.uniform_2_f32(
+                Some(&self.programs.pixelate.target_res),
+                pixelate_res.0 as f32,
+                pixelate_res.1 as f32,
+            );
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            self.last_pixelate_key = (self.current_source_frame_id > 0).then_some(key);
+            self.clear_mipmap_cache();
+        }
+        (self.buffers.pass_textures[PASS_PIXELATE], pixelate_res)
+    }
+
+    unsafe fn draw_lottes_final_pass(
+        &self,
+        gl: &glow::Context,
+        input_tex: glow::Texture,
+        req: &PaintFrameRequest,
+        target_fbo: Option<glow::Framebuffer>,
+    ) {
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+        gl.viewport(0, 0, req.output_size.0 as i32, req.output_size.1 as i32);
+        gl.use_program(Some(self.programs.final_pass.prog));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(input_tex));
+        self.programs
+            .final_pass
+            .apply_uniforms(gl, req.output_size, &req.params);
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
+
+    unsafe fn draw_primary_passthrough(
+        &self,
+        gl: &glow::Context,
+        req: &PaintFrameRequest,
+        input: PreprocessOutput,
+        target_fbo: Option<glow::Framebuffer>,
+    ) {
+        let pass_req = PassthroughInternalRequest {
+            video_texture: input.texture,
+            resolution: input.res,
+            output_size: req.output_size,
+            background_color: req.params.background_color,
+            horizontal_stretch: req.params.horizontal_stretch,
+            vibrance: req.params.vibrance,
+            scaler_filter: req.params.scaler_filter,
+            border_crop: req.params.border_crop,
+            target_fbo,
+            input_is_srgb: !req.flags.run_pixelate && input.input_is_srgb,
+            ocr_projection: OcrProjection::default(),
+        };
+        self.draw_passthrough_internal(gl, &pass_req);
+    }
+
+    unsafe fn draw_halo_primary(
+        &mut self,
+        gl: &glow::Context,
+        req: &PaintFrameRequest,
+        input: PreprocessOutput,
+        target_ctx: (Option<glow::Framebuffer>, bool),
+    ) {
+        let target = HaloPaintTarget {
+            input_texture: input.texture,
+            input_res: TexDims::from(input.res),
+            output_size: req.output_size,
+            scissor_enabled: target_ctx.1,
+            target_fbo: target_ctx.0,
+            allow_bilinear_preupscale: !req.flags.run_pixelate,
+        };
+        self.halo.paint(gl, target, &req.halo_params);
+    }
+
+    unsafe fn draw_beam_primary(
+        &mut self,
+        gl: &glow::Context,
+        req: &PaintFrameRequest,
+        input: PreprocessOutput,
+        target_ctx: (Option<glow::Framebuffer>, bool),
+    ) {
+        let target = BeamPaintTarget {
+            input_texture: input.texture,
+            input_res: TexDims::from(input.res),
+            output_size: req.output_size,
+            scissor_enabled: target_ctx.1,
+            target_fbo: target_ctx.0,
+        };
+        self.beam.paint(gl, target, &req.beam_params);
+    }
+
+    unsafe fn paint_primary_stage(
+        &mut self,
+        gl: &glow::Context,
+        req: &PaintFrameRequest,
+        input: PreprocessOutput,
+        primary_ctx: (PostprocessTargets, bool),
+    ) {
+        let (targets, caller_scissor_enabled) = primary_ctx;
+        let scissor_on = caller_scissor_enabled && !targets.needs_post_fbo;
+        if req.flags.run_lottes {
+            if scissor_on {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            self.draw_lottes_final_pass(gl, input.texture, req, targets.upstream_fbo);
+        } else if req.flags.run_halo {
+            self.draw_halo_primary(gl, req, input, (targets.upstream_fbo, scissor_on));
+        } else if req.flags.run_beam {
+            self.draw_beam_primary(gl, req, input, (targets.upstream_fbo, scissor_on));
+        } else {
+            if scissor_on {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            self.draw_primary_passthrough(gl, req, input, targets.upstream_fbo);
+        }
+    }
+
+    fn record_last_video_state(&mut self, output: PreprocessOutput, scaler_filter: u8) {
+        self.last_video_texture = Some(output.texture);
+        self.last_video_texture_res = output.res;
+        let is_pixelate_tex = output.texture == self.buffers.pass_textures[PASS_PIXELATE];
+        self.last_video_tex_base_filter = if is_pixelate_tex
+            || (!output.input_is_srgb && scaler_filter == ScalerFilter::Point as u8)
+        {
+            glow::NEAREST as i32
+        } else {
+            glow::LINEAR as i32
+        };
+    }
+
+    fn build_paint_postprocess_req(
+        req: &PaintFrameRequest,
+        final_input_res: (u32, u32),
+        effects: PostEffectsInput,
+        ctx: (CallerGlState, bool),
+    ) -> PostprocessPresentRequest {
+        PostprocessPresentRequest {
+            widget_rect: req.widget_rect,
+            output_size: req.output_size,
+            final_input_res,
+            horizontal_stretch: req.params.horizontal_stretch,
+            appearance: compute_overlay_appearance(req),
+            effects,
+            time: req.time,
+            skip_popup: req.flags.skip_popup,
+            mouse: req.mouse,
+            caller: ctx.0,
+            needs_post_fbo: ctx.1,
+        }
+    }
+
+    unsafe fn apply_pixelate_if_enabled(
+        &mut self,
+        gl: &glow::Context,
+        pre: PreprocessOutput,
+        run_pixelate: bool,
+    ) -> PreprocessOutput {
+        if !run_pixelate {
+            return pre;
+        }
+        let (texture, res) = self.run_pixelate_pass_if_needed(gl, pre.texture, pre.res);
+        PreprocessOutput {
+            texture,
+            res,
+            input_is_srgb: false,
+        }
+    }
+
+    unsafe fn run_paint_preprocess(
+        &mut self,
+        gl: &glow::Context,
+        raw_frame: Option<&RawFrame>,
+        req: &PaintFrameRequest,
+    ) -> (PreprocessOutput, FrameGenPaintRequest) {
+        self.current_source_frame_id = raw_frame
+            .map(|f| f.captured_at)
+            .or(req.params.fallback_captured_at)
+            .unwrap_or(0);
+        let framegen = self.framegen_next_paint.take().unwrap_or_default();
+        let allow_fastpath = !req.flags.run_lottes
+            && !req.flags.run_halo
+            && !req.flags.run_beam
+            && !req.flags.run_pixelate
+            && !framegen.enabled;
+        let chain_req = PreprocessChainRequest::from_paint(req, framegen, allow_fastpath);
+        (
+            self.preprocess_video_chain(gl, raw_frame, &chain_req),
+            framegen,
+        )
+    }
+
     pub fn paint(
         &mut self,
         gl: &glow::Context,
         painter: &egui_glow::Painter,
-        widget_rect: egui::Rect,
         raw_frame: Option<&RawFrame>,
-        fallback_texture: Option<glow::Texture>,
-        resolution: (u32, u32),
-        output_size: (f32, f32),
-        params: &ShaderParams,
-        halo_params: &HaloShaderParams,
-        beam_params: &BeamShaderParams,
-        cathode_params: &CathodeInterferenceShaderParams,
-        audio_reactive_params: Option<&AudioReactiveShaderParams>,
-        glass_params: Option<&GlassShaderParams>,
-        time: f32,
-        run_pixelate: bool,
-        run_lottes: bool,
-        run_halo: bool,
-        run_beam: bool,
-        fft_filter: Option<&Arc<Mutex<FftFilter>>>,
-        fft_mask_threshold: f32,
-        fft_black_threshold: f32,
-        software_mouse_pos: Option<(f32, f32)>,
-        software_mouse_clip: Option<[i32; 4]>,
-        skip_popup: bool,
+        req: &PaintFrameRequest,
     ) -> RenderedArea {
         unsafe {
-            let (caller_fbo, old_vao, scissor_enabled, caller_scissor, blend_enabled) =
-                Self::capture_caller_gl_state(gl);
-
-            self.current_source_frame_id = raw_frame
-                .map(|f| f.captured_at)
-                .or(params.fallback_captured_at)
-                .unwrap_or(0);
-
-            let framegen_req = self.framegen_next_paint.take().unwrap_or_default();
-            let allow_srgb_fastpath =
-                !run_lottes && !run_halo && !run_beam && !run_pixelate && !framegen_req.enabled;
-            let (current_video_texture, current_res, input_is_srgb) = self.preprocess_video_chain(
-                gl,
-                raw_frame,
-                fallback_texture,
-                params.fallback_captured_at,
-                resolution,
-                output_size,
-                params.scaler_filter,
-                params.fsr1_sharpness,
-                params.overscan_x,
-                params.overscan_y,
-                params.underscan_x,
-                params.underscan_y,
-                params.brightness,
-                params.gamma,
-                params.deinterlace_filter_enabled,
-                params.deinterlace_mode,
-                params.deinterlace_blend,
-                params.deinterlace_motion_threshold,
-                params.deinterlace_line_spacing,
-                params.deinterlace_spatial_mix,
-                framegen_req,
-                params.median_filter_enabled,
-                params.median_mix,
-                fft_filter,
-                fft_mask_threshold,
-                fft_black_threshold,
-                params.render_fft_spectrum,
-                allow_srgb_fastpath,
-            );
-
-            self.poll_async_ocr_readback(gl);
-
-            if self.capture_ocr_async_next_paint {
-                self.capture_ocr_async_next_paint = false;
-                if self.ocr_pending_readback.is_none() && self.last_ocr_capture.is_none() {
-                    let (ocr_tex, ocr_base_res, ocr_input_is_srgb) =
-                        if framegen_req.enabled && framegen_req.show_interpolated {
-                            self.last_real_video_texture.unwrap_or((
-                                current_video_texture,
-                                current_res,
-                                input_is_srgb,
-                            ))
-                        } else {
-                            (current_video_texture, current_res, input_is_srgb)
-                        };
-                    let ocr_src_res = if run_pixelate {
-                        pixelate_subrender_size(ocr_base_res.0, ocr_base_res.1)
-                    } else {
-                        ocr_base_res
-                    };
-                    let full_clean_area =
-                        RenderedArea::fit(ocr_src_res, output_size, params.horizontal_stretch);
-                    if full_clean_area.width > 0 && full_clean_area.height > 0 {
-                        let ocr_max_dim = ocr_src_res.0.max(ocr_src_res.1).clamp(1280, 1920);
-                        let (target_w, target_h) =
-                            crate::ocr::screen_ai::calculate_screen_ai_target_dimensions(
-                                full_clean_area.width,
-                                full_clean_area.height,
-                                ocr_max_dim,
-                            );
-                        let target_w = target_w.max(1);
-                        let target_h = target_h.max(1);
-                        self.setup_ocr_framebuffer(gl, target_w, target_h);
-                        let stretch_for_exact_fit = if ocr_src_res.0 > 0 && ocr_src_res.1 > 0 {
-                            (target_w as f32 * ocr_src_res.1 as f32)
-                                / (target_h as f32 * ocr_src_res.0 as f32)
-                        } else {
-                            params.horizontal_stretch
-                        };
-                        let _ = self.draw_passthrough_internal(
-                            gl,
-                            ocr_tex,
-                            ocr_src_res,
-                            (target_w as f32, target_h as f32),
-                            [0.0, 0.0, 0.0],
-                            stretch_for_exact_fit,
-                            1.0,
-                            params.scaler_filter,
-                            params.border_crop,
-                            Some(self.ocr_fbo),
-                            ocr_input_is_srgb,
-                            if run_lottes {
-                                OcrProjection::lottes(params.warp_x, params.warp_y)
-                            } else if run_halo {
-                                OcrProjection::halo(halo_params.curvature, halo_params.halo_zoom)
-                            } else if run_beam {
-                                OcrProjection::beam(
-                                    beam_params.curvature,
-                                    beam_params.warp_x,
-                                    beam_params.warp_y,
-                                    beam_params.screen_scale,
-                                )
-                            } else {
-                                OcrProjection::default()
-                            },
-                        );
-                        self.start_async_ocr_readback(
-                            gl,
-                            RenderedArea {
-                                x: 0,
-                                y: 0,
-                                width: target_w,
-                                height: target_h,
-                            },
-                        );
-                        gl.bind_framebuffer(glow::FRAMEBUFFER, caller_fbo);
-                    }
-                }
-            }
-
-            if self.capture_ocr_next_paint {
-                self.capture_ocr_next_paint = false;
-                let (ocr_tex, ocr_base_res, ocr_input_is_srgb) =
-                    if framegen_req.enabled && framegen_req.show_interpolated {
-                        self.last_real_video_texture.unwrap_or((
-                            current_video_texture,
-                            current_res,
-                            input_is_srgb,
-                        ))
-                    } else {
-                        (current_video_texture, current_res, input_is_srgb)
-                    };
-                self.setup_post_framebuffer(gl, output_size.0 as u32, output_size.1 as u32);
-                let clean_area = self.draw_passthrough_internal(
-                    gl,
-                    ocr_tex,
-                    if run_pixelate {
-                        pixelate_subrender_size(ocr_base_res.0, ocr_base_res.1)
-                    } else {
-                        ocr_base_res
-                    },
-                    output_size,
-                    [0.0, 0.0, 0.0],
-                    params.horizontal_stretch,
-                    1.0,
-                    params.scaler_filter,
-                    params.border_crop,
-                    Some(self.post_fbos[0]),
-                    ocr_input_is_srgb,
-                    if run_lottes {
-                        OcrProjection::lottes(params.warp_x, params.warp_y)
-                    } else if run_halo {
-                        OcrProjection::halo(halo_params.curvature, halo_params.halo_zoom)
-                    } else if run_beam {
-                        OcrProjection::beam(
-                            beam_params.curvature,
-                            beam_params.warp_x,
-                            beam_params.warp_y,
-                            beam_params.screen_scale,
-                        )
-                    } else {
-                        OcrProjection::default()
-                    },
-                );
-                self.last_ocr_capture = read_framebuffer_pixels_raw(gl, clean_area);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, caller_fbo);
-            }
-
-            let mut final_input_texture = current_video_texture;
-            let mut final_input_res = current_res;
-
-            if run_pixelate {
-                let pixelate_res = pixelate_subrender_size(current_res.0, current_res.1);
-                let pixelate_key = (
-                    current_video_texture,
-                    self.current_source_frame_id,
-                    pixelate_res,
-                );
-                let need_pixelate = self.current_source_frame_id <= 0
-                    || self.last_pixelate_key != Some(pixelate_key);
-                if need_pixelate {
-                    gl.bind_vertex_array(Some(self.vertex_array));
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[PASS_PIXELATE]));
-                    gl.viewport(0, 0, pixelate_res.0 as i32, pixelate_res.1 as i32);
-                    gl.use_program(Some(self.pixelate_prog));
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(current_video_texture));
-                    gl.uniform_2_f32(
-                        Some(&self.p_pixelate_target_res_loc),
-                        pixelate_res.0 as f32,
-                        pixelate_res.1 as f32,
-                    );
-                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                    self.last_pixelate_key = if self.current_source_frame_id > 0 {
-                        Some(pixelate_key)
-                    } else {
-                        None
-                    };
-                    self.last_mipmapped_frame.set(None);
-                }
-                final_input_texture = self.pass_textures[PASS_PIXELATE];
-                final_input_res = pixelate_res;
-            }
-            self.last_video_texture = Some(final_input_texture);
-            self.last_video_texture_res = final_input_res;
-            self.last_video_tex_base_filter = if final_input_texture
-                == self.pass_textures[PASS_PIXELATE]
-                || (!input_is_srgb && params.scaler_filter == ScalerFilter::Point as u8)
-            {
-                glow::NEAREST as i32
-            } else {
-                glow::LINEAR as i32
+            let caller = Self::capture_caller_gl_state(gl);
+            let (pre, framegen) = self.run_paint_preprocess(gl, raw_frame, req);
+            self.handle_paint_ocr_captures(gl, req, pre, (framegen, caller.fbo));
+            let final_in = self.apply_pixelate_if_enabled(gl, pre, req.flags.run_pixelate);
+            self.record_last_video_state(final_in, req.params.scaler_filter);
+            let effects = PostEffectsInput {
+                cathode: Some(req.cathode_params.clone()),
+                audio_reactive: req.audio_reactive_params.clone(),
+                glass: req.glass_params.clone(),
             };
-
-            let (upstream_target_fbo, needs_post_fbo) = self.prepare_postprocess_targets(
-                gl,
-                output_size,
-                caller_fbo,
-                Some(cathode_params),
-                audio_reactive_params,
-                glass_params,
+            let targets =
+                self.prepare_postprocess_targets(gl, req.output_size, caller.fbo, &effects);
+            self.paint_primary_stage(gl, req, final_in, (targets, caller.scissor_enabled));
+            let post_req = Self::build_paint_postprocess_req(
+                req,
+                final_in.res,
+                effects,
+                (caller, targets.needs_post_fbo),
             );
-
-            if run_lottes {
-                gl.bind_vertex_array(Some(self.vertex_array));
-                gl.bind_framebuffer(glow::FRAMEBUFFER, upstream_target_fbo);
-                gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-                gl.use_program(Some(self.final_prog));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(final_input_texture));
-
-                gl.uniform_2_f32(
-                    Some(&self.final_output_res_loc),
-                    output_size.0,
-                    output_size.1,
-                );
-                gl.uniform_1_f32(Some(&self.final_hard_scan_loc), params.hard_scan);
-                gl.uniform_1_f32(Some(&self.final_hard_pix_loc), params.hard_pix);
-                gl.uniform_1_f32(Some(&self.final_warp_x_loc), params.warp_x);
-                gl.uniform_1_f32(Some(&self.final_warp_y_loc), params.warp_y);
-                gl.uniform_1_f32(Some(&self.final_shadow_mask_loc), params.shadow_mask);
-                gl.uniform_1_f32(Some(&self.final_brightboost_loc), params.brightboost);
-                gl.uniform_1_f32(Some(&self.final_hard_bloom_pix_loc), params.hard_bloom_pix);
-                gl.uniform_1_f32(
-                    Some(&self.final_hard_bloom_scan_loc),
-                    params.hard_bloom_scan,
-                );
-                gl.uniform_1_f32(Some(&self.final_bloom_amount_loc), params.bloom_amount);
-                gl.uniform_1_f32(Some(&self.final_shape_loc), params.shape);
-                gl.uniform_3_f32(
-                    Some(&self.final_background_color_loc),
-                    params.background_color[0],
-                    params.background_color[1],
-                    params.background_color[2],
-                );
-                gl.uniform_1_f32(
-                    Some(&self.final_horizontal_stretch_loc),
-                    params.horizontal_stretch,
-                );
-                gl.uniform_1_f32(Some(&self.final_vibrance_loc), params.vibrance);
-                gl.uniform_4_f32(
-                    Some(&self.final_border_crop_loc),
-                    params.border_crop[0],
-                    params.border_crop[1],
-                    params.border_crop[2],
-                    params.border_crop[3],
-                );
-                if scissor_enabled && !needs_post_fbo {
-                    gl.enable(glow::SCISSOR_TEST);
-                }
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            } else if run_halo {
-                self.halo.paint(
-                    gl,
-                    final_input_texture,
-                    final_input_res,
-                    output_size,
-                    halo_params,
-                    scissor_enabled && !needs_post_fbo,
-                    upstream_target_fbo,
-                    !run_pixelate,
-                );
-            } else if run_beam {
-                self.beam.paint(
-                    gl,
-                    final_input_texture,
-                    final_input_res,
-                    output_size,
-                    beam_params,
-                    scissor_enabled && !needs_post_fbo,
-                    upstream_target_fbo,
-                );
-            } else if run_pixelate {
-                gl.bind_vertex_array(Some(self.vertex_array));
-                gl.bind_framebuffer(glow::FRAMEBUFFER, upstream_target_fbo);
-                gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-                gl.use_program(Some(self.passthrough_prog));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(final_input_texture));
-                gl.uniform_2_f32(
-                    Some(&self.p_passthrough_output_res_loc),
-                    output_size.0,
-                    output_size.1,
-                );
-                gl.uniform_3_f32(
-                    Some(&self.passthrough_background_color_loc),
-                    params.background_color[0],
-                    params.background_color[1],
-                    params.background_color[2],
-                );
-                gl.uniform_1_f32(
-                    Some(&self.passthrough_horizontal_stretch_loc),
-                    params.horizontal_stretch,
-                );
-                gl.uniform_1_f32(Some(&self.passthrough_vibrance_loc), params.vibrance);
-                // This program may have just rendered a curved OCR capture.
-                gl.uniform_2_f32(Some(&self.passthrough_ocr_warp_loc), 0.0, 0.0);
-                gl.uniform_1_f32(Some(&self.passthrough_ocr_zoom_loc), 1.0);
-                gl.uniform_1_f32(
-                    Some(&self.passthrough_image_aspect_loc),
-                    final_input_res.0 as f32 / final_input_res.1 as f32,
-                );
-                gl.uniform_1_i32(
-                    Some(&self.passthrough_scaler_filter_loc),
-                    params.scaler_filter as i32,
-                );
-                gl.uniform_4_f32(
-                    Some(&self.passthrough_border_crop_loc),
-                    params.border_crop[0],
-                    params.border_crop[1],
-                    params.border_crop[2],
-                    params.border_crop[3],
-                );
-                if let Some(loc) = &self.passthrough_input_is_srgb_loc {
-                    gl.uniform_1_i32(Some(loc), 0);
-                }
-                if scissor_enabled && !needs_post_fbo {
-                    gl.enable(glow::SCISSOR_TEST);
-                }
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            } else {
-                gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-                if scissor_enabled && !needs_post_fbo {
-                    gl.enable(glow::SCISSOR_TEST);
-                }
-                self.draw_passthrough_internal(
-                    gl,
-                    current_video_texture,
-                    current_res,
-                    output_size,
-                    params.background_color,
-                    params.horizontal_stretch,
-                    params.vibrance,
-                    params.scaler_filter,
-                    params.border_crop,
-                    upstream_target_fbo,
-                    input_is_srgb,
-                    OcrProjection::default(),
-                );
-            }
-
-            let (s_mask, scan_str, b_boost) = if run_lottes {
-                (
-                    params.shadow_mask,
-                    (params.hard_scan / 30.0).clamp(0.0, 1.0),
-                    params.brightboost.max(1.0),
-                )
-            } else if run_halo {
-                (
-                    halo_params.shadow_mask,
-                    0.5,
-                    halo_params.brightboost.max(1.0),
-                )
-            } else if run_beam {
-                (
-                    beam_params.shadow_mask,
-                    beam_params.scanline_strength.clamp(0.0, 1.0),
-                    beam_params.brightboost.max(1.0),
-                )
-            } else {
-                (0.0, 0.0, 1.0)
-            };
-
-            self.postprocess_and_present(
-                gl,
-                painter,
-                widget_rect,
-                output_size,
-                final_input_res,
-                params.horizontal_stretch,
-                s_mask,
-                scan_str,
-                b_boost,
-                Some(cathode_params),
-                audio_reactive_params,
-                glass_params,
-                time,
-                skip_popup,
-                software_mouse_pos,
-                software_mouse_clip,
-                caller_fbo,
-                needs_post_fbo,
-                scissor_enabled,
-                caller_scissor,
-                blend_enabled,
-                old_vao,
-            );
-
-            RenderedArea::fit(final_input_res, output_size, params.horizontal_stretch)
+            self.postprocess_and_present(gl, painter, &post_req);
+            RenderedArea::fit(final_in.res, req.output_size, req.params.horizontal_stretch)
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    unsafe fn handle_paint_ocr_captures(
+        &mut self,
+        gl: &glow::Context,
+        req: &PaintFrameRequest,
+        pre: PreprocessOutput,
+        ctx: (FrameGenPaintRequest, Option<glow::Framebuffer>),
+    ) {
+        let (framegen, caller_fbo) = ctx;
+        let use_real_video = framegen.enabled && framegen.show_interpolated;
+        let ocr_projection = compute_ocr_projection(req);
+        self.poll_async_ocr_readback(gl);
+        let async_spec = AsyncOcrCaptureSpec {
+            source: pre,
+            use_real_video,
+            run_pixelate: req.flags.run_pixelate,
+            source_area: None,
+            output_size: req.output_size,
+            horizontal_stretch: req.params.horizontal_stretch,
+            scaler_filter: req.params.scaler_filter,
+            border_crop: req.params.border_crop,
+            ocr_projection,
+            disable_scissor_before_draw: false,
+            restore_fbo: caller_fbo,
+        };
+        self.capture_ocr_async_if_requested(gl, &async_spec);
+        let sync_spec = SyncOcrCaptureSpec {
+            source: pre,
+            use_real_video,
+            run_pixelate: req.flags.run_pixelate,
+            output_size: req.output_size,
+            horizontal_stretch: req.params.horizontal_stretch,
+            scaler_filter: req.params.scaler_filter,
+            border_crop: req.params.border_crop,
+            ocr_projection,
+            restore_fbo: caller_fbo,
+        };
+        self.capture_ocr_sync_in_paint(gl, &sync_spec);
+    }
+
+    fn build_passthrough_postprocess_req(
+        req: &PassthroughDrawRequest,
+        final_input_res: (u32, u32),
+        caller: CallerGlState,
+        needs_post_fbo: bool,
+    ) -> PostprocessPresentRequest {
+        PostprocessPresentRequest {
+            widget_rect: req.widget_rect,
+            output_size: req.output_size,
+            final_input_res,
+            horizontal_stretch: req.horizontal_stretch,
+            appearance: OverlayCrtAppearance::default(),
+            effects: req.post_effects.clone(),
+            time: req.time,
+            skip_popup: req.skip_popup,
+            mouse: req.mouse,
+            caller,
+            needs_post_fbo,
+        }
+    }
+
+    unsafe fn run_passthrough_preprocess(
+        &mut self,
+        gl: &glow::Context,
+        raw_frame: Option<&RawFrame>,
+        req: &PassthroughDrawRequest,
+    ) -> (PreprocessOutput, FrameGenPaintRequest) {
+        let fallback_ts = self.fallback_captured_at_next_paint.take();
+        let framegen = self.framegen_next_paint.take().unwrap_or_default();
+        let render_fft = std::mem::take(&mut self.render_fft_spectrum_next_paint);
+        self.current_source_frame_id = raw_frame
+            .map(|f| f.captured_at)
+            .or(fallback_ts)
+            .unwrap_or(0);
+        let chain_req =
+            PreprocessChainRequest::from_passthrough(req, fallback_ts, framegen, render_fft);
+        let pre = self.preprocess_video_chain(gl, raw_frame, &chain_req);
+        self.record_last_video_state(pre, req.scaler_filter);
+        (pre, framegen)
+    }
+
     pub fn draw_passthrough(
         &mut self,
         gl: &glow::Context,
         painter: &egui_glow::Painter,
-        widget_rect: egui::Rect,
         raw_frame: Option<&RawFrame>,
-        fallback_texture: Option<glow::Texture>,
-        resolution: (u32, u32),
-        output_size: (f32, f32),
-        background_color: [f32; 3],
-        horizontal_stretch: f32,
-        median_filter_enabled: bool,
-        median_mix: f32,
-        deinterlace_filter_enabled: bool,
-        deinterlace_mode: u8,
-        deinterlace_blend: f32,
-        deinterlace_motion_threshold: f32,
-        deinterlace_line_spacing: f32,
-        deinterlace_spatial_mix: f32,
-        vibrance: f32,
-        brightness: f32,
-        gamma: f32,
-        scaler_filter: u8,
-        fsr1_sharpness: f32,
-        overscan_x: f32,
-        overscan_y: f32,
-        underscan_x: f32,
-        underscan_y: f32,
-        border_crop: [f32; 4],
-        fft_filter: Option<&Arc<Mutex<FftFilter>>>,
-        fft_mask_threshold: f32,
-        fft_black_threshold: f32,
-        cathode_params: Option<&CathodeInterferenceShaderParams>,
-        audio_reactive_params: Option<&AudioReactiveShaderParams>,
-        glass_params: Option<&GlassShaderParams>,
-        time: f32,
-        software_mouse_pos: Option<(f32, f32)>,
-        software_mouse_clip: Option<[i32; 4]>,
-        skip_popup: bool,
+        req: &PassthroughDrawRequest,
     ) -> RenderedArea {
         unsafe {
-            let (caller_fbo, old_vao, scissor_enabled, caller_scissor, blend_enabled) =
-                Self::capture_caller_gl_state(gl);
-
-            let fallback_captured_at = self.fallback_captured_at_next_paint.take();
-            let framegen_req = self.framegen_next_paint.take().unwrap_or_default();
-            let render_fft_spectrum = self.render_fft_spectrum_next_paint;
-            self.render_fft_spectrum_next_paint = false;
-            self.current_source_frame_id = raw_frame
-                .map(|f| f.captured_at)
-                .or(fallback_captured_at)
-                .unwrap_or(0);
-
-            let (current_video_texture, current_res, input_is_srgb) = self.preprocess_video_chain(
+            let caller = Self::capture_caller_gl_state(gl);
+            let (pre, framegen) = self.run_passthrough_preprocess(gl, raw_frame, req);
+            let targets = self.prepare_postprocess_targets(
                 gl,
-                raw_frame,
-                fallback_texture,
-                fallback_captured_at,
-                resolution,
-                output_size,
-                scaler_filter,
-                fsr1_sharpness,
-                overscan_x,
-                overscan_y,
-                underscan_x,
-                underscan_y,
-                brightness,
-                gamma,
-                deinterlace_filter_enabled,
-                deinterlace_mode,
-                deinterlace_blend,
-                deinterlace_motion_threshold,
-                deinterlace_line_spacing,
-                deinterlace_spatial_mix,
-                framegen_req,
-                median_filter_enabled,
-                median_mix,
-                fft_filter,
-                fft_mask_threshold,
-                fft_black_threshold,
-                render_fft_spectrum,
-                true,
+                req.output_size,
+                caller.fbo,
+                &req.post_effects,
             );
-            self.last_video_texture = Some(current_video_texture);
-            self.last_video_texture_res = current_res;
-            self.last_video_tex_base_filter =
-                if !input_is_srgb && scaler_filter == ScalerFilter::Point as u8 {
-                    glow::NEAREST as i32
-                } else {
-                    glow::LINEAR as i32
-                };
-
-            let (upstream_target_fbo, needs_post_fbo) = self.prepare_postprocess_targets(
-                gl,
-                output_size,
-                caller_fbo,
-                cathode_params,
-                audio_reactive_params,
-                glass_params,
-            );
-
-            if scissor_enabled && !needs_post_fbo {
+            if caller.scissor_enabled && !targets.needs_post_fbo {
                 gl.enable(glow::SCISSOR_TEST);
             }
-            let rendered_area = self.draw_passthrough_internal(
+            let pass_req =
+                PassthroughInternalRequest::from_passthrough(req, pre, targets.upstream_fbo);
+            let rendered_area = self.draw_passthrough_internal(gl, &pass_req);
+            self.handle_passthrough_ocr(
                 gl,
-                current_video_texture,
-                current_res,
-                output_size,
-                background_color,
-                horizontal_stretch,
-                vibrance,
-                scaler_filter,
-                border_crop,
-                upstream_target_fbo,
-                input_is_srgb,
-                OcrProjection::default(),
+                req,
+                pre,
+                (rendered_area, framegen, caller.scissor_enabled, targets),
             );
-
-            self.poll_async_ocr_readback(gl);
-
-            if self.capture_ocr_async_next_paint {
-                self.capture_ocr_async_next_paint = false;
-                if self.ocr_pending_readback.is_none()
-                    && self.last_ocr_capture.is_none()
-                    && rendered_area.width > 0
-                    && rendered_area.height > 0
-                {
-                    let (ocr_tex, ocr_res, ocr_input_is_srgb) =
-                        if framegen_req.enabled && framegen_req.show_interpolated {
-                            self.last_real_video_texture.unwrap_or((
-                                current_video_texture,
-                                current_res,
-                                input_is_srgb,
-                            ))
-                        } else {
-                            (current_video_texture, current_res, input_is_srgb)
-                        };
-                    let ocr_max_dim = ocr_res.0.max(ocr_res.1).clamp(1280, 1920);
-                    let (target_w, target_h) =
-                        crate::ocr::screen_ai::calculate_screen_ai_target_dimensions(
-                            rendered_area.width,
-                            rendered_area.height,
-                            ocr_max_dim,
-                        );
-                    let target_w = target_w.max(1);
-                    let target_h = target_h.max(1);
-                    self.setup_ocr_framebuffer(gl, target_w, target_h);
-                    let stretch_for_exact_fit = if ocr_res.0 > 0 && ocr_res.1 > 0 {
-                        (target_w as f32 * ocr_res.1 as f32) / (target_h as f32 * ocr_res.0 as f32)
-                    } else {
-                        horizontal_stretch
-                    };
-                    if scissor_enabled && !needs_post_fbo {
-                        gl.disable(glow::SCISSOR_TEST);
-                    }
-                    let _ = self.draw_passthrough_internal(
-                        gl,
-                        ocr_tex,
-                        ocr_res,
-                        (target_w as f32, target_h as f32),
-                        [0.0, 0.0, 0.0],
-                        stretch_for_exact_fit,
-                        1.0,
-                        scaler_filter,
-                        border_crop,
-                        Some(self.ocr_fbo),
-                        ocr_input_is_srgb,
-                        OcrProjection::default(),
-                    );
-                    self.start_async_ocr_readback(
-                        gl,
-                        RenderedArea {
-                            x: 0,
-                            y: 0,
-                            width: target_w,
-                            height: target_h,
-                        },
-                    );
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, upstream_target_fbo);
-                }
-            }
-
-            if self.capture_ocr_next_paint {
-                self.capture_ocr_next_paint = false;
-                self.last_ocr_capture = read_framebuffer_pixels_raw(gl, rendered_area);
-            }
-
-            self.postprocess_and_present(
-                gl,
-                painter,
-                widget_rect,
-                output_size,
-                current_res,
-                horizontal_stretch,
-                0.0,
-                0.0,
-                1.0,
-                cathode_params,
-                audio_reactive_params,
-                glass_params,
-                time,
-                skip_popup,
-                software_mouse_pos,
-                software_mouse_clip,
-                caller_fbo,
-                needs_post_fbo,
-                scissor_enabled,
-                caller_scissor,
-                blend_enabled,
-                old_vao,
+            let post_req = Self::build_passthrough_postprocess_req(
+                req,
+                pre.res,
+                caller,
+                targets.needs_post_fbo,
             );
-
+            self.postprocess_and_present(gl, painter, &post_req);
             rendered_area
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    unsafe fn handle_passthrough_ocr(
+        &mut self,
+        gl: &glow::Context,
+        req: &PassthroughDrawRequest,
+        pre: PreprocessOutput,
+        ctx: (RenderedArea, FrameGenPaintRequest, bool, PostprocessTargets),
+    ) {
+        let (rendered_area, framegen, scissor_enabled, targets) = ctx;
+        self.poll_async_ocr_readback(gl);
+        let async_spec = AsyncOcrCaptureSpec {
+            source: pre,
+            use_real_video: framegen.enabled && framegen.show_interpolated,
+            run_pixelate: false,
+            source_area: Some(rendered_area),
+            output_size: req.output_size,
+            horizontal_stretch: req.horizontal_stretch,
+            scaler_filter: req.scaler_filter,
+            border_crop: req.border_crop,
+            ocr_projection: OcrProjection::default(),
+            disable_scissor_before_draw: scissor_enabled && !targets.needs_post_fbo,
+            restore_fbo: targets.upstream_fbo,
+        };
+        self.capture_ocr_async_if_requested(gl, &async_spec);
+        if self.capture_ocr_next_paint {
+            self.capture_ocr_next_paint = false;
+            self.last_ocr_capture = read_framebuffer_pixels_raw(gl, rendered_area);
+        }
+    }
+
     unsafe fn draw_passthrough_internal(
         &self,
         gl: &glow::Context,
-        video_texture: glow::Texture,
-        resolution: (u32, u32),
-        output_size: (f32, f32),
-        background_color: [f32; 3],
-        horizontal_stretch: f32,
-        vibrance: f32,
-        scaler_filter: u8,
-        border_crop: [f32; 4],
-        target_fbo: Option<glow::Framebuffer>,
-        input_is_srgb: bool,
-        ocr_projection: OcrProjection,
+        req: &PassthroughInternalRequest,
     ) -> RenderedArea {
-        let final_input_texture = video_texture;
-
-        gl.bind_vertex_array(Some(self.vertex_array));
-        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-        gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-        gl.use_program(Some(self.passthrough_prog));
+        let prog = &self.programs.passthrough;
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, req.target_fbo);
+        gl.viewport(0, 0, req.output_size.0 as i32, req.output_size.1 as i32);
+        gl.use_program(Some(prog.prog));
         gl.uniform_1_f32(
-            Some(&self.passthrough_image_aspect_loc),
-            resolution.0 as f32 / resolution.1 as f32,
+            Some(&prog.image_aspect),
+            req.resolution.0 as f32 / req.resolution.1 as f32,
         );
         gl.uniform_2_f32(
-            Some(&self.passthrough_ocr_warp_loc),
-            ocr_projection.warp[0],
-            ocr_projection.warp[1],
+            Some(&prog.ocr_warp),
+            req.ocr_projection.warp[0],
+            req.ocr_projection.warp[1],
         );
-        gl.uniform_1_f32(Some(&self.passthrough_ocr_zoom_loc), ocr_projection.zoom);
+        gl.uniform_1_f32(Some(&prog.ocr_zoom), req.ocr_projection.zoom);
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(final_input_texture));
-
-        if let Some(loc) = &self.passthrough_input_is_srgb_loc {
-            gl.uniform_1_i32(Some(loc), if input_is_srgb { 1 } else { 0 });
-        }
-
-        gl.uniform_2_f32(
-            Some(&self.p_passthrough_output_res_loc),
-            output_size.0,
-            output_size.1,
-        );
-        gl.uniform_3_f32(
-            Some(&self.passthrough_background_color_loc),
-            background_color[0],
-            background_color[1],
-            background_color[2],
-        );
-        gl.uniform_1_f32(
-            Some(&self.passthrough_horizontal_stretch_loc),
-            horizontal_stretch,
-        );
-        gl.uniform_1_f32(Some(&self.passthrough_vibrance_loc), vibrance);
-        gl.uniform_1_i32(
-            Some(&self.passthrough_scaler_filter_loc),
-            scaler_filter as i32,
-        );
-        gl.uniform_4_f32(
-            Some(&self.passthrough_border_crop_loc),
-            border_crop[0],
-            border_crop[1],
-            border_crop[2],
-            border_crop[3],
-        );
-
+        gl.bind_texture(glow::TEXTURE_2D, Some(req.video_texture));
+        gl.uniform_1_i32(prog.input_is_srgb.as_ref(), i32::from(req.input_is_srgb));
+        gl.uniform_2_f32(Some(&prog.output_res), req.output_size.0, req.output_size.1);
+        let bg = req.background_color;
+        gl.uniform_3_f32(Some(&prog.background_color), bg[0], bg[1], bg[2]);
+        gl.uniform_1_f32(Some(&prog.horizontal_stretch), req.horizontal_stretch);
+        gl.uniform_1_f32(Some(&prog.vibrance), req.vibrance);
+        gl.uniform_1_i32(Some(&prog.scaler_filter), req.scaler_filter as i32);
+        let bc = req.border_crop;
+        gl.uniform_4_f32(Some(&prog.border_crop), bc[0], bc[1], bc[2], bc[3]);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-        RenderedArea::fit(resolution, output_size, horizontal_stretch)
+        RenderedArea::fit(req.resolution, req.output_size, req.horizontal_stretch)
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_cathode_pass(
         &self,
         gl: &glow::Context,
-        input_texture: glow::Texture,
-        output_size: (f32, f32),
-        resolution: (u32, u32),
-        horizontal_stretch: f32,
-        time: f32,
+        target: &CathodePassTarget,
         cp: &CathodeInterferenceShaderParams,
-        target_fbo: Option<glow::Framebuffer>,
-        scissor_enabled: bool,
     ) {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-        gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-        gl.bind_vertex_array(Some(self.vertex_array));
-        gl.use_program(Some(self.cathode_prog));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, target.target_fbo);
+        gl.viewport(
+            0,
+            0,
+            target.output_size.0 as i32,
+            target.output_size.1 as i32,
+        );
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.use_program(Some(self.programs.cathode.prog));
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(input_texture));
-
-        gl.uniform_2_f32(
-            Some(&self.cathode_output_res_loc),
-            output_size.0,
-            output_size.1,
-        );
-        gl.uniform_2_f32(
-            Some(&self.cathode_source_size_loc),
-            resolution.0 as f32,
-            resolution.1 as f32,
-        );
-        gl.uniform_1_f32(
-            Some(&self.cathode_horizontal_stretch_loc),
-            horizontal_stretch,
-        );
-        gl.uniform_1_f32(Some(&self.cathode_time_loc), time);
-        gl.uniform_1_f32(Some(&self.cathode_intensity_loc), cp.intensity);
-        gl.uniform_1_f32(Some(&self.cathode_frequency_loc), cp.frequency);
-        gl.uniform_1_f32(Some(&self.cathode_randomization_loc), cp.randomization);
-        gl.uniform_1_f32(
-            Some(&self.cathode_electricity_glow_loc),
-            cp.electricity_glow,
-        );
-        gl.uniform_1_f32(Some(&self.cathode_flicker_depth_loc), cp.flicker_depth);
-        gl.uniform_1_f32(Some(&self.cathode_interference_loc), cp.interference);
-        gl.uniform_1_f32(
-            Some(&self.cathode_lightbulb_effect_loc),
-            cp.lightbulb_effect,
-        );
-        gl.uniform_4_f32(
-            Some(&self.cathode_border_crop_loc),
-            cp.border_crop[0],
-            cp.border_crop[1],
-            cp.border_crop[2],
-            cp.border_crop[3],
-        );
-
-        if scissor_enabled {
+        gl.bind_texture(glow::TEXTURE_2D, Some(target.input_texture));
+        self.programs.cathode.apply_uniforms(gl, target, cp);
+        if target.scissor_enabled {
             gl.enable(glow::SCISSOR_TEST);
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
@@ -3841,76 +4295,30 @@ impl CrtFilterRenderer {
         gl.use_program(None);
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_audio_reactive_pass(
         &self,
         gl: &glow::Context,
-        input_texture: glow::Texture,
-        output_size: (f32, f32),
-        resolution: (u32, u32),
-        arp: &AudioReactiveShaderParams,
-        time: f32,
-        target_fbo: Option<glow::Framebuffer>,
-        scissor_enabled: bool,
+        target: &AudioReactivePassTarget,
+        params: &AudioReactiveShaderParams,
     ) {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-        gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-        gl.bind_vertex_array(Some(self.vertex_array));
-        gl.use_program(Some(self.audio_reactive_prog));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, target.target_fbo);
+        gl.viewport(
+            0,
+            0,
+            target.output_size.0 as i32,
+            target.output_size.1 as i32,
+        );
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.use_program(Some(self.programs.audio_reactive.prog));
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(input_texture));
-
-        gl.uniform_2_f32(
-            self.ar_output_res_loc.as_ref(),
-            output_size.0,
-            output_size.1,
-        );
-        gl.uniform_2_f32(
-            self.ar_source_size_loc.as_ref(),
-            resolution.0 as f32,
-            resolution.1 as f32,
-        );
-        gl.uniform_1_f32(
-            self.ar_horizontal_stretch_loc.as_ref(),
-            arp.horizontal_stretch,
-        );
-        gl.uniform_4_f32(
-            self.ar_border_crop_loc.as_ref(),
-            arp.border_crop[0],
-            arp.border_crop[1],
-            arp.border_crop[2],
-            arp.border_crop[3],
-        );
-        gl.uniform_2_f32(self.ar_warp_loc.as_ref(), arp.warp[0], arp.warp[1]);
-        gl.uniform_1_f32(self.ar_corner_size_loc.as_ref(), arp.corner_size);
-        gl.uniform_1_i32(self.ar_filter_type_loc.as_ref(), arp.filter_type);
-        gl.uniform_1_f32(self.ar_time_loc.as_ref(), time);
-
-        gl.uniform_1_f32(self.ar_master_intensity_loc.as_ref(), arp.master_intensity);
-        gl.uniform_1_f32(self.ar_low_env_loc.as_ref(), arp.low_env);
-        gl.uniform_1_f32(self.ar_mid_env_loc.as_ref(), arp.mid_env);
-        gl.uniform_1_f32(self.ar_high_env_loc.as_ref(), arp.high_env);
-        gl.uniform_1_f32(self.ar_transient_env_loc.as_ref(), arp.transient_env);
-        gl.uniform_1_f32(self.ar_stereo_balance_loc.as_ref(), arp.stereo_balance);
-        gl.uniform_2_f32(
-            self.ar_spring_pos_loc.as_ref(),
-            arp.spring_pos[0],
-            arp.spring_pos[1],
-        );
-        gl.uniform_1_f32(self.ar_phase_accum_loc.as_ref(), arp.phase_accum);
-
-        gl.uniform_1_f32(self.ar_deflection_shake_loc.as_ref(), arp.deflection_shake);
-        gl.uniform_1_f32(self.ar_stereo_tug_loc.as_ref(), arp.stereo_tug);
-        gl.uniform_1_f32(self.ar_flyback_pump_loc.as_ref(), arp.flyback_pump);
-        gl.uniform_1_f32(
-            self.ar_rgb_deconvergence_loc.as_ref(),
-            arp.rgb_deconvergence,
-        );
-        gl.uniform_1_f32(self.ar_scanline_wave_loc.as_ref(), arp.scanline_wave);
-        gl.uniform_1_f32(self.ar_phosphor_surge_loc.as_ref(), arp.phosphor_surge);
-        gl.uniform_1_f32(self.ar_sync_tear_loc.as_ref(), arp.sync_tear);
-
-        if scissor_enabled {
+        gl.bind_texture(glow::TEXTURE_2D, Some(target.input_texture));
+        self.programs
+            .audio_reactive
+            .apply_geo_uniforms(gl, target, params);
+        self.programs
+            .audio_reactive
+            .apply_signal_uniforms(gl, params);
+        if target.scissor_enabled {
             gl.enable(glow::SCISSOR_TEST);
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
@@ -3918,95 +4326,30 @@ impl CrtFilterRenderer {
         gl.use_program(None);
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_glass_pass(
         &self,
         gl: &glow::Context,
-        input_texture: glow::Texture,
-        output_size: (f32, f32),
-        resolution: (u32, u32),
-        glass_params: &GlassShaderParams,
-        time: f32,
-        target_fbo: Option<glow::Framebuffer>,
-        scissor_enabled: bool,
+        target: &GlassPassTarget,
+        params: &GlassShaderParams,
     ) {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-        gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-        gl.bind_vertex_array(Some(self.vertex_array));
-        gl.use_program(Some(self.crt_glass_prog));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, target.target_fbo);
+        gl.viewport(
+            0,
+            0,
+            target.output_size.0 as i32,
+            target.output_size.1 as i32,
+        );
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
+        gl.use_program(Some(self.programs.crt_glass.prog));
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(input_texture));
-
-        gl.uniform_2_f32(
-            self.glass_output_res_loc.as_ref(),
-            output_size.0,
-            output_size.1,
-        );
-        gl.uniform_2_f32(
-            self.glass_source_size_loc.as_ref(),
-            resolution.0 as f32,
-            resolution.1 as f32,
-        );
-        gl.uniform_1_f32(
-            self.glass_horizontal_stretch_loc.as_ref(),
-            glass_params.horizontal_stretch,
-        );
-        gl.uniform_4_f32(
-            self.glass_border_crop_loc.as_ref(),
-            glass_params.border_crop[0],
-            glass_params.border_crop[1],
-            glass_params.border_crop[2],
-            glass_params.border_crop[3],
-        );
-        gl.uniform_2_f32(
-            self.glass_warp_loc.as_ref(),
-            glass_params.warp[0],
-            glass_params.warp[1],
-        );
-        gl.uniform_1_f32(
-            self.glass_corner_size_loc.as_ref(),
-            glass_params.corner_size,
-        );
-        gl.uniform_1_i32(
-            self.glass_filter_type_loc.as_ref(),
-            glass_params.filter_type,
-        );
-        gl.uniform_1_f32(self.glass_intensity_loc.as_ref(), glass_params.intensity);
-        gl.uniform_1_f32(self.glass_glossiness_loc.as_ref(), glass_params.glossiness);
+        gl.bind_texture(glow::TEXTURE_2D, Some(target.input_texture));
         gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.silhouette_texture));
-
-        gl.uniform_1_f32(self.glass_time_loc.as_ref(), time);
-        gl.uniform_1_i32(
-            self.glass_ceiling_light_enabled_loc.as_ref(),
-            if glass_params.ceiling_light_enabled {
-                1
-            } else {
-                0
-            },
+        gl.bind_texture(
+            glow::TEXTURE_2D,
+            Some(self.programs.crt_glass.silhouette_texture),
         );
-        gl.uniform_1_i32(
-            self.glass_photographer_enabled_loc.as_ref(),
-            if glass_params.photographer_enabled {
-                1
-            } else {
-                0
-            },
-        );
-        gl.uniform_1_f32(
-            self.glass_photographer_intensity_loc.as_ref(),
-            glass_params.photographer_intensity,
-        );
-        gl.uniform_1_i32(
-            self.glass_flash_enabled_loc.as_ref(),
-            if glass_params.flash_enabled { 1 } else { 0 },
-        );
-        gl.uniform_1_f32(
-            self.glass_flash_intensity_loc.as_ref(),
-            glass_params.flash_intensity,
-        );
-
-        if scissor_enabled {
+        self.programs.crt_glass.apply_uniforms(gl, target, params);
+        if target.scissor_enabled {
             gl.enable(glow::SCISSOR_TEST);
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
@@ -4017,88 +4360,87 @@ impl CrtFilterRenderer {
         gl.use_program(None);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn flush_overlay_batch_gl(
-        &self,
-        gl: &glow::Context,
-        painter: &egui_glow::Painter,
-        output_size: (f32, f32),
-        widget_rect: egui::Rect,
-        shadow_mask: f32,
-        scanline_strength: f32,
-        brightboost: f32,
-    ) {
-        if self.overlay_draws_scratch.is_empty() {
-            return;
-        }
-
+    unsafe fn setup_overlay_batch_state(&self, gl: &glow::Context, spec: &OverlayBatchDrawSpec) {
+        let ov = &self.programs.overlay;
         gl.enable(glow::BLEND);
         gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
         gl.enable(glow::SCISSOR_TEST);
-
-        gl.use_program(Some(self.popup_prog));
-
+        gl.use_program(Some(ov.prog));
         gl.uniform_2_f32(
-            self.popup_screen_size_loc.as_ref(),
-            widget_rect.width(),
-            widget_rect.height(),
+            ov.screen_size.as_ref(),
+            spec.widget_rect.width(),
+            spec.widget_rect.height(),
         );
         gl.uniform_2_f32(
-            self.popup_offset_loc.as_ref(),
-            widget_rect.min.x,
-            widget_rect.min.y,
+            ov.offset.as_ref(),
+            spec.widget_rect.min.x,
+            spec.widget_rect.min.y,
         );
-        gl.uniform_1_i32(self.popup_sampler_loc.as_ref(), 0);
-
-        gl.uniform_1_f32(self.popup_shadow_mask_loc.as_ref(), shadow_mask);
-        gl.uniform_1_f32(self.popup_scanline_strength_loc.as_ref(), scanline_strength);
-        let scanline_freq = (output_size.1 / 240.0).max(2.0);
-        gl.uniform_1_f32(self.popup_scanline_freq_loc.as_ref(), scanline_freq);
-        gl.uniform_1_f32(self.popup_brightboost_loc.as_ref(), brightboost);
-
-        gl.bind_vertex_array(Some(self.popup_vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.popup_vbo));
+        gl.uniform_1_i32(ov.sampler.as_ref(), 0);
+        gl.uniform_1_f32(ov.shadow_mask.as_ref(), spec.appearance.shadow_mask);
+        gl.uniform_1_f32(
+            ov.scanline_strength.as_ref(),
+            spec.appearance.scanline_strength,
+        );
+        let scanline_freq = (spec.output_size.1 / 240.0).max(2.0);
+        gl.uniform_1_f32(ov.scanline_freq.as_ref(), scanline_freq);
+        gl.uniform_1_f32(ov.brightboost.as_ref(), spec.appearance.brightboost);
+        gl.bind_vertex_array(Some(ov.vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(ov.vbo));
         gl.buffer_data_u8_slice(
             glow::ARRAY_BUFFER,
-            bytemuck::cast_slice(&self.overlay_vertices_scratch),
+            bytemuck::cast_slice(&self.overlay_batch.vertices),
             glow::STREAM_DRAW,
         );
         gl.buffer_data_u8_slice(
             glow::ELEMENT_ARRAY_BUFFER,
-            bytemuck::cast_slice(&self.overlay_indices_scratch),
+            bytemuck::cast_slice(&self.overlay_batch.indices),
             glow::STREAM_DRAW,
         );
+    }
 
-        gl.active_texture(glow::TEXTURE0);
-        let mut last_tex_id: Option<egui::TextureId> = None;
-        let mut last_scissor: Option<[i32; 4]> = None;
-
-        for cmd in &self.overlay_draws_scratch {
-            let Some(texture) = painter.texture(cmd.texture_id) else {
-                continue;
-            };
-            if last_scissor != Some(cmd.scissor) {
-                gl.scissor(
-                    cmd.scissor[0],
-                    cmd.scissor[1],
-                    cmd.scissor[2],
-                    cmd.scissor[3],
-                );
-                last_scissor = Some(cmd.scissor);
-            }
-            if last_tex_id != Some(cmd.texture_id) {
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                last_tex_id = Some(cmd.texture_id);
-            }
-            gl.draw_elements(
-                glow::TRIANGLES,
-                cmd.index_count,
-                glow::UNSIGNED_INT,
-                (cmd.first_index * std::mem::size_of::<u32>()) as i32,
-            );
+    unsafe fn draw_overlay_cmd(
+        gl: &glow::Context,
+        painter: &egui_glow::Painter,
+        cmd: OverlayDrawCmd,
+        last_state: &mut (Option<egui::TextureId>, Option<[i32; 4]>),
+    ) {
+        let Some(texture) = painter.texture(cmd.texture_id) else {
+            return;
+        };
+        if last_state.1 != Some(cmd.scissor) {
+            let s = cmd.scissor;
+            gl.scissor(s[0], s[1], s[2], s[3]);
+            last_state.1 = Some(cmd.scissor);
         }
+        if last_state.0 != Some(cmd.texture_id) {
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            last_state.0 = Some(cmd.texture_id);
+        }
+        gl.draw_elements(
+            glow::TRIANGLES,
+            cmd.index_count,
+            glow::UNSIGNED_INT,
+            (cmd.first_index * std::mem::size_of::<u32>()) as i32,
+        );
+    }
 
-        // Unbind VAO BEFORE unbinding buffers so `popup_vao` retains its `ELEMENT_ARRAY_BUFFER`.
+    unsafe fn flush_overlay_batch_gl(
+        &self,
+        gl: &glow::Context,
+        painter: &egui_glow::Painter,
+        spec: &OverlayBatchDrawSpec,
+    ) {
+        if self.overlay_batch.draws.is_empty() {
+            return;
+        }
+        self.setup_overlay_batch_state(gl, spec);
+        gl.active_texture(glow::TEXTURE0);
+        let mut last_state = (None, None);
+        for &cmd in &self.overlay_batch.draws {
+            Self::draw_overlay_cmd(gl, painter, cmd, &mut last_state);
+        }
+        // Unbind VAO BEFORE unbinding buffers so `overlay.vao` retains its `ELEMENT_ARRAY_BUFFER`.
         gl.bind_vertex_array(None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
         gl.bind_texture(glow::TEXTURE_2D, None);
@@ -4107,200 +4449,22 @@ impl CrtFilterRenderer {
         gl.disable(glow::BLEND);
     }
 
-    #[allow(dead_code)]
-    pub fn draw_popup_primitives(
-        &mut self,
-        gl: &glow::Context,
-        painter: &egui_glow::Painter,
-        output_size: (f32, f32),
-        widget_rect: egui::Rect,
-        shadow_mask: f32,
-        scanline_strength: f32,
-        brightboost: f32,
-    ) {
-        if self.popup_primitives.is_empty()
-            || widget_rect.width() <= 0.0
-            || widget_rect.height() <= 0.0
-        {
-            return;
-        }
-        unsafe {
-            let scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
-            let mut caller_scissor = [0i32; 4];
-            if scissor_enabled {
-                gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut caller_scissor);
-            }
-            let blend_enabled = gl.is_enabled(glow::BLEND);
-            assemble_overlay_batch(
-                &[&self.popup_primitives],
-                widget_rect,
-                output_size,
-                if scissor_enabled {
-                    Some(caller_scissor)
-                } else {
-                    None
-                },
-                &mut self.overlay_vertices_scratch,
-                &mut self.overlay_indices_scratch,
-                &mut self.overlay_draws_scratch,
-            );
-            self.flush_overlay_batch_gl(
-                gl,
-                painter,
-                output_size,
-                widget_rect,
-                shadow_mask,
-                scanline_strength,
-                brightboost,
-            );
-            if scissor_enabled {
-                gl.scissor(
-                    caller_scissor[0],
-                    caller_scissor[1],
-                    caller_scissor[2],
-                    caller_scissor[3],
-                );
-                gl.enable(glow::SCISSOR_TEST);
-            }
-            if blend_enabled {
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE_MINUS_DST_ALPHA,
-                    glow::ONE,
-                );
-                gl.enable(glow::BLEND);
-            }
-        }
-    }
-
-    /// Draw tessellated egui primitives into the current framebuffer with the
-    /// simulated shadow mask / scanlines, so they look part of the CRT image.
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn draw_overlay_primitives(
-        &mut self,
-        gl: &glow::Context,
-        painter: &egui_glow::Painter,
-        primitives: &[egui::ClippedPrimitive],
-        output_size: (f32, f32),
-        widget_rect: egui::Rect,
-        shadow_mask: f32,
-        scanline_strength: f32,
-        brightboost: f32,
-    ) {
-        if primitives.is_empty() || widget_rect.width() <= 0.0 || widget_rect.height() <= 0.0 {
-            return;
-        }
-        unsafe {
-            let scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
-            let mut caller_scissor = [0i32; 4];
-            if scissor_enabled {
-                gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut caller_scissor);
-            }
-            let blend_enabled = gl.is_enabled(glow::BLEND);
-            assemble_overlay_batch(
-                &[primitives],
-                widget_rect,
-                output_size,
-                if scissor_enabled {
-                    Some(caller_scissor)
-                } else {
-                    None
-                },
-                &mut self.overlay_vertices_scratch,
-                &mut self.overlay_indices_scratch,
-                &mut self.overlay_draws_scratch,
-            );
-            self.flush_overlay_batch_gl(
-                gl,
-                painter,
-                output_size,
-                widget_rect,
-                shadow_mask,
-                scanline_strength,
-                brightboost,
-            );
-            if scissor_enabled {
-                gl.scissor(
-                    caller_scissor[0],
-                    caller_scissor[1],
-                    caller_scissor[2],
-                    caller_scissor[3],
-                );
-                gl.enable(glow::SCISSOR_TEST);
-            }
-            if blend_enabled {
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE_MINUS_DST_ALPHA,
-                    glow::ONE,
-                );
-                gl.enable(glow::BLEND);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_software_mouse_internal(
-        &self,
-        gl: &glow::Context,
-        cursor_pos: (f32, f32),
-        output_size: (f32, f32),
-        shadow_mask: f32,
-        scanline_strength: f32,
-        brightboost: f32,
-        ppp: f32,
-        clip_rect: Option<[i32; 4]>,
-    ) {
-        if let Some([cx, cy, cw, ch]) = clip_rect {
+    unsafe fn draw_software_mouse_internal(&self, gl: &glow::Context, spec: &SoftwareMouseSpec) {
+        if let Some([cx, cy, cw, ch]) = spec.clip_rect {
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(cx, cy, cw, ch);
         } else {
             gl.disable(glow::SCISSOR_TEST);
         }
-
         gl.enable(glow::BLEND);
         gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-
-        gl.use_program(Some(self.retro_mouse_prog));
-
-        let scale = (1.5 * ppp).round().max(1.0);
-        let cursor_w = RETRO_CURSOR_WIDTH as f32 * scale;
-        let cursor_h = RETRO_CURSOR_HEIGHT as f32 * scale;
-
-        gl.uniform_2_f32(
-            self.retro_mouse_screen_size_loc.as_ref(),
-            output_size.0,
-            output_size.1,
-        );
-        gl.uniform_2_f32(
-            self.retro_mouse_cursor_pos_loc.as_ref(),
-            cursor_pos.0,
-            cursor_pos.1,
-        );
-        gl.uniform_2_f32(
-            self.retro_mouse_cursor_size_loc.as_ref(),
-            cursor_w,
-            cursor_h,
-        );
-        gl.uniform_1_i32(self.retro_mouse_sampler_loc.as_ref(), 0);
-
-        gl.uniform_1_f32(self.retro_mouse_shadow_mask_loc.as_ref(), shadow_mask);
-        gl.uniform_1_f32(
-            self.retro_mouse_scanline_strength_loc.as_ref(),
-            scanline_strength,
-        );
-        let scanline_freq = (output_size.1 / 240.0).max(2.0);
-        gl.uniform_1_f32(self.retro_mouse_scanline_freq_loc.as_ref(), scanline_freq);
-        gl.uniform_1_f32(self.retro_mouse_brightboost_loc.as_ref(), brightboost);
-
+        let mouse = &self.programs.retro_mouse;
+        gl.use_program(Some(mouse.prog));
+        mouse.apply_uniforms(gl, spec);
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.retro_mouse_texture));
-
-        gl.bind_vertex_array(Some(self.vertex_array));
+        gl.bind_texture(glow::TEXTURE_2D, Some(mouse.texture));
+        gl.bind_vertex_array(Some(self.buffers.vertex_array));
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
         gl.bind_vertex_array(None);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.use_program(None);
@@ -4308,73 +4472,56 @@ impl CrtFilterRenderer {
         gl.disable(glow::BLEND);
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn draw_software_mouse(
+    unsafe fn bind_mipmapped_video_texture(
         &self,
         gl: &glow::Context,
-        cursor_pos: (f32, f32),
-        output_size: (f32, f32),
-        shadow_mask: f32,
-        scanline_strength: f32,
-        brightboost: f32,
-        ppp: f32,
-        clip_rect: Option<[i32; 4]>,
+        unit: u32,
+        fallback_res: (u32, u32),
     ) {
-        unsafe {
-            let scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
-            let mut caller_scissor = [0i32; 4];
-            if scissor_enabled {
-                gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut caller_scissor);
-            }
-            let blend_enabled = gl.is_enabled(glow::BLEND);
-            self.draw_software_mouse_internal(
-                gl,
-                cursor_pos,
-                output_size,
-                shadow_mask,
-                scanline_strength,
-                brightboost,
-                ppp,
-                clip_rect,
-            );
-            if scissor_enabled {
-                if clip_rect.is_some() {
-                    gl.scissor(
-                        caller_scissor[0],
-                        caller_scissor[1],
-                        caller_scissor[2],
-                        caller_scissor[3],
-                    );
-                }
-                gl.enable(glow::SCISSOR_TEST);
-            }
-            if blend_enabled {
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE_MINUS_DST_ALPHA,
-                    glow::ONE,
-                );
-                gl.enable(glow::BLEND);
-            }
+        gl.active_texture(unit);
+        let video_tex = self
+            .last_video_texture
+            .unwrap_or(self.buffers.pass_textures[PASS_INPUT]);
+        let video_res = if self.last_video_texture_res.0 > 0 {
+            self.last_video_texture_res
+        } else {
+            fallback_res
+        };
+        gl.bind_texture(glow::TEXTURE_2D, Some(video_tex));
+        let mut tracking = self.mipmap_tracking.get();
+        let input = MipmapCheckInput {
+            texture: video_tex,
+            source_frame_id: self.current_source_frame_id,
+            res: video_res,
+        };
+        if check_and_record_mipmap(&mut tracking, input) {
+            gl.generate_mipmap(glow::TEXTURE_2D);
         }
+        self.mipmap_tracking.set(tracking);
+        let min_f = glow::LINEAR_MIPMAP_LINEAR as i32;
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_f);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_retro_frame(
-        &self,
-        gl: &glow::Context,
-        resolution: (u32, u32),
-        output_size: (f32, f32),
-        horizontal_stretch: f32,
-        border_crop: [f32; 4],
-        warp: [f32; 2],
-        corner_size: f32,
-        filter_type: i32,
-        time: f32,
-        ambient_glow: f32,
-        dark_mode: bool,
-    ) {
+    unsafe fn restore_video_texture_filter(&self, gl: &glow::Context) {
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            self.last_video_tex_base_filter,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            self.last_video_tex_base_filter,
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+    }
+
+    pub fn draw_retro_frame(&self, gl: &glow::Context, req: &RetroFrameRequest) {
         unsafe {
             let blend_enabled = gl.is_enabled(glow::BLEND);
             gl.enable(glow::BLEND);
@@ -4384,258 +4531,50 @@ impl CrtFilterRenderer {
                 glow::ZERO,
                 glow::ONE,
             );
-
-            gl.bind_vertex_array(Some(self.vertex_array));
-            gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-
-            gl.use_program(Some(self.retro_frame_prog));
-
+            gl.bind_vertex_array(Some(self.buffers.vertex_array));
+            gl.viewport(0, 0, req.output_size.0 as i32, req.output_size.1 as i32);
+            gl.use_program(Some(self.programs.retro_frame.prog));
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.bezel_texture));
-
-            gl.active_texture(glow::TEXTURE1);
-            let video_tex = self
-                .last_video_texture
-                .unwrap_or(self.pass_textures[PASS_INPUT]);
-            let video_res = if self.last_video_texture_res.0 > 0 {
-                self.last_video_texture_res
-            } else {
-                resolution
-            };
-            gl.bind_texture(glow::TEXTURE_2D, Some(video_tex));
-            let mut last_mipmapped = self.last_mipmapped_frame.get();
-            let mut generated_this_paint = self.mipmap_generated_this_paint.get();
-            if check_and_record_mipmap(
-                &mut last_mipmapped,
-                &mut generated_this_paint,
-                video_tex,
-                self.current_source_frame_id,
-                video_res,
-            ) {
-                gl.generate_mipmap(glow::TEXTURE_2D);
-            }
-            self.last_mipmapped_frame.set(last_mipmapped);
-            self.mipmap_generated_this_paint.set(generated_this_paint);
-            gl.tex_parameter_i32(
+            gl.bind_texture(
                 glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR_MIPMAP_LINEAR as i32,
+                Some(self.programs.retro_frame.bezel_texture),
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-
-            gl.uniform_2_f32(
-                self.retro_output_res_loc.as_ref(),
-                output_size.0,
-                output_size.1,
-            );
-            gl.uniform_2_f32(
-                self.retro_source_size_loc.as_ref(),
-                resolution.0 as f32,
-                resolution.1 as f32,
-            );
-            gl.uniform_1_f32(
-                self.retro_horizontal_stretch_loc.as_ref(),
-                horizontal_stretch,
-            );
-            gl.uniform_4_f32(
-                self.retro_border_crop_loc.as_ref(),
-                border_crop[0],
-                border_crop[1],
-                border_crop[2],
-                border_crop[3],
-            );
-            gl.uniform_2_f32(self.retro_warp_loc.as_ref(), warp[0], warp[1]);
-            gl.uniform_1_f32(self.retro_corner_size_loc.as_ref(), corner_size);
-            gl.uniform_1_i32(self.retro_filter_type_loc.as_ref(), filter_type);
-            gl.uniform_1_f32(self.retro_time_loc.as_ref(), time);
-            gl.uniform_1_f32(self.retro_ambient_glow_loc.as_ref(), ambient_glow);
-            gl.uniform_1_i32(
-                self.retro_dark_mode_loc.as_ref(),
-                if dark_mode { 1 } else { 0 },
-            );
-
+            self.bind_mipmapped_video_texture(gl, glow::TEXTURE1, req.resolution);
+            self.programs.retro_frame.apply_uniforms(gl, req);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                self.last_video_tex_base_filter,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                self.last_video_tex_base_filter,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            self.restore_video_texture_filter(gl);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.use_program(None);
-
-            if blend_enabled {
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE_MINUS_DST_ALPHA,
-                    glow::ONE,
-                );
-            } else {
-                gl.disable(glow::BLEND);
-            }
-
+            restore_egui_blend_state(gl, blend_enabled);
             gl.bind_vertex_array(None);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_night_mode_glow(
-        &self,
-        gl: &glow::Context,
-        resolution: (u32, u32),
-        output_size: (f32, f32),
-        horizontal_stretch: f32,
-        border_crop: [f32; 4],
-        warp: [f32; 2],
-        corner_size: f32,
-        filter_type: i32,
-        glow_intensity: f32,
-    ) {
-        if glow_intensity <= 0.001 {
+    pub fn draw_night_mode_glow(&self, gl: &glow::Context, req: &NightGlowRequest) {
+        if req.glow_intensity <= 0.001 {
             return;
         }
         unsafe {
             let blend_enabled = gl.is_enabled(glow::BLEND);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE);
-
-            gl.bind_vertex_array(Some(self.vertex_array));
-            gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-
-            gl.use_program(Some(self.night_glow_prog));
-
-            gl.active_texture(glow::TEXTURE0);
-            let video_tex = self
-                .last_video_texture
-                .unwrap_or(self.pass_textures[PASS_INPUT]);
-            let video_res = if self.last_video_texture_res.0 > 0 {
-                self.last_video_texture_res
-            } else {
-                resolution
-            };
-            gl.bind_texture(glow::TEXTURE_2D, Some(video_tex));
-            let mut last_mipmapped = self.last_mipmapped_frame.get();
-            let mut generated_this_paint = self.mipmap_generated_this_paint.get();
-            if check_and_record_mipmap(
-                &mut last_mipmapped,
-                &mut generated_this_paint,
-                video_tex,
-                self.current_source_frame_id,
-                video_res,
-            ) {
-                gl.generate_mipmap(glow::TEXTURE_2D);
-            }
-            self.last_mipmapped_frame.set(last_mipmapped);
-            self.mipmap_generated_this_paint.set(generated_this_paint);
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR_MIPMAP_LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-
-            gl.uniform_2_f32(
-                self.night_glow_output_res_loc.as_ref(),
-                output_size.0,
-                output_size.1,
-            );
-            gl.uniform_2_f32(
-                self.night_glow_source_size_loc.as_ref(),
-                resolution.0 as f32,
-                resolution.1 as f32,
-            );
-            gl.uniform_1_f32(
-                self.night_glow_horizontal_stretch_loc.as_ref(),
-                horizontal_stretch,
-            );
-            gl.uniform_4_f32(
-                self.night_glow_border_crop_loc.as_ref(),
-                border_crop[0],
-                border_crop[1],
-                border_crop[2],
-                border_crop[3],
-            );
-            gl.uniform_2_f32(self.night_glow_warp_loc.as_ref(), warp[0], warp[1]);
-            gl.uniform_1_f32(self.night_glow_corner_size_loc.as_ref(), corner_size);
-            gl.uniform_1_i32(self.night_glow_filter_type_loc.as_ref(), filter_type);
-            gl.uniform_1_f32(self.night_glow_intensity_loc.as_ref(), glow_intensity);
-
+            gl.bind_vertex_array(Some(self.buffers.vertex_array));
+            gl.viewport(0, 0, req.output_size.0 as i32, req.output_size.1 as i32);
+            gl.use_program(Some(self.programs.night_glow.prog));
+            self.bind_mipmapped_video_texture(gl, glow::TEXTURE0, req.resolution);
+            self.programs.night_glow.apply_uniforms(gl, req);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                self.last_video_tex_base_filter,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                self.last_video_tex_base_filter,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            self.restore_video_texture_filter(gl);
             gl.use_program(None);
-
-            if blend_enabled {
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE_MINUS_DST_ALPHA,
-                    glow::ONE,
-                );
-            } else {
-                gl.disable(glow::BLEND);
-            }
-
+            restore_egui_blend_state(gl, blend_enabled);
             gl.bind_vertex_array(None);
         }
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
-            gl.delete_program(self.passthrough_prog);
-            gl.delete_program(self.retro_frame_prog);
-            gl.delete_texture(self.bezel_texture);
-            gl.delete_texture(self.silhouette_texture);
-            gl.delete_program(self.pixelate_prog);
-            gl.delete_program(self.median_prog);
-            gl.delete_program(self.deinterlace_prog);
-            gl.delete_program(self.final_prog);
-            gl.delete_program(self.yuv_planar_prog);
-            gl.delete_program(self.yuyv_packed_prog);
-            gl.delete_program(self.cathode_prog);
-            gl.delete_program(self.audio_reactive_prog);
-            gl.delete_program(self.crt_glass_prog);
-            gl.delete_program(self.night_glow_prog);
-            gl.delete_program(self.popup_prog);
-            gl.delete_program(self.blit_prog);
-            gl.delete_program(self.retro_mouse_prog);
-            gl.delete_program(self.linearize_prog);
-            gl.delete_texture(self.retro_mouse_texture);
-            gl.delete_vertex_array(self.popup_vao);
-            gl.delete_buffer(self.popup_vbo);
-            gl.delete_buffer(self.popup_ebo);
-            for fbo in self.post_fbos {
-                gl.delete_framebuffer(fbo);
-            }
-            for tex in self.post_textures {
-                gl.delete_texture(tex);
-            }
+            self.programs.destroy(gl);
             self.anime4k_small.destroy(gl);
             self.anime4k_medium.destroy(gl);
             self.anime4k_large.destroy(gl);
@@ -4643,164 +4582,85 @@ impl CrtFilterRenderer {
             self.framegen.destroy(gl);
             self.halo.destroy(gl);
             self.beam.destroy(gl);
-            gl.delete_vertex_array(self.vertex_array);
-            gl.delete_buffer(self.vbo);
-            for fbo in self.fbos {
-                gl.delete_framebuffer(fbo);
-            }
-            for texture in self.pass_textures {
-                gl.delete_texture(texture);
-            }
-            for texture in self.yuv_planes {
-                gl.delete_texture(texture);
-            }
-            for pbo in self.pbos {
-                gl.delete_buffer(pbo);
-            }
             if let Some(pending) = &self.ocr_pending_readback {
                 gl.delete_sync(pending.fence);
             }
-            gl.delete_framebuffer(self.ocr_fbo);
-            gl.delete_texture(self.ocr_texture);
-            gl.delete_buffer(self.ocr_pbo);
+            self.buffers.destroy(gl);
         }
     }
 
-    fn setup_framebuffers(
-        &mut self,
+    unsafe fn configure_pass_target(
+        &self,
         gl: &glow::Context,
-        width: u32,
-        height: u32,
-        target_width: u32,
-        target_height: u32,
-        scaler_filter: u8,
+        pass_idx: usize,
+        dims: TexDims,
+        filter_mode: i32,
     ) {
-        let scaler = ScalerFilter::from_u8(scaler_filter);
-        let is_anime4k = matches!(
-            scaler,
-            ScalerFilter::Anime4kSmall | ScalerFilter::Anime4kMedium | ScalerFilter::Anime4kLarge
+        let tex = self.buffers.pass_textures[pass_idx];
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            intermediate_texture_internal_format(pass_idx) as i32,
+            dims.width as i32,
+            dims.height as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            None,
         );
-
-        let (effective_width, effective_height) = if is_anime4k {
-            match scaler {
-                ScalerFilter::Anime4kSmall => {
-                    self.anime4k_small
-                        .get_upscaled_size(width, height, target_width, target_height)
-                }
-                ScalerFilter::Anime4kMedium => self.anime4k_medium.get_upscaled_size(
-                    width,
-                    height,
-                    target_width,
-                    target_height,
-                ),
-                ScalerFilter::Anime4kLarge => {
-                    self.anime4k_large
-                        .get_upscaled_size(width, height, target_width, target_height)
-                }
-                _ => unreachable!(),
-            }
-        } else if scaler == ScalerFilter::Fsr1 {
-            self.fsr1
-                .get_upscaled_size(width, height, target_width, target_height)
+        let pass_filter = if pass_idx == PASS_PIXELATE {
+            glow::NEAREST
         } else {
-            (width, height)
+            filter_mode as u32
         };
+        configure_tex_2d_sampling(gl, pass_filter);
+        bind_fbo_color_texture(gl, self.buffers.fbos[pass_idx], tex);
+    }
 
-        let filter_mode = if scaler_filter == crate::video::types::ScalerFilter::Point as u8 {
-            glow::NEAREST as i32
-        } else {
-            glow::LINEAR as i32
-        };
-
+    fn setup_framebuffers(&mut self, gl: &glow::Context, spec: FramebufferSetupSpec) {
+        let scaler = ScalerFilter::from_u8(spec.scaler_filter);
+        let effective = self.compute_effective_res(scaler, spec.source, spec.target);
+        let filter_mode = scaler_base_filter(spec.scaler_filter);
         unsafe {
-            for i in 0..self.pass_textures.len() {
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.pass_textures[i]));
-                let (w, h) = pass_texture_dimensions(
+            for i in 0..self.buffers.pass_textures.len() {
+                let dims = TexDims::from(pass_texture_dimensions(
                     i,
-                    (width, height),
-                    (effective_width, effective_height),
-                );
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    intermediate_texture_internal_format(i) as i32,
-                    w as i32,
-                    h as i32,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    None,
-                );
-                let pass_filter_mode = if i == PASS_PIXELATE {
-                    glow::NEAREST as i32
-                } else {
-                    filter_mode
-                };
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, pass_filter_mode);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, pass_filter_mode);
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_S,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_T,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[i]));
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    Some(self.pass_textures[i]),
-                    0,
-                );
+                    spec.source.as_tuple(),
+                    effective,
+                ));
+                self.configure_pass_target(gl, i, dims, filter_mode);
             }
-            for texture in self.yuv_planes {
+            for texture in self.buffers.yuv_planes {
                 gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter_mode);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter_mode);
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_S,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_T,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
+                configure_tex_2d_sampling(gl, filter_mode as u32);
             }
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            self.history_ring.reset();
-            self.last_frame_captured_at = -1;
-            self.last_input_tex = None;
-            self.last_input_slot = None;
-            self.last_source_kind = None;
-            self.last_fallback_tex = None;
-            self.last_mipmapped_frame.set(None);
+            self.cache.reset_history_and_input();
+            self.cache.last_source_kind = None;
+            self.clear_mipmap_cache();
             self.last_pixelate_key = None;
         }
     }
 }
 
 #[cfg(test)]
-#[path = "../../../tests/support/software_gl.rs"]
-mod software_gl;
+use crate::software_gl;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn make_test_gl_arc(egl: &software_gl::SoftwareGl) -> Arc<glow::Context> {
+        Arc::from(egl.context())
+    }
+
     #[test]
     #[ignore = "opt-in Mesa software EGL readback; set LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless"]
     fn clean_ocr_capture_matches_crt_display_geometry() {
         let egl = software_gl::SoftwareGl::new(1280, 801);
-        // egui_glow's painter API takes Arc even for a single-threaded context.
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         println!("GL renderer: {}", unsafe {
             gl.get_parameter_string(glow::RENDERER)
         });
@@ -4812,7 +4672,7 @@ mod tests {
             let marker_x = source_width * 9 / 10;
             let marker_y = source_height * 4 / 5;
             let mut pixels = vec![0u8; (source_width * source_height * 4) as usize];
-            for pixel in pixels.chunks_exact_mut(4) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
             // A colored marker near the edge exposes the old 5-6px curvature error.
@@ -4839,7 +4699,7 @@ mod tests {
             let cathode = CathodeInterferenceShaderParams::default();
             fn marker(pixels: &[u8], width: u32, height: u32) -> (f64, f64) {
                 let mut sum = (0.0, 0.0, 0.0);
-                for (i, p) in pixels.chunks_exact(4).enumerate() {
+                for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
                     if p[0] as i32 > p[1] as i32 * 2 + 16 && p[0] as i32 > p[2] as i32 * 2 + 16 {
                         let weight = p[0] as f64;
                         sum.0 += ((i as u32 % width) as f64 + 0.5) * weight;
@@ -4903,28 +4763,32 @@ mod tests {
                 let area = renderer.paint(
                     &gl,
                     &painter,
-                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(output.0, output.1)),
                     Some(&frame),
-                    None,
-                    (source_width, source_height),
-                    output,
-                    &params,
-                    &halo_params,
-                    &beam_params,
-                    &cathode,
-                    None,
-                    None,
-                    0.0,
-                    pixelate,
-                    lottes,
-                    halo,
-                    beam,
-                    None,
-                    0.0,
-                    0.0,
-                    None,
-                    None,
-                    false,
+                    &PaintFrameRequest {
+                        widget_rect: egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(output.0, output.1),
+                        ),
+                        fallback_texture: None,
+                        resolution: (source_width, source_height),
+                        output_size: output,
+                        params: params.clone(),
+                        halo_params: halo_params.clone(),
+                        beam_params: beam_params.clone(),
+                        cathode_params: cathode.clone(),
+                        audio_reactive_params: None,
+                        glass_params: None,
+                        time: 0.0,
+                        flags: PaintPipelineFlags {
+                            run_pixelate: pixelate,
+                            run_lottes: lottes,
+                            run_halo: halo,
+                            run_beam: beam,
+                            skip_popup: false,
+                        },
+                        fft: FftFilterRequest::default(),
+                        mouse: SoftwareMouseOverlay::default(),
+                    },
                 );
                 let (clean, w, h) = renderer.last_ocr_capture.take().expect("OCR capture");
                 assert_eq!(
@@ -4971,13 +4835,12 @@ mod tests {
     #[ignore = "opt-in Mesa software EGL readback; set LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless"]
     fn beam_crt_steady_state_capture_matches_subframe_average_without_disturbing_ring_buffer() {
         let egl = software_gl::SoftwareGl::new(640, 480);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         let mut painter = egui_glow::Painter::new(gl.clone(), "", None).unwrap();
         let mut renderer = CrtFilterRenderer::new(&gl);
 
         let mut pixels = vec![0u8; 640 * 480 * 4];
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p[0] = 200;
             p[1] = 200;
             p[2] = 200;
@@ -5013,96 +4876,41 @@ mod tests {
                 ..Default::default()
             };
             let capture_beam = live_beam.as_steady_state_capture();
+            let make_beam_req = |beam_p: &BeamShaderParams| PaintFrameRequest {
+                widget_rect: rect,
+                fallback_texture: None,
+                resolution: (640, 480),
+                output_size: output,
+                params: params.clone(),
+                halo_params: halo_params.clone(),
+                beam_params: beam_p.clone(),
+                cathode_params: cathode.clone(),
+                audio_reactive_params: None,
+                glass_params: None,
+                time: 0.0,
+                flags: PaintPipelineFlags {
+                    run_beam: true,
+                    ..Default::default()
+                },
+                fft: FftFilterRequest::default(),
+                mouse: SoftwareMouseOverlay::default(),
+            };
 
             // Subframe 0 (top half illuminated)
             let mut sub0_beam = live_beam.clone();
             sub0_beam.i_frame_override = Some(0);
-            let area0 = renderer.paint(
-                &gl,
-                &painter,
-                rect,
-                Some(&frame),
-                None,
-                (640, 480),
-                output,
-                &params,
-                &halo_params,
-                &sub0_beam,
-                &cathode,
-                None,
-                None,
-                0.0,
-                false,
-                false,
-                false,
-                true,
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                false,
-            );
+            let area0 = renderer.paint(&gl, &painter, Some(&frame), &make_beam_req(&sub0_beam));
             let (sub0, _, _) = read_framebuffer_pixels_raw(&gl, area0).unwrap();
 
             // Mid-sweep one-shot steady-state screenshot capture (`as_steady_state_capture`)
-            let area_cap = renderer.paint(
-                &gl,
-                &painter,
-                rect,
-                Some(&frame),
-                None,
-                (640, 480),
-                output,
-                &params,
-                &halo_params,
-                &capture_beam,
-                &cathode,
-                None,
-                None,
-                0.0,
-                false,
-                false,
-                false,
-                true,
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                false,
-            );
+            let area_cap =
+                renderer.paint(&gl, &painter, Some(&frame), &make_beam_req(&capture_beam));
             let (cap_px, _, _) = read_framebuffer_pixels_raw(&gl, area_cap).unwrap();
 
             // Subframe 1 immediately after screenshot capture (bottom half must still illuminate cleanly)
             let mut sub1_beam = live_beam.clone();
             sub1_beam.i_frame_override = Some(1);
-            let area1 = renderer.paint(
-                &gl,
-                &painter,
-                rect,
-                Some(&frame),
-                None,
-                (640, 480),
-                output,
-                &params,
-                &halo_params,
-                &sub1_beam,
-                &cathode,
-                None,
-                None,
-                0.0,
-                false,
-                false,
-                false,
-                true,
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                false,
-            );
+            let area1 = renderer.paint(&gl, &painter, Some(&frame), &make_beam_req(&sub1_beam));
             let (sub1, _, _) = read_framebuffer_pixels_raw(&gl, area1).unwrap();
             assert!(
                 sub1[bot_row_idx] > sub1[top_row_idx],
@@ -5132,7 +4940,7 @@ mod tests {
                 let mut count = 0.0f32;
                 for dy in 0..16 {
                     for dx in 0..16 {
-                        let idx = (((center_y + dy) * 640 + (312 + dx)) * 4) as usize;
+                        let idx = ((center_y + dy) * 640 + (312 + dx)) * 4;
                         let r = srgb_to_linear(buf[idx] as f32 / 255.0);
                         let g = srgb_to_linear(buf[idx + 1] as f32 / 255.0);
                         let b = srgb_to_linear(buf[idx + 2] as f32 / 255.0);
@@ -5168,13 +4976,12 @@ mod tests {
     #[ignore = "opt-in Mesa software EGL readback; set LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless"]
     fn beam_crt_sweeps_top_then_bottom_across_subframes() {
         let egl = software_gl::SoftwareGl::new(640, 480);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         let mut painter = egui_glow::Painter::new(gl.clone(), "", None).unwrap();
         let mut renderer = CrtFilterRenderer::new(&gl);
 
         let mut pixels = vec![0u8; 640 * 480 * 4];
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p[0] = 200;
             p[1] = 200;
             p[2] = 200;
@@ -5200,34 +5007,28 @@ mod tests {
         let cathode = CathodeInterferenceShaderParams::default();
         let output = (640.0, 480.0);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(output.0, output.1));
+        let beam_req = PaintFrameRequest {
+            widget_rect: rect,
+            fallback_texture: None,
+            resolution: (640, 480),
+            output_size: output,
+            params: params.clone(),
+            halo_params: halo_params.clone(),
+            beam_params: beam_params.clone(),
+            cathode_params: cathode.clone(),
+            audio_reactive_params: None,
+            glass_params: None,
+            time: 0.0,
+            flags: PaintPipelineFlags {
+                run_beam: true,
+                ..Default::default()
+            },
+            fft: FftFilterRequest::default(),
+            mouse: SoftwareMouseOverlay::default(),
+        };
 
         // Subframe 0: crtRasterPos = 0.0 -> top half illuminated
-        let area0 = renderer.paint(
-            &gl,
-            &painter,
-            rect,
-            Some(&frame),
-            None,
-            (640, 480),
-            output,
-            &params,
-            &halo_params,
-            &beam_params,
-            &cathode,
-            None,
-            None,
-            0.0,
-            false,
-            false,
-            false,
-            true,
-            None,
-            0.0,
-            0.0,
-            None,
-            None,
-            false,
-        );
+        let area0 = renderer.paint(&gl, &painter, Some(&frame), &beam_req);
         let (sub0, _, _) = read_framebuffer_pixels_raw(&gl, area0).unwrap();
         // OpenGL read_pixels y=0 is bottom, y=479 is top
         let top_row_idx = (420 * 640 + 320) * 4;
@@ -5245,32 +5046,7 @@ mod tests {
         );
 
         // Subframe 1: crtRasterPos = 0.5 -> bottom half illuminated
-        let area1 = renderer.paint(
-            &gl,
-            &painter,
-            rect,
-            Some(&frame),
-            None,
-            (640, 480),
-            output,
-            &params,
-            &halo_params,
-            &beam_params,
-            &cathode,
-            None,
-            None,
-            0.0,
-            false,
-            false,
-            false,
-            true,
-            None,
-            0.0,
-            0.0,
-            None,
-            None,
-            false,
-        );
+        let area1 = renderer.paint(&gl, &painter, Some(&frame), &beam_req);
         let (sub1, _, _) = read_framebuffer_pixels_raw(&gl, area1).unwrap();
         assert!(
             sub1[bot_row_idx] > 120,
@@ -5287,7 +5063,7 @@ mod tests {
         // Subframe 2 (Cycle 1, crtRasterPos = 0.0): supply a brand new GREEN source frame
         // and verify zero-latency ring-buffer latching on integer frames_per_hz = 2.0!
         let mut green_pixels = vec![0u8; 640 * 480 * 4];
-        for p in green_pixels.chunks_exact_mut(4) {
+        for p in green_pixels.as_chunks_mut::<4>().0 {
             p[0] = 0;
             p[1] = 220;
             p[2] = 0;
@@ -5302,32 +5078,7 @@ mod tests {
             format: Pixel::RGBA,
             color_range: crate::video::types::ColorRange::Full,
         };
-        let area2 = renderer.paint(
-            &gl,
-            &painter,
-            rect,
-            Some(&green_frame),
-            None,
-            (640, 480),
-            output,
-            &params,
-            &halo_params,
-            &beam_params,
-            &cathode,
-            None,
-            None,
-            0.0,
-            false,
-            false,
-            false,
-            true,
-            None,
-            0.0,
-            0.0,
-            None,
-            None,
-            false,
-        );
+        let area2 = renderer.paint(&gl, &painter, Some(&green_frame), &beam_req);
         let (sub2, _, _) = read_framebuffer_pixels_raw(&gl, area2).unwrap();
         assert!(
             sub2[top_row_idx + 1] > 160 && sub2[top_row_idx] < 20,
@@ -5348,41 +5099,27 @@ mod tests {
             let pass_area = renderer.draw_passthrough(
                 &gl,
                 &painter,
-                rect,
                 Some(&green_frame),
-                None,
-                (640, 480),
-                output,
-                [0.0, 0.0, 0.0],
-                1.0,
-                false,
-                0.0,
-                false,
-                0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                0,
-                crate::video::gpu::DEFAULT_FSR1_SHARPNESS,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                [0.0, 0.0, 0.0, 0.0],
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                None,
-                0.0,
-                None,
-                None,
-                false,
+                &PassthroughDrawRequest {
+                    widget_rect: rect,
+                    fallback_texture: None,
+                    resolution: (640, 480),
+                    output_size: output,
+                    background_color: [0.0, 0.0, 0.0],
+                    horizontal_stretch: 1.0,
+                    vibrance: 0.0,
+                    scaler_filter: 0,
+                    fsr1_sharpness: crate::video::gpu::DEFAULT_FSR1_SHARPNESS,
+                    border_crop: [0.0, 0.0, 0.0, 0.0],
+                    scan_color: ScanColorAdjustments::default(),
+                    deinterlace: DeinterlaceSettings::default(),
+                    median: MedianSettings::default(),
+                    fft: FftFilterRequest::default(),
+                    post_effects: PostEffectsInput::default(),
+                    time: 0.0,
+                    mouse: SoftwareMouseOverlay::default(),
+                    skip_popup: false,
+                },
             );
             let (pass_pixels, _, _) = read_framebuffer_pixels_raw(&gl, pass_area).unwrap();
             assert!(
@@ -5429,10 +5166,22 @@ mod tests {
 
     #[test]
     fn pixelate_pass_uses_low_scale_surface() {
-        assert_eq!(pixelate_subrender_size(1920, 1080), (854, 480));
-        assert_eq!(pixelate_subrender_size(1280, 720), (854, 480));
-        assert_eq!(pixelate_subrender_size(640, 480), (640, 480));
-        assert_eq!(pixelate_subrender_size(320, 240), (320, 240));
+        assert_eq!(
+            pixelate_subrender_size(TexDims::from((1920, 1080))),
+            (854, 480)
+        );
+        assert_eq!(
+            pixelate_subrender_size(TexDims::from((1280, 720))),
+            (854, 480)
+        );
+        assert_eq!(
+            pixelate_subrender_size(TexDims::from((640, 480))),
+            (640, 480)
+        );
+        assert_eq!(
+            pixelate_subrender_size(TexDims::from((320, 240))),
+            (320, 240)
+        );
     }
 
     #[test]
@@ -5545,7 +5294,10 @@ mod tests {
 
         for (step, (pts, frame_id)) in arrivals.iter().enumerate() {
             let is_new_frame = *pts != last_captured_at;
-            let write_slot = ring.select_write_slot(true, is_new_frame);
+            let write_slot = ring.select_write_slot(HistorySlotRequest {
+                deinterlace_enabled: true,
+                is_new_frame,
+            });
             if is_new_frame {
                 slot_contents[write_slot] = *frame_id;
                 last_captured_at = *pts;
@@ -5591,7 +5343,10 @@ mod tests {
         }
 
         // Disabling deinterlace resets the ring and writes straight to `PASS_INPUT` with zero blits.
-        let non_deint_slot = ring.select_write_slot(false, true);
+        let non_deint_slot = ring.select_write_slot(HistorySlotRequest {
+            deinterlace_enabled: false,
+            is_new_frame: true,
+        });
         assert_eq!(non_deint_slot, PASS_INPUT);
         assert_eq!(ring.count, 0);
     }
@@ -5620,28 +5375,28 @@ mod tests {
                                  ts: Option<i64>,
                                  fastpath: bool|
          -> Option<PreprocessCacheSig> {
-            build_preprocess_cache_sig(
-                None,
-                tex,
-                ts,
-                (1280, 800),
-                (1280, 800),
-                0,
-                0,
-                fastpath,
+            build_preprocess_cache_sig(&PreprocessCacheKeyInput {
+                raw_captured_at: None,
+                fallback_texture: tex,
+                fallback_captured_at: ts,
+                resolution: (1280, 800),
+                effective_res: (1280, 800),
+                scaler_filter: 0,
+                fsr1_sharpness_bits: 0,
+                allow_srgb_passthrough_fastpath: fastpath,
                 scan_and_color,
-                false,
-                0,
-                deint_params,
-                false,
-                false,
-                [0; 3],
-                false,
-                0.0f32.to_bits(),
-                false,
-                fft_thresh,
-                0,
-            )
+                deinterlace_enabled: false,
+                deinterlace_mode: 0,
+                deinterlace_params: deint_params,
+                framegen_enabled: false,
+                framegen_show_interpolated: false,
+                framegen_params: [0; 3],
+                median_enabled: false,
+                median_mix_bits: 0.0f32.to_bits(),
+                fft_enabled: false,
+                fft_thresholds: fft_thresh,
+                fft_gen: 0,
+            })
         };
 
         // Unversioned fallback (`None` or `<= 0`) must not falsely hit cache
@@ -5671,126 +5426,126 @@ mod tests {
             format: Pixel::RGBA,
             color_range: crate::video::types::ColorRange::Full,
         };
-        let sig_raw = build_preprocess_cache_sig(
-            Some(&raw_frame),
-            Some(tex1),
-            Some(100),
-            (1280, 800),
-            (1280, 800),
-            0,
-            0,
-            false,
+        let sig_raw = build_preprocess_cache_sig(&PreprocessCacheKeyInput {
+            raw_captured_at: Some(raw_frame.captured_at),
+            fallback_texture: Some(tex1),
+            fallback_captured_at: Some(100),
+            resolution: (1280, 800),
+            effective_res: (1280, 800),
+            scaler_filter: 0,
+            fsr1_sharpness_bits: 0,
+            allow_srgb_passthrough_fastpath: false,
             scan_and_color,
-            false,
-            0,
-            deint_params,
-            false,
-            false,
-            [0; 3],
-            false,
-            0.0f32.to_bits(),
-            false,
-            fft_thresh,
-            0,
-        )
+            deinterlace_enabled: false,
+            deinterlace_mode: 0,
+            deinterlace_params: deint_params,
+            framegen_enabled: false,
+            framegen_show_interpolated: false,
+            framegen_params: [0; 3],
+            median_enabled: false,
+            median_mix_bits: 0.0f32.to_bits(),
+            fft_enabled: false,
+            fft_thresholds: fft_thresh,
+            fft_gen: 0,
+        })
         .unwrap();
         assert_ne!(sig_a1, sig_raw);
 
         // Switching framegen between interpolated (t=0.5) and real (t=1.0) invalidates cache
-        let sig_fg_interp = build_preprocess_cache_sig(
-            Some(&raw_frame),
-            None,
-            None,
-            (1280, 800),
-            (1280, 800),
-            0,
-            0,
-            false,
+        let sig_fg_interp = build_preprocess_cache_sig(&PreprocessCacheKeyInput {
+            raw_captured_at: Some(raw_frame.captured_at),
+            fallback_texture: None,
+            fallback_captured_at: None,
+            resolution: (1280, 800),
+            effective_res: (1280, 800),
+            scaler_filter: 0,
+            fsr1_sharpness_bits: 0,
+            allow_srgb_passthrough_fastpath: false,
             scan_and_color,
-            false,
-            0,
-            deint_params,
-            true,
-            true,
-            [0; 3],
-            false,
-            0.0f32.to_bits(),
-            false,
-            fft_thresh,
-            0,
-        )
+            deinterlace_enabled: false,
+            deinterlace_mode: 0,
+            deinterlace_params: deint_params,
+            framegen_enabled: true,
+            framegen_show_interpolated: true,
+            framegen_params: [0; 3],
+            median_enabled: false,
+            median_mix_bits: 0.0f32.to_bits(),
+            fft_enabled: false,
+            fft_thresholds: fft_thresh,
+            fft_gen: 0,
+        })
         .unwrap();
-        let sig_fg_real = build_preprocess_cache_sig(
-            Some(&raw_frame),
-            None,
-            None,
-            (1280, 800),
-            (1280, 800),
-            0,
-            0,
-            false,
+        let sig_fg_real = build_preprocess_cache_sig(&PreprocessCacheKeyInput {
+            raw_captured_at: Some(raw_frame.captured_at),
+            fallback_texture: None,
+            fallback_captured_at: None,
+            resolution: (1280, 800),
+            effective_res: (1280, 800),
+            scaler_filter: 0,
+            fsr1_sharpness_bits: 0,
+            allow_srgb_passthrough_fastpath: false,
             scan_and_color,
-            false,
-            0,
-            deint_params,
-            true,
-            false,
-            [0; 3],
-            false,
-            0.0f32.to_bits(),
-            false,
-            fft_thresh,
-            0,
-        )
+            deinterlace_enabled: false,
+            deinterlace_mode: 0,
+            deinterlace_params: deint_params,
+            framegen_enabled: true,
+            framegen_show_interpolated: false,
+            framegen_params: [0; 3],
+            median_enabled: false,
+            median_mix_bits: 0.0f32.to_bits(),
+            fft_enabled: false,
+            fft_thresholds: fft_thresh,
+            fft_gen: 0,
+        })
         .unwrap();
         assert_ne!(sig_fg_interp, sig_fg_real);
 
         // Changing FSR 1.0 sharpness invalidates the preprocess cache signature
-        let sig_fsr_lo = build_preprocess_cache_sig(
-            Some(&raw_frame),
-            None,
-            None,
-            (1280, 800),
-            (2560, 1600),
-            ScalerFilter::Fsr1 as u8,
-            0.25f32.to_bits(),
-            false,
+        let sig_fsr_lo = build_preprocess_cache_sig(&PreprocessCacheKeyInput {
+            raw_captured_at: Some(raw_frame.captured_at),
+            fallback_texture: None,
+            fallback_captured_at: None,
+            resolution: (1280, 800),
+            effective_res: (2560, 1600),
+            scaler_filter: ScalerFilter::Fsr1 as u8,
+            fsr1_sharpness_bits: 0.25f32.to_bits(),
+            allow_srgb_passthrough_fastpath: false,
             scan_and_color,
-            false,
-            0,
-            deint_params,
-            false,
-            false,
-            [0; 3],
-            false,
-            0.0f32.to_bits(),
-            false,
-            fft_thresh,
-            0,
-        )
+            deinterlace_enabled: false,
+            deinterlace_mode: 0,
+            deinterlace_params: deint_params,
+            framegen_enabled: false,
+            framegen_show_interpolated: false,
+            framegen_params: [0; 3],
+            median_enabled: false,
+            median_mix_bits: 0.0f32.to_bits(),
+            fft_enabled: false,
+            fft_thresholds: fft_thresh,
+            fft_gen: 0,
+        })
         .unwrap();
-        let sig_fsr_hi = build_preprocess_cache_sig(
-            Some(&raw_frame),
-            None,
-            None,
-            (1280, 800),
-            (2560, 1600),
-            ScalerFilter::Fsr1 as u8,
-            0.85f32.to_bits(),
-            false,
+        let sig_fsr_hi = build_preprocess_cache_sig(&PreprocessCacheKeyInput {
+            raw_captured_at: Some(raw_frame.captured_at),
+            fallback_texture: None,
+            fallback_captured_at: None,
+            resolution: (1280, 800),
+            effective_res: (2560, 1600),
+            scaler_filter: ScalerFilter::Fsr1 as u8,
+            fsr1_sharpness_bits: 0.85f32.to_bits(),
+            allow_srgb_passthrough_fastpath: false,
             scan_and_color,
-            false,
-            0,
-            deint_params,
-            false,
-            false,
-            [0; 3],
-            false,
-            0.0f32.to_bits(),
-            false,
-            fft_thresh,
-            0,
-        )
+            deinterlace_enabled: false,
+            deinterlace_mode: 0,
+            deinterlace_params: deint_params,
+            framegen_enabled: false,
+            framegen_show_interpolated: false,
+            framegen_params: [0; 3],
+            median_enabled: false,
+            median_mix_bits: 0.0f32.to_bits(),
+            fft_enabled: false,
+            fft_thresholds: fft_thresh,
+            fft_gen: 0,
+        })
         .unwrap();
         assert_ne!(sig_fsr_lo, sig_fsr_hi);
     }
@@ -5799,97 +5554,106 @@ mod tests {
     fn mipmap_generation_tracks_source_frame_and_invalidates() {
         let tex1 = glow::NativeTexture(NonZero::new(10).unwrap());
         let tex2 = glow::NativeTexture(NonZero::new(11).unwrap());
-        let mut last_mipmapped = None;
-        let mut generated_this_paint = false;
+        let mut state = MipmapTrackingState::default();
 
         // First consumer (`draw_retro_frame`) on frame 50 generates mipmaps
         assert!(check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex1,
-            50,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex1,
+                source_frame_id: 50,
+                res: (640, 480),
+            },
         ));
         // Second consumer (`draw_night_mode_glow`) in the same paint skips regeneration
         assert!(!check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex1,
-            50,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex1,
+                source_frame_id: 50,
+                res: (640, 480),
+            },
         ));
 
         // Next Beam sub-frame / idle UI repaint (`generated_this_paint` reset to `false`, same frame 50)
-        generated_this_paint = false;
+        state.generated_this_paint = false;
         assert!(!check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex1,
-            50,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex1,
+                source_frame_id: 50,
+                res: (640, 480),
+            },
         ));
 
         // New video frame 51 regenerates mipmaps
-        generated_this_paint = false;
+        state.generated_this_paint = false;
         assert!(check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex1,
-            51,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex1,
+                source_frame_id: 51,
+                res: (640, 480),
+            },
         ));
 
         // Changing texture (`run_pixelate` toggled) or resolution on frame 51 regenerates
-        generated_this_paint = false;
+        state.generated_this_paint = false;
         assert!(check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex2,
-            51,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex2,
+                source_frame_id: 51,
+                res: (640, 480),
+            },
         ));
         assert!(check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex2,
-            51,
-            (320, 240),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex2,
+                source_frame_id: 51,
+                res: (320, 240),
+            },
         ));
 
         // Explicit invalidation (`preprocess_video_chain` re-rendered `video_tex` on slider change)
-        last_mipmapped = None;
-        generated_this_paint = false;
+        state.last_mipmapped = None;
+        state.generated_this_paint = false;
         assert!(check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex2,
-            51,
-            (320, 240),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex2,
+                source_frame_id: 51,
+                res: (320, 240),
+            },
         ));
 
         // Unversioned source (`frame_id <= 0`) falls back to once-per-paint
-        generated_this_paint = false;
+        state.generated_this_paint = false;
         assert!(check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex1,
-            0,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex1,
+                source_frame_id: 0,
+                res: (640, 480),
+            },
         ));
         assert!(!check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex1,
-            0,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex1,
+                source_frame_id: 0,
+                res: (640, 480),
+            },
         ));
-        generated_this_paint = false;
+        state.generated_this_paint = false;
         assert!(check_and_record_mipmap(
-            &mut last_mipmapped,
-            &mut generated_this_paint,
-            tex1,
-            0,
-            (640, 480),
+            &mut state,
+            MipmapCheckInput {
+                texture: tex1,
+                source_frame_id: 0,
+                res: (640, 480),
+            },
         ));
     }
 
@@ -5933,26 +5697,26 @@ mod tests {
             &[0, 1, 2, 2, 3, 0],
         )];
 
-        let mut verts = Vec::new();
-        let mut indices = Vec::new();
-        let mut draws = Vec::new();
-
+        let mut batch = OverlayBatchBuffers::default();
         assemble_overlay_batch(
             &[&comments, &popup],
-            widget_rect,
-            (1280.0, 960.0),
-            Some([0, 0, 1000, 960]),
-            &mut verts,
-            &mut indices,
-            &mut draws,
+            OverlayBatchGeometry {
+                widget_rect,
+                output_size: (1280.0, 960.0),
+                clip_limit: Some([0, 0, 1000, 960]),
+            },
+            &mut batch,
         );
 
-        assert_eq!(verts.len(), 11);
-        assert_eq!(indices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 7]);
-        // First two meshes share `(Managed(0), scissor)` and coalesce into a single draw command!
-        assert_eq!(draws.len(), 2);
+        assert_eq!(batch.vertices.len(), 11);
         assert_eq!(
-            draws[0],
+            batch.indices,
+            vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 7]
+        );
+        // First two meshes share `(Managed(0), scissor)` and coalesce into a single draw command!
+        assert_eq!(batch.draws.len(), 2);
+        assert_eq!(
+            batch.draws[0],
             OverlayDrawCmd {
                 texture_id: egui::TextureId::Managed(0),
                 scissor: [0, 0, 1000, 960],
@@ -5961,7 +5725,7 @@ mod tests {
             }
         );
         assert_eq!(
-            draws[1],
+            batch.draws[1],
             OverlayDrawCmd {
                 texture_id: egui::TextureId::User(7),
                 scissor: [200, 400, 400, 400],
@@ -6099,8 +5863,7 @@ mod tests {
     #[ignore = "opt-in Mesa software EGL readback; set LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless"]
     fn fsr1_upscales_and_records_telemetry_and_sharpness() {
         let egl = software_gl::SoftwareGl::new(320, 240);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         let mut painter = egui_glow::Painter::new(gl.clone(), "", None).unwrap();
         let mut renderer = CrtFilterRenderer::new(&gl);
 
@@ -6144,41 +5907,27 @@ mod tests {
             let area = renderer.draw_passthrough(
                 &gl,
                 &painter,
-                rect,
                 Some(frame),
-                None,
-                (frame.width, frame.height),
-                output,
-                [0.0, 0.0, 0.0],
-                1.0,
-                false,
-                0.0,
-                false,
-                0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                1.0,
-                1.0,
-                1.0,
-                scaler as u8,
-                sharpness,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                [0.0, 0.0, 0.0, 0.0],
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                None,
-                0.0,
-                None,
-                None,
-                false,
+                &PassthroughDrawRequest {
+                    widget_rect: rect,
+                    fallback_texture: None,
+                    resolution: (frame.width, frame.height),
+                    output_size: output,
+                    background_color: [0.0, 0.0, 0.0],
+                    horizontal_stretch: 1.0,
+                    vibrance: 1.0,
+                    scaler_filter: scaler as u8,
+                    fsr1_sharpness: sharpness,
+                    border_crop: [0.0, 0.0, 0.0, 0.0],
+                    scan_color: ScanColorAdjustments::default(),
+                    deinterlace: DeinterlaceSettings::default(),
+                    median: MedianSettings::default(),
+                    fft: FftFilterRequest::default(),
+                    post_effects: PostEffectsInput::default(),
+                    time: 0.0,
+                    mouse: SoftwareMouseOverlay::default(),
+                    skip_popup: false,
+                },
             );
             read_framebuffer_pixels_raw(&gl, area).unwrap().0
         };
@@ -6263,8 +6012,7 @@ mod tests {
         let width = 160u32;
         let height = 128u32;
         let egl = software_gl::SoftwareGl::new(width as i32, height as i32);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         let mut painter = egui_glow::Painter::new(gl.clone(), "", None).unwrap();
         let mut renderer = CrtFilterRenderer::new(&gl);
 
@@ -6307,41 +6055,27 @@ mod tests {
             let area = renderer.draw_passthrough(
                 &gl,
                 &painter,
-                rect,
                 Some(frame),
-                None,
-                (frame.width, frame.height),
-                output,
-                [0.0, 0.0, 0.0],
-                1.0,
-                false,
-                0.0,
-                false,
-                0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                1.0,
-                1.0,
-                1.0,
-                ScalerFilter::Bilinear as u8,
-                super::super::DEFAULT_FSR1_SHARPNESS,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                [0.0, 0.0, 0.0, 0.0],
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                None,
-                0.0,
-                None,
-                None,
-                false,
+                &PassthroughDrawRequest {
+                    widget_rect: rect,
+                    fallback_texture: None,
+                    resolution: (frame.width, frame.height),
+                    output_size: output,
+                    background_color: [0.0, 0.0, 0.0],
+                    horizontal_stretch: 1.0,
+                    vibrance: 1.0,
+                    scaler_filter: ScalerFilter::Bilinear as u8,
+                    fsr1_sharpness: super::super::DEFAULT_FSR1_SHARPNESS,
+                    border_crop: [0.0, 0.0, 0.0, 0.0],
+                    scan_color: ScanColorAdjustments::default(),
+                    deinterlace: DeinterlaceSettings::default(),
+                    median: MedianSettings::default(),
+                    fft: FftFilterRequest::default(),
+                    post_effects: PostEffectsInput::default(),
+                    time: 0.0,
+                    mouse: SoftwareMouseOverlay::default(),
+                    skip_popup: false,
+                },
             );
             read_framebuffer_pixels_raw(&gl, area).unwrap().0
         };
@@ -6485,7 +6219,7 @@ mod tests {
             let mut data = vec![0u8; (width * height * 4) as usize];
             for y in 0..height {
                 for x in 0..width {
-                    let in_hud = x >= 20 && x < 70 && y >= 12 && y < 22;
+                    let in_hud = (20..70).contains(&x) && (12..22).contains(&y);
                     let v = if in_hud {
                         240u8
                     } else {
@@ -6581,8 +6315,7 @@ mod tests {
         let width = 640u32;
         let height = 360u32;
         let egl = software_gl::SoftwareGl::new(width as i32, height as i32);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         let mut painter = egui_glow::Painter::new(gl.clone(), "", None).unwrap();
         let mut renderer = CrtFilterRenderer::new(&gl);
 
@@ -6643,41 +6376,27 @@ mod tests {
             let area = renderer.draw_passthrough(
                 &gl,
                 &painter,
-                rect,
                 Some(frame),
-                None,
-                (frame.width, frame.height),
-                output,
-                [0.0, 0.0, 0.0],
-                1.0,
-                false,
-                0.0,
-                false,
-                0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                1.0,
-                1.0,
-                1.0,
-                ScalerFilter::Bilinear as u8,
-                super::super::DEFAULT_FSR1_SHARPNESS,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                [0.0, 0.0, 0.0, 0.0],
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                None,
-                0.0,
-                None,
-                None,
-                false,
+                &PassthroughDrawRequest {
+                    widget_rect: rect,
+                    fallback_texture: None,
+                    resolution: (frame.width, frame.height),
+                    output_size: output,
+                    background_color: [0.0, 0.0, 0.0],
+                    horizontal_stretch: 1.0,
+                    vibrance: 1.0,
+                    scaler_filter: ScalerFilter::Bilinear as u8,
+                    fsr1_sharpness: super::super::DEFAULT_FSR1_SHARPNESS,
+                    border_crop: [0.0, 0.0, 0.0, 0.0],
+                    scan_color: ScanColorAdjustments::default(),
+                    deinterlace: DeinterlaceSettings::default(),
+                    median: MedianSettings::default(),
+                    fft: FftFilterRequest::default(),
+                    post_effects: PostEffectsInput::default(),
+                    time: 0.0,
+                    mouse: SoftwareMouseOverlay::default(),
+                    skip_popup: false,
+                },
             );
             read_framebuffer_pixels_raw(&gl, area).unwrap().0
         };
@@ -6964,7 +6683,7 @@ mod tests {
                     sh_edge_err += e;
                     sh_edge_cnt += 1;
                 }
-                if dist >= 24.0 && dist <= 70.0 && gt_y < 194 {
+                if (24.0..=70.0).contains(&dist) && gt_y < 194 {
                     sh_halo_err += e;
                     sh_halo_raw += (raw - gt).unsigned_abs() as u64;
                     sh_halo_cnt += 1;
@@ -7057,8 +6776,7 @@ mod tests {
         let width = 640u32;
         let height = 360u32;
         let egl = software_gl::SoftwareGl::new(width as i32, height as i32);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         let mut painter = egui_glow::Painter::new(gl.clone(), "", None).unwrap();
         let mut renderer = CrtFilterRenderer::new(&gl);
 
@@ -7072,41 +6790,27 @@ mod tests {
             let area = renderer.draw_passthrough(
                 &gl,
                 &painter,
-                rect,
                 Some(frame),
-                None,
-                (frame.width, frame.height),
-                output,
-                [0.0, 0.0, 0.0],
-                1.0,
-                false,
-                0.0,
-                false,
-                0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                1.0,
-                1.0,
-                1.0,
-                ScalerFilter::Bilinear as u8,
-                super::super::DEFAULT_FSR1_SHARPNESS,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                [0.0, 0.0, 0.0, 0.0],
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-                None,
-                0.0,
-                None,
-                None,
-                false,
+                &PassthroughDrawRequest {
+                    widget_rect: rect,
+                    fallback_texture: None,
+                    resolution: (frame.width, frame.height),
+                    output_size: output,
+                    background_color: [0.0, 0.0, 0.0],
+                    horizontal_stretch: 1.0,
+                    vibrance: 1.0,
+                    scaler_filter: ScalerFilter::Bilinear as u8,
+                    fsr1_sharpness: super::super::DEFAULT_FSR1_SHARPNESS,
+                    border_crop: [0.0, 0.0, 0.0, 0.0],
+                    scan_color: ScanColorAdjustments::default(),
+                    deinterlace: DeinterlaceSettings::default(),
+                    median: MedianSettings::default(),
+                    fft: FftFilterRequest::default(),
+                    post_effects: PostEffectsInput::default(),
+                    time: 0.0,
+                    mouse: SoftwareMouseOverlay::default(),
+                    skip_popup: false,
+                },
             );
             read_framebuffer_pixels_raw(&gl, area).unwrap().0
         };
@@ -7345,7 +7049,7 @@ mod tests {
 
                     // Narrow 28px-wide walking leg at `x = 306..334, y = 180..356`, moving (-3, +3).
                     let leg_cx = 320.0 - 3.0 * step;
-                    let in_leg = (xf - leg_cx).abs() < 14.0 && yf >= 180.0 && yf < 356.0;
+                    let in_leg = (xf - leg_cx).abs() < 14.0 && (180.0..356.0).contains(&yf);
                     let v = if in_leg {
                         // Smoothly shaded grey pant leg (similar average brightness to road!) + bright white sock near ankle.
                         if yf >= 332.0 {
@@ -7447,7 +7151,7 @@ mod tests {
                     let hx = 280.0 - 2.0 * step;
                     let hy = 135.0 - 2.0 * step;
                     let in_head = ((xf - hx) / 22.0).powi(2) + ((yf - hy) / 28.0).powi(2) <= 1.0;
-                    let in_torso = (xf - hx).abs() <= 54.0 && yf >= 164.0 && yf < 340.0;
+                    let in_torso = (xf - hx).abs() <= 54.0 && (164.0..340.0).contains(&yf);
 
                     let (r, g, b) = if in_head {
                         let lit = (1.0 - ((xf - (hx + 6.0)) / 28.0).powi(2)).clamp(0.0, 1.0);
@@ -7560,8 +7264,7 @@ mod tests {
         let width = 640u32;
         let height = 360u32;
         let egl = software_gl::SoftwareGl::new(width as i32, height as i32);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let gl = Arc::new(egl.context());
+        let gl = make_test_gl_arc(&egl);
         let mut painter = egui_glow::Painter::new(gl.clone(), "", None).unwrap();
         let mut renderer = CrtFilterRenderer::new(&gl);
         let output = (width as f32, height as f32);
@@ -7577,41 +7280,27 @@ mod tests {
                 let area = renderer.draw_passthrough(
                     &gl,
                     &painter,
-                    rect,
                     Some(frame),
-                    None,
-                    (width, height),
-                    output,
-                    [0.0, 0.0, 0.0],
-                    1.0,
-                    false,
-                    0.0,
-                    false,
-                    0,
-                    0.0,
-                    0.0,
-                    1.0,
-                    0.0,
-                    1.0,
-                    1.0,
-                    1.0,
-                    ScalerFilter::Bilinear as u8,
-                    super::super::DEFAULT_FSR1_SHARPNESS,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    [0.0; 4],
-                    None,
-                    0.0,
-                    0.0,
-                    None,
-                    None,
-                    None,
-                    0.0,
-                    None,
-                    None,
-                    false,
+                    &PassthroughDrawRequest {
+                        widget_rect: rect,
+                        fallback_texture: None,
+                        resolution: (width, height),
+                        output_size: output,
+                        background_color: [0.0, 0.0, 0.0],
+                        horizontal_stretch: 1.0,
+                        vibrance: 1.0,
+                        scaler_filter: ScalerFilter::Bilinear as u8,
+                        fsr1_sharpness: super::super::DEFAULT_FSR1_SHARPNESS,
+                        border_crop: [0.0; 4],
+                        scan_color: ScanColorAdjustments::default(),
+                        deinterlace: DeinterlaceSettings::default(),
+                        median: MedianSettings::default(),
+                        fft: FftFilterRequest::default(),
+                        post_effects: PostEffectsInput::default(),
+                        time: 0.0,
+                        mouse: SoftwareMouseOverlay::default(),
+                        skip_popup: false,
+                    },
                 );
                 read_framebuffer_pixels_raw(&gl, area).unwrap().0
             };

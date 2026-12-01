@@ -50,7 +50,10 @@ pub fn parse_streams_response(body: &serde_json::Value) -> Option<StreamStatus> 
     })
 }
 
-fn call_streams_api(channel: &str, token: &StoredToken) -> Result<ureq::Response, ureq::Error> {
+fn call_streams_api(
+    channel: &str,
+    token: &StoredToken,
+) -> Result<ureq::Response, Box<ureq::Error>> {
     super::http_agent()
         .get(STREAMS_URL)
         .timeout(Duration::from_secs(15))
@@ -58,30 +61,10 @@ fn call_streams_api(channel: &str, token: &StoredToken) -> Result<ureq::Response
         .set("Client-Id", token.effective_client_id())
         .set("Authorization", &format!("Bearer {}", token.access_token))
         .call()
+        .map_err(Box::new)
 }
 
-fn query(channel: &str, token: &mut StoredToken) -> StreamStatus {
-    match super::auth::ensure_valid(token) {
-        Ok(Some(refreshed)) => *token = refreshed,
-        Ok(None) => {}
-        Err(super::auth::AuthError::Invalid(_)) => {
-            return StreamStatus::Unknown("Twitch login expired".into());
-        }
-        Err(super::auth::AuthError::Network(_)) => {}
-    }
-
-    let result = match call_streams_api(channel, token) {
-        Err(ureq::Error::Status(401, _)) => {
-            if let Ok(refreshed) = super::auth::force_refresh(token) {
-                *token = refreshed;
-                call_streams_api(channel, token)
-            } else {
-                return StreamStatus::Unknown("Twitch login expired".into());
-            }
-        }
-        other => other,
-    };
-
+fn interpret_streams_result(result: Result<ureq::Response, Box<ureq::Error>>) -> StreamStatus {
     match result {
         Ok(resp) => {
             let body = resp
@@ -92,12 +75,39 @@ fn query(channel: &str, token: &mut StoredToken) -> StreamStatus {
             parse_streams_response(&body)
                 .unwrap_or_else(|| StreamStatus::Unknown("unexpected response from Twitch".into()))
         }
-        Err(ureq::Error::Status(401, _)) => StreamStatus::Unknown("Twitch login expired".into()),
-        Err(ureq::Error::Status(code, _)) => {
-            StreamStatus::Unknown(format!("Twitch API error {code}"))
-        }
-        Err(e) => StreamStatus::Unknown(e.to_string()),
+        Err(err) => match *err {
+            ureq::Error::Status(401, _) => StreamStatus::Unknown("Twitch login expired".into()),
+            ureq::Error::Status(code, _) => {
+                StreamStatus::Unknown(format!("Twitch API error {code}"))
+            }
+            other => StreamStatus::Unknown(other.to_string()),
+        },
     }
+}
+
+fn query(channel: &str, token: &mut StoredToken) -> StreamStatus {
+    match super::auth::ensure_valid(token) {
+        Ok(Some(refreshed)) => *token = refreshed,
+        Ok(None) | Err(super::auth::AuthError::Network(_)) => {}
+        Err(super::auth::AuthError::Invalid(_)) => {
+            return StreamStatus::Unknown("Twitch login expired".into());
+        }
+    }
+
+    let result = match call_streams_api(channel, token) {
+        Err(err) if matches!(*err, ureq::Error::Status(401, _)) => {
+            match super::auth::force_refresh(token) {
+                Ok(refreshed) => {
+                    *token = refreshed;
+                    call_streams_api(channel, token)
+                }
+                Err(_) => return StreamStatus::Unknown("Twitch login expired".into()),
+            }
+        }
+        other => other,
+    };
+
+    interpret_streams_result(result)
 }
 
 /// Owns a polling thread; dropping it stops the thread.

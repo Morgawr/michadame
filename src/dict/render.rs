@@ -1,4 +1,4 @@
-use super::models::{GlossaryEntry, PitchAccent, TermEntry};
+use super::models::{GlossaryEntry, PitchAccent, TermEntry, TermKey};
 use super::theme;
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
 
@@ -95,6 +95,81 @@ fn is_popup_hover_probe_active() -> bool {
     })
 }
 
+fn extract_raw_galley_chars(
+    galley_pos: egui::Pos2,
+    galley: &egui::Galley,
+    char_overrides: Option<&[char]>,
+) -> Vec<(usize, PlacedPopupChar)> {
+    let mut raw_chars = Vec::new();
+    let mut global_idx = 0usize;
+    for (row_idx, row) in galley.rows.iter().enumerate() {
+        let row_min_y = galley_pos.y + row.rect.min.y;
+        let row_max_y = galley_pos.y + row.rect.max.y;
+        for g in &row.glyphs {
+            let ch = char_overrides
+                .and_then(|ov| ov.get(global_idx).copied())
+                .unwrap_or(g.chr);
+            let min_x = galley_pos.x + g.pos.x;
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(min_x, row_min_y),
+                egui::pos2(min_x + g.size.x, row_max_y),
+            );
+            raw_chars.push((global_idx, PlacedPopupChar { ch, rect, row_idx }));
+            global_idx += 1;
+        }
+        if row.ends_with_newline {
+            raw_chars.push((
+                global_idx,
+                PlacedPopupChar {
+                    ch: '\n',
+                    rect: egui::Rect::NOTHING,
+                    row_idx,
+                },
+            ));
+            global_idx += 1;
+        }
+    }
+    raw_chars
+}
+
+fn find_hovered_raw_char(raw_chars: &[(usize, PlacedPopupChar)], ptr: egui::Pos2) -> Option<usize> {
+    raw_chars
+        .iter()
+        .position(|(_, pc)| pc.rect.contains(ptr))
+        .or_else(|| {
+            raw_chars
+                .iter()
+                .position(|(_, pc)| pc.rect.is_positive() && pc.rect.expand(1.5).contains(ptr))
+        })
+}
+
+fn build_galley_hit_without_ruby_rt(
+    raw_chars: Vec<(usize, PlacedPopupChar)>,
+    hovered_global_idx: usize,
+    ruby_rt_ranges: &[std::ops::Range<usize>],
+) -> Option<PopupTextHit> {
+    let target_global_idx = ruby_rt_ranges
+        .iter()
+        .find(|r| r.contains(&hovered_global_idx))
+        .map_or(hovered_global_idx, |r| r.start.saturating_sub(1));
+
+    let mut chars = Vec::with_capacity(raw_chars.len());
+    let mut hovered_char_idx = None;
+    for (g_idx, pc) in raw_chars {
+        if ruby_rt_ranges.iter().any(|r| r.contains(&g_idx)) {
+            continue;
+        }
+        if g_idx == target_global_idx {
+            hovered_char_idx = Some(chars.len());
+        }
+        chars.push(pc);
+    }
+    hovered_char_idx.map(|hovered_char_idx| PopupTextHit {
+        chars,
+        hovered_char_idx,
+    })
+}
+
 fn record_galley_hit(
     galley_pos: egui::Pos2,
     galley: &egui::Galley,
@@ -103,10 +178,10 @@ fn record_galley_hit(
 ) {
     POPUP_HOVER_PROBE.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some(probe) = borrow.as_mut() else {
-            return;
-        };
-        if probe.hit.is_some() || probe.button_hovered {
+        let Some(probe) = borrow
+            .as_mut()
+            .filter(|p| p.hit.is_none() && !p.button_hovered)
+        else {
             return;
         };
         let galley_rect = egui::Rect::from_min_size(galley_pos, galley.size())
@@ -116,76 +191,15 @@ fn record_galley_hit(
             return;
         }
 
-        let mut raw_chars: Vec<(usize, PlacedPopupChar)> = Vec::new();
-        let mut global_idx = 0usize;
-        for (row_idx, row) in galley.rows.iter().enumerate() {
-            let row_min_y = galley_pos.y + row.rect.min.y;
-            let row_max_y = galley_pos.y + row.rect.max.y;
-            for g in &row.glyphs {
-                let ch = char_overrides
-                    .and_then(|ov| ov.get(global_idx).copied())
-                    .unwrap_or(g.chr);
-                let min_x = galley_pos.x + g.pos.x;
-                let max_x = min_x + g.size.x;
-                let rect = egui::Rect::from_min_max(
-                    egui::pos2(min_x, row_min_y),
-                    egui::pos2(max_x, row_max_y),
-                );
-                raw_chars.push((global_idx, PlacedPopupChar { ch, rect, row_idx }));
-                global_idx += 1;
-            }
-            if row.ends_with_newline {
-                raw_chars.push((
-                    global_idx,
-                    PlacedPopupChar {
-                        ch: '\n',
-                        rect: egui::Rect::NOTHING,
-                        row_idx,
-                    },
-                ));
-                global_idx += 1;
-            }
-        }
-
-        let ptr = probe.local_pointer;
-        let hovered_raw = raw_chars
-            .iter()
-            .position(|(_, pc)| pc.rect.contains(ptr))
-            .or_else(|| {
-                raw_chars
-                    .iter()
-                    .position(|(_, pc)| pc.rect.is_positive() && pc.rect.expand(1.5).contains(ptr))
-            });
-        let Some(hovered_raw_idx) = hovered_raw else {
+        let raw_chars = extract_raw_galley_chars(galley_pos, galley, char_overrides);
+        let Some(hovered_raw_idx) = find_hovered_raw_char(&raw_chars, probe.local_pointer) else {
             return;
         };
         let (hovered_global_idx, ref hovered_pc) = raw_chars[hovered_raw_idx];
         if !crate::dict::lookup::is_japanese_lookup_char(hovered_pc.ch) {
             return;
         }
-
-        let target_global_idx = ruby_rt_ranges
-            .iter()
-            .find(|r| r.contains(&hovered_global_idx))
-            .map_or(hovered_global_idx, |r| r.start.saturating_sub(1));
-
-        let mut chars = Vec::with_capacity(raw_chars.len());
-        let mut hovered_char_idx = None;
-        for (g_idx, pc) in raw_chars {
-            if !ruby_rt_ranges.iter().any(|r| r.contains(&g_idx)) {
-                if g_idx == target_global_idx {
-                    hovered_char_idx = Some(chars.len());
-                }
-                chars.push(pc);
-            }
-        }
-
-        if let Some(hovered_char_idx) = hovered_char_idx {
-            probe.hit = Some(PopupTextHit {
-                chars,
-                hovered_char_idx,
-            });
-        }
+        probe.hit = build_galley_hit_without_ruby_rt(raw_chars, hovered_global_idx, ruby_rt_ranges);
     });
 }
 
@@ -300,41 +314,120 @@ pub enum EntryAction {
     DeleteCustomName(i64),
 }
 
+/// Display options for [`render_term_entry`].
+#[derive(Clone, Copy, Debug)]
+pub struct EntryRenderOptions {
+    pub index: usize,
+    pub mine_status: Option<crate::bank::MineStatus>,
+    pub is_mined: bool,
+    pub can_clip: bool,
+}
+
+/// Typography and color styling for headword + reading layout and rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadwordStyle {
+    pub term_size: f32,
+    pub reading_size: f32,
+    pub term_color: Color32,
+    pub reading_color: Color32,
+}
+
+/// Color styling for [`render_pill_badge`].
+#[derive(Clone, Copy, Debug)]
+pub struct BadgeStyle {
+    pub bg: Color32,
+    pub fg: Color32,
+    pub border: Color32,
+}
+
+/// Base kanji text and furigana reading for [`render_ruby_item`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RubyPair {
+    pub base: String,
+    pub rt: String,
+}
+
+/// Inputs for [`format_mined_chat_messages`].
+#[derive(Clone, Debug)]
+pub struct MinedChatInput {
+    pub term: String,
+    pub reading: String,
+    pub sentence: String,
+    pub definition: String,
+}
+
+fn entry_buttons_width(entry: &TermEntry, options: &EntryRenderOptions, button_size: f32) -> f32 {
+    let has_mine = options.mine_status.is_some();
+    let has_clip = has_mine && options.can_clip;
+    let has_del = entry.custom_name_id.is_some();
+    let count = usize::from(has_mine) + usize::from(has_clip) + usize::from(has_del);
+    if count == 0 {
+        0.0
+    } else {
+        count as f32 * button_size + (count - 1) as f32 * 8.0
+    }
+}
+
+fn render_mine_action_buttons(
+    ui: &mut egui::Ui,
+    status: crate::bank::MineStatus,
+    can_clip: bool,
+    button_size: f32,
+) -> EntryAction {
+    let mut action = EntryAction::None;
+    if render_mine_button(ui, status, button_size) {
+        action = EntryAction::Mine;
+    }
+    if can_clip {
+        ui.add_space(8.0);
+        if render_mine_and_clip_button(ui, status, button_size) {
+            action = EntryAction::MineAndClip;
+        }
+    }
+    action
+}
+
+fn render_entry_action_buttons(
+    ui: &mut egui::Ui,
+    entry: &TermEntry,
+    options: &EntryRenderOptions,
+    button_size: f32,
+) -> EntryAction {
+    let mut action = EntryAction::None;
+    let has_del = entry.custom_name_id.is_some();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+        if let Some(status) = options.mine_status {
+            action = render_mine_action_buttons(ui, status, options.can_clip, button_size);
+            if has_del {
+                ui.add_space(8.0);
+            }
+        }
+        if let Some(name_id) = entry.custom_name_id {
+            if render_delete_name_button(ui, button_size) {
+                action = EntryAction::DeleteCustomName(name_id);
+            }
+        }
+    });
+    action
+}
+
 /// Renders a single dictionary entry inside the popup scroll area.
-/// Renders a dictionary entry. If `mine_status` is given, a mining button (`+`) is drawn at
-/// the right of the header row. If `can_clip` is true, a `++` button is also drawn next to it.
-/// If the entry is a custom name, a delete button is also drawn.
 pub fn render_term_entry(
     ui: &mut egui::Ui,
     entry: &TermEntry,
-    index: usize,
-    mine_status: Option<crate::bank::MineStatus>,
-    is_mined: bool,
-    can_clip: bool,
+    options: &EntryRenderOptions,
 ) -> EntryAction {
-    if index > 0 {
+    if options.index > 0 {
         ui.add_space(10.0);
         theme::divider(ui, 2.0 * dict_scale());
         ui.add_space(6.0);
     }
 
+    let button_size = 56.0;
+    let buttons_width = entry_buttons_width(entry, options, button_size);
     let mut action = EntryAction::None;
 
-    // 1. Entry Header
     ui.horizontal(|ui| {
-        // Reserve room on the right for action buttons.
-        let button_size = 56.0;
-        let has_mine = mine_status.is_some();
-        let has_clip = has_mine && can_clip;
-        let has_del = entry.custom_name_id.is_some();
-        let num_buttons = (if has_mine { 1.0 } else { 0.0 })
-            + (if has_clip { 1.0 } else { 0.0 })
-            + (if has_del { 1.0 } else { 0.0 });
-        let buttons_width = if num_buttons > 0.0 {
-            num_buttons * button_size + (num_buttons - 1.0) * 8.0
-        } else {
-            0.0
-        };
         let header_width = if buttons_width > 0.0 {
             (ui.available_width() - buttons_width - 12.0).max(100.0)
         } else {
@@ -343,36 +436,39 @@ pub fn render_term_entry(
         ui.allocate_ui_with_layout(
             egui::vec2(header_width, 0.0),
             egui::Layout::top_down(egui::Align::LEFT),
-            |ui| render_entry_header(ui, entry, is_mined),
+            |ui| render_entry_header(ui, entry, options.is_mined),
         );
         if buttons_width > 0.0 {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                if let Some(status) = mine_status {
-                    if render_mine_button(ui, status, button_size) {
-                        action = EntryAction::Mine;
-                    }
-                    if has_clip {
-                        ui.add_space(8.0);
-                        if render_mine_and_clip_button(ui, status, button_size) {
-                            action = EntryAction::MineAndClip;
-                        }
-                    }
-                    if has_del {
-                        ui.add_space(8.0);
-                    }
-                }
-                if let Some(name_id) = entry.custom_name_id {
-                    if render_delete_name_button(ui, button_size) {
-                        action = EntryAction::DeleteCustomName(name_id);
-                    }
-                }
-            });
+            action = render_entry_action_buttons(ui, entry, options, button_size);
         }
     });
 
     ui.add_space(6.0);
     render_glossaries(ui, entry);
     action
+}
+
+fn paint_trash_can_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    arm: f32,
+    icon_color: Color32,
+) {
+    let pt = |x: f32, y: f32| center + egui::vec2(arm * x, arm * y);
+    let stroke = egui::Stroke::new(1.5_f32, icon_color);
+    let outer_lines = [
+        [pt(-0.45, -1.15), pt(0.45, -1.15)],
+        [pt(-1.25, -0.8), pt(1.25, -0.8)],
+        [pt(-0.95, -0.5), pt(-0.75, 1.15)],
+        [pt(-0.75, 1.15), pt(0.75, 1.15)],
+        [pt(0.75, 1.15), pt(0.95, -0.5)],
+    ];
+    for seg in outer_lines {
+        painter.line_segment(seg, stroke);
+    }
+    let inner = egui::Stroke::new(1.2_f32, icon_color);
+    painter.line_segment([pt(-0.3, -0.1), pt(-0.25, 0.8)], inner);
+    painter.line_segment([pt(0.3, -0.1), pt(0.25, 0.8)], inner);
 }
 
 /// Vector trash-can button to delete an entry from custom names.
@@ -392,56 +488,13 @@ fn render_delete_name_button(ui: &mut egui::Ui, size: f32) -> bool {
     theme::paint_bevel(
         ui.painter(),
         rect,
-        fill,
-        response.is_pointer_button_down_on(),
-        1.5,
+        theme::BevelStyle {
+            fill,
+            pressed: response.is_pointer_button_down_on(),
+            unit: 1.5,
+        },
     );
-
-    let center = rect.center();
-    let arm = size * 0.22;
-    let stroke = egui::Stroke::new(1.5_f32, icon_color);
-
-    // Lid top handle
-    ui.painter().line_segment(
-        [
-            center + egui::vec2(-arm * 0.45, -arm * 1.15),
-            center + egui::vec2(arm * 0.45, -arm * 1.15),
-        ],
-        stroke,
-    );
-    // Lid horizontal bar
-    ui.painter().line_segment(
-        [
-            center + egui::vec2(-arm * 1.25, -arm * 0.8),
-            center + egui::vec2(arm * 1.25, -arm * 0.8),
-        ],
-        stroke,
-    );
-    // Can body
-    let tl = center + egui::vec2(-arm * 0.95, -arm * 0.5);
-    let tr = center + egui::vec2(arm * 0.95, -arm * 0.5);
-    let bl = center + egui::vec2(-arm * 0.75, arm * 1.15);
-    let br = center + egui::vec2(arm * 0.75, arm * 1.15);
-    ui.painter().line_segment([tl, bl], stroke);
-    ui.painter().line_segment([bl, br], stroke);
-    ui.painter().line_segment([br, tr], stroke);
-    // Vertical inner ribs
-    let inner_stroke = egui::Stroke::new(1.2_f32, icon_color);
-    ui.painter().line_segment(
-        [
-            center + egui::vec2(-arm * 0.3, -arm * 0.1),
-            center + egui::vec2(-arm * 0.25, arm * 0.8),
-        ],
-        inner_stroke,
-    );
-    ui.painter().line_segment(
-        [
-            center + egui::vec2(arm * 0.3, -arm * 0.1),
-            center + egui::vec2(arm * 0.25, arm * 0.8),
-        ],
-        inner_stroke,
-    );
-
+    paint_trash_can_icon(ui.painter(), rect.center(), size * 0.22, icon_color);
     if hovered {
         mark_popup_button_hovered();
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -449,18 +502,25 @@ fn render_delete_name_button(ui: &mut egui::Ui, size: f32) -> bool {
     response.on_hover_text("Delete from custom names").clicked()
 }
 
+struct MineButtonSpec {
+    size: f32,
+    glyph: &'static str,
+    glyph_size: f32,
+    face: Color32,
+    face_hover: Color32,
+}
+
 /// Square bevel `＋` / `…` / `✔` button used to add an entry to the mining bank.
 fn render_mine_button(ui: &mut egui::Ui, status: crate::bank::MineStatus, size: f32) -> bool {
     use crate::bank::MineStatus;
-    let response = paint_bevel_mine_button(
-        ui,
-        status,
+    let spec = MineButtonSpec {
         size,
-        "+",
-        size * 0.6,
-        theme::BUTTON_MINE,
-        theme::BUTTON_MINE_HOVER,
-    );
+        glyph: "+",
+        glyph_size: size * 0.6,
+        face: theme::BUTTON_MINE,
+        face_hover: theme::BUTTON_MINE_HOVER,
+    };
+    let response = paint_bevel_mine_button(ui, status, &spec);
     let response = match status {
         MineStatus::Available => response.on_hover_text("Add to mining bank (B)"),
         MineStatus::Pending => response.on_hover_text("Saving…"),
@@ -477,15 +537,14 @@ fn render_mine_and_clip_button(
     size: f32,
 ) -> bool {
     use crate::bank::MineStatus;
-    let response = paint_bevel_mine_button(
-        ui,
-        status,
+    let spec = MineButtonSpec {
         size,
-        "++",
-        size * 0.45,
-        theme::BUTTON_CLIP,
-        theme::BUTTON_CLIP_HOVER,
-    );
+        glyph: "++",
+        glyph_size: size * 0.45,
+        face: theme::BUTTON_CLIP,
+        face_hover: theme::BUTTON_CLIP_HOVER,
+    };
+    let response = paint_bevel_mine_button(ui, status, &spec);
     let response = match status {
         MineStatus::Available => {
             response.on_hover_text("Add to mining bank and create 20s Twitch clip")
@@ -496,55 +555,107 @@ fn render_mine_and_clip_button(
     status == MineStatus::Available && response.clicked()
 }
 
+#[derive(Clone, Copy)]
+struct ButtonInteraction {
+    hovered: bool,
+    down: bool,
+}
+
+struct MineButtonVisuals {
+    fill: Color32,
+    glyph: &'static str,
+    glyph_color: Color32,
+    pressed: bool,
+}
+
+fn resolve_mine_button_visuals(
+    status: crate::bank::MineStatus,
+    spec: &MineButtonSpec,
+    interaction: ButtonInteraction,
+) -> MineButtonVisuals {
+    use crate::bank::MineStatus;
+    match status {
+        MineStatus::Available => MineButtonVisuals {
+            fill: if interaction.hovered {
+                spec.face_hover
+            } else {
+                spec.face
+            },
+            glyph: spec.glyph,
+            glyph_color: COLOR_HEADWORD,
+            pressed: interaction.down,
+        },
+        MineStatus::Pending => MineButtonVisuals {
+            fill: COLOR_TAG_BG,
+            glyph: "…",
+            glyph_color: COLOR_TAG_TEXT,
+            pressed: false,
+        },
+        MineStatus::Mined => MineButtonVisuals {
+            fill: COLOR_FREQ_BG,
+            glyph: "✔",
+            glyph_color: COLOR_FREQ_TEXT,
+            pressed: true,
+        },
+    }
+}
+
+fn paint_mine_button_face(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    spec: &MineButtonSpec,
+    visuals: &MineButtonVisuals,
+) {
+    let bevel = theme::BevelStyle {
+        fill: visuals.fill,
+        pressed: visuals.pressed,
+        unit: 1.5,
+    };
+    theme::paint_bevel(painter, rect, bevel);
+    let glyph_size = if visuals.glyph == "++" {
+        spec.glyph_size
+    } else {
+        spec.size * 0.6
+    };
+    let nudge = if visuals.pressed { 1.5 } else { 0.0 };
+    let text_style = theme::ShadowTextStyle {
+        anchor: egui::Align2::CENTER_CENTER,
+        font: FontId::proportional(glyph_size),
+        color: visuals.glyph_color,
+        shadow: 2.0,
+    };
+    theme::paint_shadow_text(
+        painter,
+        rect.center() + egui::vec2(nudge, nudge),
+        visuals.glyph,
+        &text_style,
+    );
+}
+
 /// Allocates and paints a PC-98 style bevel button for the mining actions. Mined entries are
 /// drawn pressed-in with a `✔`.
 fn paint_bevel_mine_button(
     ui: &mut egui::Ui,
     status: crate::bank::MineStatus,
-    size: f32,
-    glyph: &str,
-    glyph_size: f32,
-    face: Color32,
-    face_hover: Color32,
+    spec: &MineButtonSpec,
 ) -> egui::Response {
     use crate::bank::MineStatus;
-    let non_focus_click = egui::Sense {
+    let sense = egui::Sense {
         click: true,
         drag: false,
         focusable: false,
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), non_focus_click);
-    let hovered = response.hovered() && status == MineStatus::Available;
-    let (fill, glyph, glyph_color, pressed) = match status {
-        MineStatus::Available => (
-            if hovered { face_hover } else { face },
-            glyph,
-            COLOR_HEADWORD,
-            response.is_pointer_button_down_on(),
-        ),
-        MineStatus::Pending => (COLOR_TAG_BG, "…", COLOR_TAG_TEXT, false),
-        MineStatus::Mined => (COLOR_FREQ_BG, "✔", COLOR_FREQ_TEXT, true),
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(spec.size, spec.size), sense);
+    let interaction = ButtonInteraction {
+        hovered: response.hovered() && status == MineStatus::Available,
+        down: response.is_pointer_button_down_on(),
     };
-    theme::paint_bevel(ui.painter(), rect, fill, pressed, 1.5);
-    let glyph_size = if glyph == "++" {
-        glyph_size
-    } else {
-        size * 0.6
-    };
-    let nudge = if pressed { 1.5 } else { 0.0 };
-    theme::paint_shadow_text(
-        ui.painter(),
-        rect.center() + egui::vec2(nudge, nudge),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(glyph_size),
-        glyph_color,
-        2.0,
-    );
+    let visuals = resolve_mine_button_visuals(status, spec, interaction);
+    paint_mine_button_face(ui.painter(), rect, spec, &visuals);
     if response.hovered() {
         mark_popup_button_hovered();
     }
-    if hovered {
+    if interaction.hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
@@ -552,32 +663,25 @@ fn paint_bevel_mine_button(
 
 /// Combines a headword and its bracketed kana reading into a single `LayoutJob`,
 /// ensuring typographic baseline alignment across differing font sizes.
-pub fn build_headword_reading_job(
-    term: &str,
-    reading: &str,
-    term_size: f32,
-    reading_size: f32,
-    term_color: Color32,
-    reading_color: Color32,
-) -> LayoutJob {
+pub fn build_headword_reading_job(key: &TermKey, style: &HeadwordStyle) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.append(
-        term,
+        &key.term,
         0.0,
         TextFormat {
-            font_id: dict_font(term_size),
-            color: term_color,
+            font_id: dict_font(style.term_size),
+            color: style.term_color,
             ..Default::default()
         },
     );
-    if !reading.is_empty() && reading != term {
-        let space = (term_size * 0.16).max(5.0) * dict_scale();
+    if !key.reading.is_empty() && key.reading != key.term {
+        let space = (style.term_size * 0.16).max(5.0) * dict_scale();
         job.append(
-            &format!("【{}】", reading),
+            &format!("【{}】", key.reading),
             space,
             TextFormat {
-                font_id: dict_font(reading_size),
-                color: reading_color,
+                font_id: dict_font(style.reading_size),
+                color: style.reading_color,
                 ..Default::default()
             },
         );
@@ -608,126 +712,337 @@ pub struct MoraSpan {
     pub is_devoice: bool,
 }
 
-/// Builds a baseline-aligned `LayoutJob` for `term` and its pitch-accented reading(s),
-/// returning both the `LayoutJob` and the per-mora span metadata for painting pitch markers.
-pub fn build_headword_reading_pitch_job(
-    term: &str,
-    reading: &str,
-    pitches: &[PitchAccent],
-    term_size: f32,
-    reading_size: f32,
-    term_color: Color32,
-    reading_color: Color32,
-) -> (LayoutJob, Vec<MoraSpan>) {
-    if pitches.is_empty() {
-        return (
-            build_headword_reading_job(
-                term,
-                reading,
-                term_size,
-                reading_size,
-                term_color,
-                reading_color,
-            ),
-            Vec::new(),
-        );
+fn format_mora_for_nasal(mora: &str, is_nasal: bool) -> String {
+    if !is_nasal {
+        return mora.to_string();
+    }
+    let mut chars = mora.chars();
+    let Some(first) = chars.next() else {
+        return mora.to_string();
+    };
+    let mut s = String::new();
+    s.push(crate::dict::pitch::strip_kana_dakuten(first).unwrap_or(first));
+    s.extend(chars);
+    s
+}
+
+fn effective_pitch_reading<'a>(pitch: &'a PitchAccent, key: &'a TermKey) -> &'a str {
+    if !pitch.reading.is_empty() {
+        pitch.reading.as_str()
+    } else if !key.reading.is_empty() {
+        key.reading.as_str()
+    } else {
+        key.term.as_str()
+    }
+}
+
+struct PitchJobBuilder {
+    job: LayoutJob,
+    spans: Vec<MoraSpan>,
+    reading_format: TextFormat,
+    step_gap: f32,
+    char_idx: usize,
+    pending_leading_space: f32,
+}
+
+#[derive(Clone, Copy)]
+struct MoraPosition {
+    pattern_idx: usize,
+    mora_idx: usize,
+    total_morae: usize,
+}
+
+impl PitchJobBuilder {
+    fn new(key: &TermKey, style: &HeadwordStyle) -> Self {
+        let scale = dict_scale();
+        let mut job = LayoutJob::default();
+        let term_fmt = TextFormat {
+            font_id: dict_font(style.term_size),
+            color: style.term_color,
+            ..Default::default()
+        };
+        let reading_format = TextFormat {
+            font_id: dict_font(style.reading_size),
+            color: style.reading_color,
+            ..Default::default()
+        };
+        job.append(&key.term, 0.0, term_fmt);
+        let open_space = (style.term_size * 0.16).max(5.0) * scale;
+        job.append("【", open_space, reading_format.clone());
+        Self {
+            job,
+            spans: Vec::new(),
+            reading_format,
+            step_gap: (style.reading_size * 0.18).max(4.5) * scale,
+            char_idx: key.term.chars().count() + 1,
+            pending_leading_space: 0.0,
+        }
     }
 
-    let scale = dict_scale();
-    let mut job = LayoutJob::default();
-    let mut spans = Vec::new();
+    fn push_reading_text(&mut self, text: &str) -> usize {
+        let char_len = text.chars().count();
+        self.job.append(
+            text,
+            self.pending_leading_space,
+            self.reading_format.clone(),
+        );
+        self.pending_leading_space = 0.0;
+        self.char_idx += char_len;
+        char_len
+    }
 
-    job.append(
-        term,
-        0.0,
-        TextFormat {
-            font_id: dict_font(term_size),
-            color: term_color,
-            ..Default::default()
-        },
-    );
-    let mut char_idx = term.chars().count();
-
-    let reading_format = TextFormat {
-        font_id: dict_font(reading_size),
-        color: reading_color,
-        ..Default::default()
-    };
-
-    let open_space = (term_size * 0.16).max(5.0) * scale;
-    job.append("【", open_space, reading_format.clone());
-    char_idx += 1;
-
-    let step_gap = (reading_size * 0.18).max(4.5) * scale;
-    let mut pending_leading_space = 0.0_f32;
-
-    for (p_idx, pitch) in pitches.iter().enumerate() {
-        if p_idx > 0 {
-            job.append("・", pending_leading_space, reading_format.clone());
-            pending_leading_space = 0.0;
-            char_idx += 1;
-        }
-
-        let r_str = if !pitch.reading.is_empty() {
-            pitch.reading.as_str()
-        } else if !reading.is_empty() {
-            reading
+    fn append_mora(&mut self, pos: MoraPosition, mora_str: &str, pitch: &PitchAccent) {
+        let high = crate::dict::pitch::is_mora_pitch_high(pos.mora_idx, &pitch.pattern);
+        let high_next = crate::dict::pitch::is_mora_pitch_high(pos.mora_idx + 1, &pitch.pattern);
+        let mora_1based = (pos.mora_idx + 1) as u32;
+        let is_nasal = pitch.nasal.contains(&mora_1based);
+        let is_devoice = pitch.devoice.contains(&mora_1based);
+        let display_mora = format_mora_for_nasal(mora_str, is_nasal);
+        let char_start = self.char_idx;
+        let char_len = self.push_reading_text(&display_mora);
+        self.spans.push(MoraSpan {
+            pattern_idx: pos.pattern_idx,
+            mora_idx: pos.mora_idx,
+            total_morae: pos.total_morae,
+            char_start,
+            char_end: char_start + char_len,
+            high,
+            high_next,
+            is_nasal,
+            is_devoice,
+        });
+        self.pending_leading_space = if high && !high_next {
+            self.step_gap
         } else {
-            term
+            0.0
         };
+    }
 
+    fn append_pattern(&mut self, pattern_idx: usize, pitch: &PitchAccent, key: &TermKey) {
+        if pattern_idx > 0 {
+            self.push_reading_text("・");
+        }
+        let r_str = effective_pitch_reading(pitch, key);
         let morae = crate::dict::pitch::split_kana_morae(r_str);
         if morae.is_empty() {
-            job.append(r_str, pending_leading_space, reading_format.clone());
-            pending_leading_space = 0.0;
-            char_idx += r_str.chars().count();
-            continue;
+            self.push_reading_text(r_str);
+            return;
         }
-
         let total_morae = morae.len();
-        for (m_idx, mora) in morae.iter().enumerate() {
-            let high = crate::dict::pitch::is_mora_pitch_high(m_idx, &pitch.pattern);
-            let high_next = crate::dict::pitch::is_mora_pitch_high(m_idx + 1, &pitch.pattern);
-            let mora_1based = (m_idx + 1) as u32;
-            let is_nasal = pitch.nasal.contains(&mora_1based);
-            let is_devoice = pitch.devoice.contains(&mora_1based);
-
-            let display_mora = if is_nasal {
-                let mut chars = mora.chars();
-                if let Some(first) = chars.next() {
-                    let mut s = String::new();
-                    s.push(crate::dict::pitch::strip_kana_dakuten(first).unwrap_or(first));
-                    s.extend(chars);
-                    s
-                } else {
-                    mora.clone()
-                }
-            } else {
-                mora.clone()
-            };
-
-            let mora_char_len = display_mora.chars().count();
-            job.append(&display_mora, pending_leading_space, reading_format.clone());
-            spans.push(MoraSpan {
-                pattern_idx: p_idx,
-                mora_idx: m_idx,
+        for (mora_idx, mora) in morae.iter().enumerate() {
+            let pos = MoraPosition {
+                pattern_idx,
+                mora_idx,
                 total_morae,
-                char_start: char_idx,
-                char_end: char_idx + mora_char_len,
-                high,
-                high_next,
-                is_nasal,
-                is_devoice,
-            });
-            char_idx += mora_char_len;
-
-            let has_downstep = high && !high_next;
-            pending_leading_space = if has_downstep { step_gap } else { 0.0 };
+            };
+            self.append_mora(pos, mora, pitch);
         }
     }
+}
 
-    job.append("】", pending_leading_space, reading_format);
-    (job, spans)
+/// Builds a baseline-aligned `LayoutJob` for `key` and its pitch-accented reading(s),
+/// returning both the `LayoutJob` and the per-mora span metadata for painting pitch markers.
+pub fn build_headword_reading_pitch_job(
+    key: &TermKey,
+    pitches: &[PitchAccent],
+    style: &HeadwordStyle,
+) -> (LayoutJob, Vec<MoraSpan>) {
+    if pitches.is_empty() {
+        return (build_headword_reading_job(key, style), Vec::new());
+    }
+    let mut builder = PitchJobBuilder::new(key, style);
+    for (p_idx, pitch) in pitches.iter().enumerate() {
+        builder.append_pattern(p_idx, pitch, key);
+    }
+    builder
+        .job
+        .append("】", builder.pending_leading_space, builder.reading_format);
+    (builder.job, builder.spans)
+}
+
+#[derive(Clone, Copy)]
+struct PitchPaintStyle {
+    reading_size: f32,
+    color: Color32,
+    scale: f32,
+}
+
+fn compute_row_min_ink_top(
+    galley_pos: egui::Pos2,
+    glyphs: &[&egui::epaint::text::Glyph],
+    spans: &[MoraSpan],
+    baseline_and_size: (f32, f32),
+) -> f32 {
+    let (baseline_y, scaled_reading_size) = baseline_and_size;
+    let mut row_min = baseline_y - scaled_reading_size * 0.76;
+    for other in spans {
+        let Some(slice) = glyphs.get(other.char_start..other.char_end) else {
+            continue;
+        };
+        for g in slice {
+            if (galley_pos.y + g.pos.y - baseline_y).abs() < 1.0 {
+                row_min = row_min.min(galley_pos.y + g.pos.y + g.uv_rect.offset.y);
+            }
+        }
+    }
+    row_min
+}
+
+fn connect_adjacent_high_bounds(
+    galley_pos: egui::Pos2,
+    glyphs: &[&egui::epaint::text::Glyph],
+    spans: &[MoraSpan],
+    idx_and_scale: (usize, f32),
+) -> (f32, f32) {
+    let (idx, scale) = idx_and_scale;
+    let span = &spans[idx];
+    let first_g = glyphs[span.char_start];
+    let last_g = glyphs[span.char_end - 1];
+    let mut left_x = galley_pos.x + first_g.pos.x + (1.0 * scale).max(0.5);
+    let mut right_x = galley_pos.x + last_g.pos.x + last_g.size.x - (0.5 * scale);
+
+    if span.high && idx > 0 {
+        let prev = &spans[idx - 1];
+        if prev.pattern_idx == span.pattern_idx
+            && prev.high
+            && prev.high_next
+            && prev.char_end <= glyphs.len()
+            && (glyphs[prev.char_end - 1].pos.y - first_g.pos.y).abs() < 1.0
+        {
+            let prev_g = glyphs[prev.char_end - 1];
+            left_x = left_x.min(galley_pos.x + prev_g.pos.x + prev_g.size.x - (0.5 * scale));
+        }
+    }
+    if span.high && span.high_next {
+        if let Some(next) = spans.get(idx + 1).filter(|n| {
+            n.pattern_idx == span.pattern_idx
+                && n.high
+                && n.char_start < glyphs.len()
+                && (glyphs[n.char_start].pos.y - last_g.pos.y).abs() < 1.0
+        }) {
+            let next_g = glyphs[next.char_start];
+            right_x = right_x.max(galley_pos.x + next_g.pos.x + (1.0 * scale).max(0.5));
+        }
+    }
+    (left_x, right_x)
+}
+
+fn paint_mora_high_bar(
+    painter: &egui::Painter,
+    span: &MoraSpan,
+    coords: (f32, f32, f32),
+    style: PitchPaintStyle,
+) {
+    if !span.high {
+        return;
+    }
+    let (left_x, right_x, overline_y) = coords;
+    let scaled = style.reading_size * style.scale;
+    let stroke = egui::Stroke::new((scaled * 0.065).clamp(1.3, 2.5), COLOR_PITCH_ACCENT);
+    let has_downstep = !span.high_next;
+    let bar_end_x = if has_downstep {
+        right_x + (2.5 * style.scale).max(1.8)
+    } else {
+        right_x
+    };
+    painter.line_segment(
+        [
+            egui::pos2(left_x, overline_y),
+            egui::pos2(bar_end_x, overline_y),
+        ],
+        stroke,
+    );
+    if has_downstep {
+        let tick_len = (scaled * 0.32).max(4.5);
+        painter.line_segment(
+            [
+                egui::pos2(bar_end_x, overline_y),
+                egui::pos2(bar_end_x, overline_y + tick_len),
+            ],
+            stroke,
+        );
+    }
+}
+
+fn paint_mora_nasal_ring(
+    painter: &egui::Painter,
+    galley_pos: egui::Pos2,
+    first_g: &egui::epaint::text::Glyph,
+    style: PitchPaintStyle,
+) {
+    let scaled = style.reading_size * style.scale;
+    let first_right_x = galley_pos.x + first_g.pos.x + first_g.size.x;
+    let first_top_y = galley_pos.y + first_g.pos.y + first_g.uv_rect.offset.y;
+    let nasal_r = (scaled * 0.085).max(1.6);
+    let nasal_center = egui::pos2(first_right_x - nasal_r * 1.35, first_top_y + nasal_r * 1.15);
+    painter.circle_stroke(
+        nasal_center,
+        nasal_r,
+        egui::Stroke::new((1.3 * style.scale).max(1.0), style.color),
+    );
+}
+
+fn paint_mora_devoice_circle(
+    painter: &egui::Painter,
+    galley_pos: egui::Pos2,
+    span_glyphs: &[&egui::epaint::text::Glyph],
+    bounds_and_style: (f32, f32, PitchPaintStyle),
+) {
+    let (left_x, right_x, style) = bounds_and_style;
+    let (mut ink_top, mut ink_bottom) = (f32::MAX, f32::MIN);
+    for g in span_glyphs {
+        let top = galley_pos.y + g.pos.y + g.uv_rect.offset.y;
+        ink_top = ink_top.min(top);
+        ink_bottom = ink_bottom.max(top + g.uv_rect.size.y);
+    }
+    if ink_top >= ink_bottom {
+        return;
+    }
+    let center = egui::pos2((left_x + right_x) * 0.5, (ink_top + ink_bottom) * 0.5);
+    let radius = ((right_x - left_x).max(ink_bottom - ink_top) * 0.52).max(4.0);
+    let stroke = egui::Stroke::new((1.2 * style.scale).max(1.0), style.color);
+    let num_dashes = 12;
+    for i in 0..num_dashes {
+        let a0 = (i as f32 / num_dashes as f32) * std::f32::consts::TAU;
+        let a1 = ((i as f32 + 0.5) / num_dashes as f32) * std::f32::consts::TAU;
+        let p0 = center + egui::vec2(a0.cos(), a0.sin()) * radius;
+        let p1 = center + egui::vec2(a1.cos(), a1.sin()) * radius;
+        painter.line_segment([p0, p1], stroke);
+    }
+}
+
+fn paint_single_mora_accent(
+    painter: &egui::Painter,
+    galley_pos: egui::Pos2,
+    glyphs_and_spans: (&[&egui::epaint::text::Glyph], &[MoraSpan], usize),
+    style: PitchPaintStyle,
+) {
+    let (glyphs, spans, idx) = glyphs_and_spans;
+    let span = &spans[idx];
+    if span.char_start >= span.char_end || span.char_end > glyphs.len() {
+        return;
+    }
+    let scaled_reading_size = style.reading_size * style.scale;
+    let pitch_gap = (scaled_reading_size * 0.16).max(3.5);
+    let first_g = glyphs[span.char_start];
+    let baseline_y = galley_pos.y + first_g.pos.y;
+    let row_min_ink_top =
+        compute_row_min_ink_top(galley_pos, glyphs, spans, (baseline_y, scaled_reading_size));
+    let (left_x, right_x) =
+        connect_adjacent_high_bounds(galley_pos, glyphs, spans, (idx, style.scale));
+    paint_mora_high_bar(
+        painter,
+        span,
+        (left_x, right_x, row_min_ink_top - pitch_gap),
+        style,
+    );
+    if span.is_nasal {
+        paint_mora_nasal_ring(painter, galley_pos, first_g, style);
+    }
+    if span.is_devoice {
+        let span_glyphs = &glyphs[span.char_start..span.char_end];
+        paint_mora_devoice_circle(painter, galley_pos, span_glyphs, (left_x, right_x, style));
+    }
 }
 
 /// Paints pitch accent overlines, downstep ticks (`┐`),
@@ -735,356 +1050,187 @@ pub fn build_headword_reading_pitch_job(
 fn paint_pitch_accents(
     painter: &egui::Painter,
     galley_pos: egui::Pos2,
-    galley: &egui::Galley,
-    spans: &[MoraSpan],
-    reading_size: f32,
-    color: Color32,
+    galley_and_spans: (&egui::Galley, &[MoraSpan]),
+    style: PitchPaintStyle,
 ) {
+    let (galley, spans) = galley_and_spans;
     if spans.is_empty() {
         return;
     }
-
     let glyphs: Vec<_> = galley.rows.iter().flat_map(|r| r.glyphs.iter()).collect();
     if glyphs.is_empty() {
         return;
     }
-
-    let scale = dict_scale();
-    let scaled_reading_size = reading_size * scale;
-    let stroke_width = (scaled_reading_size * 0.065).clamp(1.3, 2.5);
-    let pitch_stroke = egui::Stroke::new(stroke_width, COLOR_PITCH_ACCENT);
-
-    for (idx, span) in spans.iter().enumerate() {
-        if span.char_start >= glyphs.len()
-            || span.char_end > glyphs.len()
-            || span.char_start >= span.char_end
-        {
-            continue;
-        }
-
-        let first_g = glyphs[span.char_start];
-        let last_g = glyphs[span.char_end - 1];
-        let baseline_y = galley_pos.y + first_g.pos.y;
-
-        // Compute uniform overline Y for all morae sharing this row's baseline.
-        let mut row_min_ink_top = baseline_y - scaled_reading_size * 0.76;
-        for other in spans {
-            if other.char_start < glyphs.len() && other.char_end <= glyphs.len() {
-                for g in &glyphs[other.char_start..other.char_end] {
-                    if (galley_pos.y + g.pos.y - baseline_y).abs() < 1.0 {
-                        let ink_top = galley_pos.y + g.pos.y + g.uv_rect.offset.y;
-                        if ink_top < row_min_ink_top {
-                            row_min_ink_top = ink_top;
-                        }
-                    }
-                }
-            }
-        }
-        let pitch_gap = (scaled_reading_size * 0.16).max(3.5);
-        let overline_y = row_min_ink_top - pitch_gap;
-        let tick_len = (scaled_reading_size * 0.32).max(4.5);
-
-        let mut left_x = galley_pos.x + first_g.pos.x + (1.0 * scale).max(0.5);
-        let mut right_x = galley_pos.x + last_g.pos.x + last_g.size.x - (0.5 * scale);
-
-        // Connect seamlessly to the previous high mora in the same pattern on the same row.
-        if span.high && idx > 0 {
-            let prev = &spans[idx - 1];
-            if prev.pattern_idx == span.pattern_idx
-                && prev.high
-                && prev.high_next
-                && prev.char_end <= glyphs.len()
-            {
-                let prev_last_g = glyphs[prev.char_end - 1];
-                if (prev_last_g.pos.y - first_g.pos.y).abs() < 1.0 {
-                    let prev_right_x =
-                        galley_pos.x + prev_last_g.pos.x + prev_last_g.size.x - (0.5 * scale);
-                    left_x = left_x.min(prev_right_x);
-                }
-            }
-        }
-
-        // Connect seamlessly to the next high mora in the same pattern on the same row.
-        if span.high && span.high_next {
-            if let Some(next) = spans.get(idx + 1) {
-                if next.pattern_idx == span.pattern_idx
-                    && next.high
-                    && next.char_start < glyphs.len()
-                {
-                    let next_first_g = glyphs[next.char_start];
-                    if (next_first_g.pos.y - last_g.pos.y).abs() < 1.0 {
-                        let next_left_x =
-                            galley_pos.x + next_first_g.pos.x + (1.0 * scale).max(0.5);
-                        right_x = right_x.max(next_left_x);
-                    }
-                }
-            }
-        }
-
-        // 1. High pitch overline and downstep tick `┐`
-        if span.high {
-            let has_downstep = !span.high_next;
-            let bar_end_x = if has_downstep {
-                right_x + (2.5 * scale).max(1.8)
-            } else {
-                right_x
-            };
-            painter.line_segment(
-                [
-                    egui::pos2(left_x, overline_y),
-                    egui::pos2(bar_end_x, overline_y),
-                ],
-                pitch_stroke,
-            );
-            if has_downstep {
-                painter.line_segment(
-                    [
-                        egui::pos2(bar_end_x, overline_y),
-                        egui::pos2(bar_end_x, overline_y + tick_len),
-                    ],
-                    pitch_stroke,
-                );
-            }
-        }
-
-        // 2. Nasal indicator (handakuten ring `゜` at top-right of first glyph of mora)
-        if span.is_nasal {
-            let first_right_x = galley_pos.x + first_g.pos.x + first_g.size.x;
-            let first_top_y = galley_pos.y + first_g.pos.y + first_g.uv_rect.offset.y;
-            let nasal_r = (scaled_reading_size * 0.085).max(1.6);
-            let nasal_center =
-                egui::pos2(first_right_x - nasal_r * 1.35, first_top_y + nasal_r * 1.15);
-            painter.circle_stroke(
-                nasal_center,
-                nasal_r,
-                egui::Stroke::new((1.3 * scale).max(1.0), color),
-            );
-        }
-
-        // 3. Devoiced indicator (dashed/dotted circle around the mora)
-        if span.is_devoice {
-            let mut ink_top = f32::MAX;
-            let mut ink_bottom = f32::MIN;
-            for g in &glyphs[span.char_start..span.char_end] {
-                let top = galley_pos.y + g.pos.y + g.uv_rect.offset.y;
-                let bottom = top + g.uv_rect.size.y;
-                ink_top = ink_top.min(top);
-                ink_bottom = ink_bottom.max(bottom);
-            }
-            if ink_top < ink_bottom {
-                let center = egui::pos2((left_x + right_x) * 0.5, (ink_top + ink_bottom) * 0.5);
-                let radius = ((right_x - left_x).max(ink_bottom - ink_top) * 0.52).max(4.0);
-                let num_dashes = 12;
-                let devoice_stroke = egui::Stroke::new((1.2 * scale).max(1.0), color);
-                for i in 0..num_dashes {
-                    let a0 = (i as f32 / num_dashes as f32) * std::f32::consts::TAU;
-                    let a1 = ((i as f32 + 0.5) / num_dashes as f32) * std::f32::consts::TAU;
-                    let p0 = center + egui::vec2(a0.cos(), a0.sin()) * radius;
-                    let p1 = center + egui::vec2(a1.cos(), a1.sin()) * radius;
-                    painter.line_segment([p0, p1], devoice_stroke);
-                }
-            }
-        }
+    for idx in 0..spans.len() {
+        paint_single_mora_accent(painter, galley_pos, (&glyphs, spans, idx), style);
     }
+}
+
+fn build_unstripped_pitch_chars(key: &TermKey, pitches: &[PitchAccent]) -> Vec<char> {
+    let mut chars: Vec<char> = key.term.chars().collect();
+    chars.push('【');
+    for (p_idx, pitch) in pitches.iter().enumerate() {
+        if p_idx > 0 {
+            chars.push('・');
+        }
+        chars.extend(effective_pitch_reading(pitch, key).chars());
+    }
+    chars.push('】');
+    chars
 }
 
 /// Renders a headword and its bracketed kana reading with optional pitch accent markers,
 /// preserving typographic baseline alignment.
 pub fn render_headword_and_reading(
     ui: &mut egui::Ui,
-    term: &str,
-    reading: &str,
+    key: &TermKey,
     pitches: &[PitchAccent],
-    term_size: f32,
-    reading_size: f32,
-    term_color: Color32,
-    reading_color: Color32,
+    style: &HeadwordStyle,
 ) -> egui::Response {
-    // Hard drop shadow behind the headword + reading (PC-98 bitmap text look).
-    let shadow = (term_size * dict_scale() * 0.06).max(1.0);
-    if pitches.is_empty() {
-        let mut job = build_headword_reading_job(
-            term,
-            reading,
-            term_size,
-            reading_size,
-            term_color,
-            reading_color,
-        );
-        job.wrap.max_width = ui.available_width();
-        let galley = ui.fonts(|f| f.layout_job(job));
-        let shadow_idx = ui.painter().add(egui::Shape::Noop);
-        let response = ui.label(galley.clone());
-        record_galley_hit(response.rect.min, &galley, None, &[]);
-        set_text_shadow(ui, shadow_idx, response.rect.min, galley, shadow);
-        return response;
-    }
-
-    let (mut job, spans) = build_headword_reading_pitch_job(
-        term,
-        reading,
-        pitches,
-        term_size,
-        reading_size,
-        term_color,
-        reading_color,
-    );
+    let scale = dict_scale();
+    let (mut job, spans) = build_headword_reading_pitch_job(key, pitches, style);
     job.wrap.max_width = ui.available_width();
     let galley = ui.fonts(|f| f.layout_job(job));
     let shadow_idx = ui.painter().add(egui::Shape::Noop);
     let response = ui.label(galley.clone());
-    let unstripped: Option<Vec<char>> = spans.iter().any(|s| s.is_nasal).then(|| {
-        let mut chars: Vec<char> = term.chars().collect();
-        chars.push('【');
-        for (p_idx, pitch) in pitches.iter().enumerate() {
-            if p_idx > 0 {
-                chars.push('・');
-            }
-            let r_str = if !pitch.reading.is_empty() {
-                pitch.reading.as_str()
-            } else if !reading.is_empty() {
-                reading
-            } else {
-                term
-            };
-            chars.extend(r_str.chars());
-        }
-        chars.push('】');
-        chars
-    });
+    let unstripped = spans
+        .iter()
+        .any(|s| s.is_nasal)
+        .then(|| build_unstripped_pitch_chars(key, pitches));
     record_galley_hit(response.rect.min, &galley, unstripped.as_deref(), &[]);
-    set_text_shadow(ui, shadow_idx, response.rect.min, galley.clone(), shadow);
-    paint_pitch_accents(
-        ui.painter(),
-        response.rect.min,
-        &galley,
-        &spans,
-        reading_size,
-        reading_color,
-    );
+    let target = TextShadowTarget {
+        idx: shadow_idx,
+        pos: response.rect.min,
+        offset: (style.term_size * scale * 0.06).max(1.0),
+    };
+    set_text_shadow(ui, target, galley.clone());
+    if !spans.is_empty() {
+        let pitch_style = PitchPaintStyle {
+            reading_size: style.reading_size,
+            color: style.reading_color,
+            scale,
+        };
+        let pos = response.rect.min;
+        paint_pitch_accents(ui.painter(), pos, (&galley, &spans), pitch_style);
+    }
     response
 }
 
-/// Fills the placeholder shape `idx` with a hard, offset shadow copy of `galley`.
-fn set_text_shadow(
-    ui: &egui::Ui,
+struct TextShadowTarget {
     idx: egui::layers::ShapeIdx,
     pos: egui::Pos2,
-    galley: std::sync::Arc<egui::Galley>,
     offset: f32,
-) {
+}
+
+/// Fills the placeholder shape `target.idx` with a hard, offset shadow copy of `galley`.
+fn set_text_shadow(ui: &egui::Ui, target: TextShadowTarget, galley: std::sync::Arc<egui::Galley>) {
     ui.painter().set(
-        idx,
+        target.idx,
         egui::Shape::galley_with_override_text_color(
-            pos + egui::vec2(offset, offset),
+            target.pos + egui::vec2(target.offset, target.offset),
             galley,
             theme::EDGE,
         ),
     );
 }
 
-/// Renders the headword, reading, frequency, deinflection and tag badges of an entry.
-pub fn render_entry_header(ui: &mut egui::Ui, entry: &TermEntry, is_mined: bool) {
-    let scale = dict_scale();
-
-    // Tier 1: Primary lexical info (Headword + Kana reading + Mined badge)
+fn render_header_primary_row(ui: &mut egui::Ui, entry: &TermEntry, is_mined: bool, scale: f32) {
+    let headword_style = HeadwordStyle {
+        term_size: 48.0,
+        reading_size: 34.0,
+        term_color: COLOR_HEADWORD,
+        reading_color: COLOR_READING,
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0 * scale, 4.0 * scale);
+        render_headword_and_reading(ui, &entry.key(), &entry.pitches, &headword_style);
 
-        // Headword + Kana reading (with pitch accent markers when available)
-        render_headword_and_reading(
-            ui,
-            &entry.term,
-            &entry.reading,
-            &entry.pitches,
-            48.0,
-            34.0,
-            COLOR_HEADWORD,
-            COLOR_READING,
-        );
-
-        // Custom Name badge
         if entry.custom_name_id.is_some() {
             render_pill_badge(
                 ui,
                 "Custom Name",
-                theme::CUSTOM_BG,
-                theme::CUSTOM_TEXT,
-                theme::CUSTOM_BORDER,
+                BadgeStyle {
+                    bg: theme::CUSTOM_BG,
+                    fg: theme::CUSTOM_TEXT,
+                    border: theme::CUSTOM_BORDER,
+                },
             );
         }
-
-        // Mined badge / icon if already in the mining bank
         if is_mined {
             render_pill_badge(
                 ui,
                 "✔ Mined",
-                COLOR_MINED_BG,
-                COLOR_MINED_TEXT,
-                COLOR_MINED_BORDER,
+                BadgeStyle {
+                    bg: COLOR_MINED_BG,
+                    fg: COLOR_MINED_TEXT,
+                    border: COLOR_MINED_BORDER,
+                },
             )
             .on_hover_text("Already in the mining bank");
         }
     });
+}
 
-    // Tier 2: Subordinate metadata row (frequency, deinflection trail, part of speech / definition tags)
-    let has_freq = entry.frequency.is_some();
-    let has_deinflect = !entry.inflection_reasons.is_empty();
-    let tags_to_show: Vec<&str> = entry
+const TAG_BADGE_STYLE: BadgeStyle = BadgeStyle {
+    bg: COLOR_TAG_BG,
+    fg: COLOR_TAG_TEXT,
+    border: COLOR_TAG_BORDER,
+};
+const FREQ_BADGE_STYLE: BadgeStyle = BadgeStyle {
+    bg: COLOR_FREQ_BG,
+    fg: COLOR_FREQ_TEXT,
+    border: COLOR_FREQ_BORDER,
+};
+const DEINFLECT_BADGE_STYLE: BadgeStyle = BadgeStyle {
+    bg: COLOR_DEINFLECT_BG,
+    fg: COLOR_DEINFLECT_TEXT,
+    border: theme::DEINFLECT_BORDER,
+};
+
+fn collect_display_tags(entry: &TermEntry) -> Vec<&str> {
+    entry
         .definition_tags
         .as_deref()
         .unwrap_or("")
         .split_whitespace()
         .filter(|t| !t.is_empty() && *t != "★" && *t != "form" && *t != "P")
-        .collect();
-    let has_tags = !tags_to_show.is_empty();
-    let has_custom_tag = entry.custom_tag.is_some();
+        .collect()
+}
 
-    if has_freq || has_deinflect || has_tags || has_custom_tag {
-        ui.add_space(3.0 * scale);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0 * scale, 4.0 * scale);
-
-            // Custom source tag badge
-            if let Some(tag) = &entry.custom_tag {
-                render_pill_badge(
-                    ui,
-                    &format!("🏷 {tag}"),
-                    COLOR_TAG_BG,
-                    COLOR_TAG_TEXT,
-                    COLOR_TAG_BORDER,
-                );
-            }
-
-            // Frequency rank badge
-            if let Some(freq) = &entry.frequency {
-                render_pill_badge(
-                    ui,
-                    &freq.display_text(),
-                    COLOR_FREQ_BG,
-                    COLOR_FREQ_TEXT,
-                    COLOR_FREQ_BORDER,
-                );
-            }
-
-            // Deinflection trail badge
-            if has_deinflect {
-                let trail = entry.inflection_reasons.join(" ← ");
-                render_pill_badge(
-                    ui,
-                    &format!("← {trail}"),
-                    COLOR_DEINFLECT_BG,
-                    COLOR_DEINFLECT_TEXT,
-                    theme::DEINFLECT_BORDER,
-                );
-            }
-
-            // Part-of-speech & definition tags (excluding noise tags like ★ and form)
-            for tag in tags_to_show {
-                render_pill_badge(ui, tag, COLOR_TAG_BG, COLOR_TAG_TEXT, COLOR_TAG_BORDER);
-            }
-        });
+fn render_header_metadata_row(ui: &mut egui::Ui, entry: &TermEntry, scale: f32) {
+    let tags_to_show = collect_display_tags(entry);
+    let has_any = entry.frequency.is_some()
+        || !entry.inflection_reasons.is_empty()
+        || !tags_to_show.is_empty()
+        || entry.custom_tag.is_some();
+    if !has_any {
+        return;
     }
+
+    ui.add_space(3.0 * scale);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0 * scale, 4.0 * scale);
+        if let Some(tag) = &entry.custom_tag {
+            render_pill_badge(ui, &format!("🏷 {tag}"), TAG_BADGE_STYLE);
+        }
+        if let Some(freq) = &entry.frequency {
+            render_pill_badge(ui, &freq.display_text(), FREQ_BADGE_STYLE);
+        }
+        if !entry.inflection_reasons.is_empty() {
+            let trail = entry.inflection_reasons.join(" ← ");
+            render_pill_badge(ui, &format!("← {trail}"), DEINFLECT_BADGE_STYLE);
+        }
+        for tag in tags_to_show {
+            render_pill_badge(ui, tag, TAG_BADGE_STYLE);
+        }
+    });
+}
+
+/// Renders the headword, reading, frequency, deinflection and tag badges of an entry.
+pub fn render_entry_header(ui: &mut egui::Ui, entry: &TermEntry, is_mined: bool) {
+    let scale = dict_scale();
+    render_header_primary_row(ui, entry, is_mined, scale);
+    render_header_metadata_row(ui, entry, scale);
 }
 
 /// Pre-parsed formatting span for scale-independent interactive text layout jobs.
@@ -1183,10 +1329,7 @@ pub enum GlossaryNode {
         symbol: String,
         content: Option<PrebuiltInteractiveJob>,
     },
-    RubyItem {
-        base: String,
-        rt: String,
-    },
+    RubyItem(RubyPair),
     Break,
     InlineRubyFlow(Vec<RubySegment>),
     InlineWrapped(PrebuiltInteractiveJob),
@@ -1215,6 +1358,18 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
+fn hash_json_number(n: &serde_json::Number, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    2u8.hash(hasher);
+    if let Some(i) = n.as_i64() {
+        i.hash(hasher);
+    } else if let Some(u) = n.as_u64() {
+        u.hash(hasher);
+    } else if let Some(f) = n.as_f64() {
+        f.to_bits().hash(hasher);
+    }
+}
+
 fn hash_json_value_linear(
     val: &serde_json::Value,
     hasher: &mut impl std::hash::Hasher,
@@ -1227,34 +1382,17 @@ fn hash_json_value_linear(
     }
     match val {
         serde_json::Value::Null => 0u8.hash(hasher),
-        serde_json::Value::Bool(b) => {
-            1u8.hash(hasher);
-            b.hash(hasher);
-        }
-        serde_json::Value::Number(n) => {
-            2u8.hash(hasher);
-            if let Some(i) = n.as_i64() {
-                i.hash(hasher);
-            } else if let Some(u) = n.as_u64() {
-                u.hash(hasher);
-            } else if let Some(f) = n.as_f64() {
-                f.to_bits().hash(hasher);
-            }
-        }
-        serde_json::Value::String(s) => {
-            3u8.hash(hasher);
-            s.hash(hasher);
-        }
+        serde_json::Value::Bool(b) => (1u8, b).hash(hasher),
+        serde_json::Value::Number(n) => hash_json_number(n, hasher),
+        serde_json::Value::String(s) => (3u8, s).hash(hasher),
         serde_json::Value::Array(arr) => {
-            4u8.hash(hasher);
-            arr.len().hash(hasher);
+            (4u8, arr.len()).hash(hasher);
             for item in arr {
                 hash_json_value_linear(item, hasher, depth + 1);
             }
         }
         serde_json::Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
+            (5u8, map.len()).hash(hasher);
             for (k, v) in map {
                 k.hash(hasher);
                 hash_json_value_linear(v, hasher, depth + 1);
@@ -1289,53 +1427,68 @@ fn compute_structured_value_hash(val: &serde_json::Value) -> u64 {
     hasher.finish()
 }
 
+fn promote_glossary_cache_slot(
+    cache: &mut std::collections::VecDeque<GlossaryIrCacheSlot>,
+    pos: usize,
+    glossary_ptr: Option<usize>,
+) -> std::rc::Rc<[GlossaryNode]> {
+    if pos == 0 && glossary_ptr.is_none() {
+        return cache[0].nodes.clone();
+    }
+    let mut slot = cache.remove(pos).unwrap();
+    if let Some(ptr) = glossary_ptr {
+        slot.glossary_ptr = ptr;
+    }
+    let rc = slot.nodes.clone();
+    cache.push_front(slot);
+    rc
+}
+
+fn lookup_glossary_cache_hit(
+    cache: &mut std::collections::VecDeque<GlossaryIrCacheSlot>,
+    entry: &TermEntry,
+    glossary_ptr: usize,
+) -> Option<std::rc::Rc<[GlossaryNode]>> {
+    let glossary_len = entry.glossary.len();
+    let has_stable_id = entry.sequence != 0 || entry.custom_name_id.is_some();
+    if has_stable_id {
+        if let Some(pos) = cache.iter().position(|slot| {
+            slot.sequence == entry.sequence
+                && slot.custom_name_id == entry.custom_name_id
+                && slot.glossary_ptr == glossary_ptr
+                && slot.glossary_len == glossary_len
+                && slot.term == entry.term
+                && slot.reading == entry.reading
+        }) {
+            return Some(promote_glossary_cache_slot(cache, pos, None));
+        }
+    }
+
+    let content_hash = compute_glossary_slice_hash(&entry.glossary);
+    let pos = cache.iter_mut().position(|slot| {
+        slot.sequence == entry.sequence
+            && slot.custom_name_id == entry.custom_name_id
+            && slot.glossary_len == glossary_len
+            && slot.term == entry.term
+            && slot.reading == entry.reading
+            && *slot
+                .content_hash
+                .get_or_insert_with(|| content_hash.wrapping_add(1))
+                == content_hash
+    })?;
+    Some(promote_glossary_cache_slot(cache, pos, Some(glossary_ptr)))
+}
+
 pub(crate) fn cached_entry_glossary_ir(entry: &TermEntry) -> std::rc::Rc<[GlossaryNode]> {
     let glossary_ptr = entry.glossary.as_ptr() as usize;
     let glossary_len = entry.glossary.len();
-    let has_stable_id = entry.sequence != 0 || entry.custom_name_id.is_some();
 
     GLOSSARY_IR_CACHE.with(|cache_cell| {
+        if let Some(hit) =
+            lookup_glossary_cache_hit(&mut cache_cell.borrow_mut(), entry, glossary_ptr)
         {
-            let mut cache = cache_cell.borrow_mut();
-            if has_stable_id {
-                if let Some(pos) = cache.iter().position(|slot| {
-                    slot.sequence == entry.sequence
-                        && slot.custom_name_id == entry.custom_name_id
-                        && slot.glossary_ptr == glossary_ptr
-                        && slot.glossary_len == glossary_len
-                        && slot.term == entry.term
-                        && slot.reading == entry.reading
-                }) {
-                    if pos > 0 {
-                        let slot = cache.remove(pos).unwrap();
-                        let rc = slot.nodes.clone();
-                        cache.push_front(slot);
-                        return rc;
-                    }
-                    return cache[0].nodes.clone();
-                }
-            }
-
-            let content_hash = compute_glossary_slice_hash(&entry.glossary);
-            if let Some(pos) = cache.iter_mut().position(|slot| {
-                slot.sequence == entry.sequence
-                    && slot.custom_name_id == entry.custom_name_id
-                    && slot.glossary_len == glossary_len
-                    && slot.term == entry.term
-                    && slot.reading == entry.reading
-                    && *slot
-                        .content_hash
-                        .get_or_insert_with(|| content_hash.wrapping_add(1))
-                        == content_hash
-            }) {
-                let mut slot = cache.remove(pos).unwrap();
-                slot.glossary_ptr = glossary_ptr;
-                let rc = slot.nodes.clone();
-                cache.push_front(slot);
-                return rc;
-            }
+            return hit;
         }
-
         let content_hash = compute_glossary_slice_hash(&entry.glossary);
         let parsed: std::rc::Rc<[GlossaryNode]> = parse_entry_glossaries(entry).into();
         let mut cache = cache_cell.borrow_mut();
@@ -1356,16 +1509,32 @@ pub(crate) fn cached_entry_glossary_ir(entry: &TermEntry) -> std::rc::Rc<[Glossa
     })
 }
 
+fn parse_custom_name_glossaries(entry: &TermEntry) -> Vec<GlossaryNode> {
+    match entry.glossary.first() {
+        Some(GlossaryEntry::Text(notes)) if !notes.trim().is_empty() => {
+            vec![GlossaryNode::CustomNameNotes(notes.clone())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_structured_glossary_item(val: &serde_json::Value, nodes: &mut Vec<GlossaryNode>) {
+    if let Some((term, reasons)) = as_deinflection_glossary(val) {
+        let text = if reasons.is_empty() {
+            term.to_string()
+        } else {
+            format!("{term}  ({})", reasons.join(", "))
+        };
+        nodes.push(GlossaryNode::Deinflection(text));
+    } else {
+        parse_structured_entry_inner(val, nodes, 0);
+    }
+}
+
 /// Parses all glossaries / senses of a `TermEntry` into compact `GlossaryNode` IR.
 pub fn parse_entry_glossaries(entry: &TermEntry) -> Vec<GlossaryNode> {
     if entry.custom_name_id.is_some() {
-        let mut out = Vec::new();
-        if let Some(GlossaryEntry::Text(notes)) = entry.glossary.first() {
-            if !notes.trim().is_empty() {
-                out.push(GlossaryNode::CustomNameNotes(notes.clone()));
-            }
-        }
-        return out;
+        return parse_custom_name_glossaries(entry);
     }
 
     let mut nodes = Vec::with_capacity(entry.glossary.len());
@@ -1378,23 +1547,17 @@ pub fn parse_entry_glossaries(entry: &TermEntry) -> Vec<GlossaryNode> {
                     job: parse_plain_html_job(text),
                 });
             }
-            GlossaryEntry::Structured(val) => {
-                if let Some((term, reasons)) = as_deinflection_glossary(val) {
-                    // Yomitan "deinflection" glossary item `[term, [reasons...]]`, e.g.
-                    // Jitendex redirects: ["熱い", ["redirected from あっつい"]].
-                    let text = if reasons.is_empty() {
-                        term.to_string()
-                    } else {
-                        format!("{term}  ({})", reasons.join(", "))
-                    };
-                    nodes.push(GlossaryNode::Deinflection(text));
-                } else {
-                    parse_structured_entry_inner(val, &mut nodes, 0);
-                }
-            }
+            GlossaryEntry::Structured(val) => parse_structured_glossary_item(val, &mut nodes),
         }
     }
     nodes
+}
+
+fn json_data_content(obj: &serde_json::Map<String, serde_json::Value>) -> &str {
+    obj.get("data")
+        .and_then(|d| d.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
 }
 
 /// Parses a standalone Yomitan / Jitendex structured JSON value into `GlossaryNode` IR.
@@ -1402,6 +1565,33 @@ pub fn parse_structured_entry(val: &serde_json::Value) -> Vec<GlossaryNode> {
     let mut nodes = Vec::new();
     parse_structured_entry_inner(val, &mut nodes, 0);
     nodes
+}
+
+fn dispatch_structured_object(
+    val: &serde_json::Value,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<GlossaryNode>,
+    depth: usize,
+) {
+    match json_data_content(obj) {
+        "sense-groups" => {
+            if let Some(content) = obj.get("content") {
+                parse_sense_groups(content, out);
+            }
+        }
+        "sense-group" => out.push(parse_single_sense_group(val)),
+        "forms" => {
+            if let Some(forms_node) = parse_forms(val) {
+                out.push(forms_node);
+            }
+        }
+        "attribution" => {
+            if let Some(attr_node) = parse_attribution(val) {
+                out.push(attr_node);
+            }
+        }
+        _ => parse_generic_node(val, out, depth + 1),
+    }
 }
 
 fn parse_structured_entry_inner(
@@ -1418,50 +1608,34 @@ fn parse_structured_entry_inner(
         }
         return;
     }
-
     let Some(obj) = val.as_object() else {
         if let Some(s) = val.as_str() {
             out.push(GlossaryNode::PlainHtml(parse_plain_html_job(s)));
         }
         return;
     };
-
-    let content_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if content_type == "structured-content" {
+    if obj.get("type").and_then(|v| v.as_str()) == Some("structured-content") {
         if let Some(content) = obj.get("content") {
             parse_structured_entry_inner(content, out, depth + 1);
         }
         return;
     }
+    dispatch_structured_object(val, obj, out, depth);
+}
 
-    let data_content = obj
-        .get("data")
-        .and_then(|d| d.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("");
-
-    match data_content {
-        "sense-groups" => {
-            if let Some(content) = obj.get("content") {
-                parse_sense_groups(content, out);
-            }
-        }
-        "sense-group" => {
-            out.push(parse_single_sense_group(val));
-        }
+fn parse_sense_group_item(item: &serde_json::Value, out: &mut Vec<GlossaryNode>) {
+    let Some(obj) = item.as_object() else {
+        parse_generic_node(item, out, 0);
+        return;
+    };
+    match json_data_content(obj) {
+        "sense-group" => out.push(parse_single_sense_group(item)),
         "forms" => {
-            if let Some(forms_node) = parse_forms(val) {
+            if let Some(forms_node) = parse_forms(item) {
                 out.push(forms_node);
             }
         }
-        "attribution" => {
-            if let Some(attr_node) = parse_attribution(val) {
-                out.push(attr_node);
-            }
-        }
-        _ => {
-            parse_generic_node(val, out, depth + 1);
-        }
+        _ => parse_generic_node(item, out, 0),
     }
 }
 
@@ -1469,29 +1643,10 @@ fn parse_sense_groups(content: &serde_json::Value, out: &mut Vec<GlossaryNode>) 
     match content {
         serde_json::Value::Array(arr) => {
             for item in arr {
-                if let Some(obj) = item.as_object() {
-                    let dc = obj
-                        .get("data")
-                        .and_then(|d| d.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-                    match dc {
-                        "sense-group" => out.push(parse_single_sense_group(item)),
-                        "forms" => {
-                            if let Some(forms_node) = parse_forms(item) {
-                                out.push(forms_node);
-                            }
-                        }
-                        _ => parse_generic_node(item, out, 0),
-                    }
-                } else {
-                    parse_generic_node(item, out, 0);
-                }
+                parse_sense_group_item(item, out);
             }
         }
-        serde_json::Value::Object(_) => {
-            out.push(parse_single_sense_group(content));
-        }
+        serde_json::Value::Object(_) => out.push(parse_single_sense_group(content)),
         _ => {}
     }
 }
@@ -1503,109 +1658,108 @@ fn parse_single_sense_group(group: &serde_json::Value) -> GlossaryNode {
     let mut sense_vals = Vec::new();
     collect_nodes_by_data_content(group, "sense", &mut sense_vals);
 
-    let mut senses = Vec::with_capacity(sense_vals.len());
-    for (s_idx, sense_val) in sense_vals.iter().enumerate() {
-        senses.push(parse_sense(sense_val, s_idx));
-    }
+    let senses = sense_vals
+        .iter()
+        .enumerate()
+        .map(|(s_idx, sense_val)| parse_sense(sense_val, s_idx))
+        .collect();
 
     GlossaryNode::SenseGroup { tags, senses }
 }
 
-fn parse_sense(sense_val: &serde_json::Value, index: usize) -> ParsedSenseNode {
-    let sense = sense_val.as_object();
-
-    let list_style = sense
+fn resolve_sense_number(sense_val: &serde_json::Value, index: usize) -> String {
+    let list_style = sense_val
+        .as_object()
         .and_then(|s| s.get("style"))
         .and_then(|s| s.get("listStyleType"))
         .and_then(|t| t.as_str())
         .map(|s| s.trim_matches('"'))
         .unwrap_or("");
-
-    let sense_num = if !list_style.is_empty() && list_style != "none" {
+    if !list_style.is_empty() && list_style != "none" {
         list_style.to_string()
     } else if index < CIRCLED_NUMBERS.len() {
         CIRCLED_NUMBERS[index].to_string()
     } else {
         format!("{}.", index + 1)
-    };
+    }
+}
 
+fn parse_sense_notes(sense_val: &serde_json::Value) -> Vec<String> {
+    let mut note_vals = Vec::new();
+    collect_nodes_by_data_content(sense_val, "sense-note", &mut note_vals);
+    collect_nodes_by_data_content(sense_val, "info-gloss", &mut note_vals);
+    note_vals
+        .into_iter()
+        .filter_map(|note| {
+            let label = find_node_by_data_content(note, "sense-note-label")
+                .or_else(|| find_node_by_data_content(note, "info-gloss-label"))
+                .map(|n| extract_plain_text_from_node(Some(n)))
+                .unwrap_or_else(|| "Note".to_string());
+            let content = find_node_by_data_content(note, "sense-note-content")
+                .or_else(|| find_node_by_data_content(note, "info-gloss-content"))
+                .map(|n| extract_plain_text_from_node(Some(n)))
+                .unwrap_or_default();
+            let note_text = if !content.is_empty() {
+                format!("{label}: {content}")
+            } else {
+                extract_plain_text_from_node(Some(note))
+            };
+            (!note_text.is_empty()).then_some(note_text)
+        })
+        .collect()
+}
+
+fn parse_sense_examples(sense_val: &serde_json::Value) -> Vec<ParsedExampleNode> {
+    let mut example_vals = Vec::new();
+    collect_nodes_by_data_content(sense_val, "example-sentence", &mut example_vals);
+    example_vals
+        .into_iter()
+        .map(|ex| ParsedExampleNode {
+            ja_segments: find_node_by_data_content(ex, "example-sentence-a")
+                .map(extract_ruby_segments)
+                .unwrap_or_default(),
+            en_text: find_node_by_data_content(ex, "example-sentence-b")
+                .map(extract_en_sentence_text)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn parse_sense_xrefs(sense_val: &serde_json::Value) -> Vec<ParsedXrefNode> {
+    let mut xref_vals = Vec::new();
+    collect_nodes_by_data_content(sense_val, "xref", &mut xref_vals);
+    xref_vals
+        .into_iter()
+        .map(|xref| {
+            let target = find_node_by_data_content(xref, "xref-content").map(parse_inline_node_job);
+            let gloss_text = find_node_by_data_content(xref, "xref-glossary")
+                .map(|n| extract_plain_text_from_node(Some(n)))
+                .unwrap_or_default();
+            ParsedXrefNode {
+                target,
+                gloss_display: (!gloss_text.is_empty()).then(|| format!("— {gloss_text}")),
+            }
+        })
+        .collect()
+}
+
+fn parse_sense(sense_val: &serde_json::Value, index: usize) -> ParsedSenseNode {
+    let sense_num = resolve_sense_number(sense_val, index);
     let mut defs = Vec::new();
     if let Some(glossary_node) = find_node_by_data_content(sense_val, "glossary") {
         collect_definitions(glossary_node, &mut defs);
     }
-
     let def_str = if !defs.is_empty() {
         defs.join("; ")
     } else {
         extract_plain_text_excluding_extras(sense_val)
     };
-
-    let mut note_vals = Vec::new();
-    collect_nodes_by_data_content(sense_val, "sense-note", &mut note_vals);
-    collect_nodes_by_data_content(sense_val, "info-gloss", &mut note_vals);
-
-    let mut notes = Vec::new();
-    for note in note_vals {
-        let label = find_node_by_data_content(note, "sense-note-label")
-            .or_else(|| find_node_by_data_content(note, "info-gloss-label"))
-            .map(|n| extract_plain_text_from_node(Some(n)))
-            .unwrap_or_else(|| "Note".to_string());
-
-        let content = find_node_by_data_content(note, "sense-note-content")
-            .or_else(|| find_node_by_data_content(note, "info-gloss-content"))
-            .map(|n| extract_plain_text_from_node(Some(n)))
-            .unwrap_or_default();
-
-        let note_text = if !content.is_empty() {
-            format!("{label}: {content}")
-        } else {
-            extract_plain_text_from_node(Some(note))
-        };
-
-        if !note_text.is_empty() {
-            notes.push(note_text);
-        }
-    }
-
-    let mut example_vals = Vec::new();
-    collect_nodes_by_data_content(sense_val, "example-sentence", &mut example_vals);
-
-    let mut examples = Vec::with_capacity(example_vals.len());
-    for ex in example_vals {
-        let ja_segments = find_node_by_data_content(ex, "example-sentence-a")
-            .map(extract_ruby_segments)
-            .unwrap_or_default();
-        let en_text = find_node_by_data_content(ex, "example-sentence-b")
-            .map(extract_en_sentence_text)
-            .unwrap_or_default();
-        examples.push(ParsedExampleNode {
-            ja_segments,
-            en_text,
-        });
-    }
-
-    let mut xref_vals = Vec::new();
-    collect_nodes_by_data_content(sense_val, "xref", &mut xref_vals);
-
-    let mut xrefs = Vec::with_capacity(xref_vals.len());
-    for xref in xref_vals {
-        let target = find_node_by_data_content(xref, "xref-content").map(parse_inline_node_job);
-        let gloss_text = find_node_by_data_content(xref, "xref-glossary")
-            .map(|n| extract_plain_text_from_node(Some(n)))
-            .unwrap_or_default();
-        let gloss_display = (!gloss_text.is_empty()).then(|| format!("— {gloss_text}"));
-        xrefs.push(ParsedXrefNode {
-            target,
-            gloss_display,
-        });
-    }
-
     ParsedSenseNode {
         sense_num,
         def_str,
-        notes,
-        examples,
-        xrefs,
+        notes: parse_sense_notes(sense_val),
+        examples: parse_sense_examples(sense_val),
+        xrefs: parse_sense_xrefs(sense_val),
     }
 }
 
@@ -1617,7 +1771,83 @@ fn parse_forms(forms_val: &serde_json::Value) -> Option<GlossaryNode> {
 
 fn parse_attribution(attr_val: &serde_json::Value) -> Option<GlossaryNode> {
     let text = extract_plain_text_from_node(Some(attr_val));
-    (!text.is_empty()).then(|| GlossaryNode::Attribution(text))
+    (!text.is_empty()).then_some(GlossaryNode::Attribution(text))
+}
+
+fn parse_inline_or_nested(content: &serde_json::Value, out: &mut Vec<GlossaryNode>, depth: usize) {
+    if content.is_string() || !is_inline_only(content) {
+        parse_generic_node(content, out, depth + 1);
+        return;
+    }
+    if contains_ruby(content) {
+        let mut segments = extract_ruby_segments(content);
+        normalize_glyphs(&mut segments);
+        out.push(GlossaryNode::InlineRubyFlow(segments));
+    } else {
+        out.push(GlossaryNode::InlineWrapped(parse_inline_node_job(content)));
+    }
+}
+
+fn parse_generic_list_item(map: &serde_json::Map<String, serde_json::Value>) -> GlossaryNode {
+    let symbol = map
+        .get("style")
+        .and_then(|s| s.get("listStyleType"))
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim_matches('"'))
+        .unwrap_or("•")
+        .to_string();
+    let content = map.get("content").map(parse_inline_node_job);
+    GlossaryNode::ListItem { symbol, content }
+}
+
+fn parse_wrapped_children(
+    map: &serde_json::Map<String, serde_json::Value>,
+    depth: usize,
+    inline_capable: bool,
+) -> Vec<GlossaryNode> {
+    let Some(content) = map.get("content") else {
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    if inline_capable {
+        parse_inline_or_nested(content, &mut children, depth);
+    } else {
+        parse_generic_node(content, &mut children, depth + 1);
+    }
+    children
+}
+
+fn parse_generic_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<GlossaryNode>,
+    depth: usize,
+) {
+    let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    match tag {
+        "ul" | "ol" => {
+            let children = parse_wrapped_children(map, depth, false);
+            if !children.is_empty() {
+                out.push(GlossaryNode::Group(children));
+            }
+        }
+        "li" => out.push(parse_generic_list_item(map)),
+        "ruby" => {
+            let (base, rt) = extract_ruby_components(map);
+            out.push(GlossaryNode::RubyItem(RubyPair { base, rt }));
+        }
+        "br" => out.push(GlossaryNode::Break),
+        "table" => {
+            let children = parse_wrapped_children(map, depth, true);
+            if !children.is_empty() {
+                out.push(GlossaryNode::Table(children));
+            }
+        }
+        _ => {
+            if let Some(content) = map.get("content") {
+                parse_inline_or_nested(content, out, depth);
+            }
+        }
+    }
 }
 
 fn parse_generic_node(node: &serde_json::Value, out: &mut Vec<GlossaryNode>, depth: usize) {
@@ -1633,75 +1863,7 @@ fn parse_generic_node(node: &serde_json::Value, out: &mut Vec<GlossaryNode>, dep
                 parse_generic_node(child, out, depth + 1);
             }
         }
-        serde_json::Value::Object(map) => {
-            let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            match tag {
-                "ul" | "ol" => {
-                    if let Some(content) = map.get("content") {
-                        let mut children = Vec::new();
-                        parse_generic_node(content, &mut children, depth + 1);
-                        if !children.is_empty() {
-                            out.push(GlossaryNode::Group(children));
-                        }
-                    }
-                }
-                "li" => {
-                    let symbol = map
-                        .get("style")
-                        .and_then(|s| s.get("listStyleType"))
-                        .and_then(|t| t.as_str())
-                        .map(|s| s.trim_matches('"'))
-                        .unwrap_or("•")
-                        .to_string();
-                    let content = map.get("content").map(parse_inline_node_job);
-                    out.push(GlossaryNode::ListItem { symbol, content });
-                }
-                "ruby" => {
-                    let (base, rt) = extract_ruby_components(map);
-                    out.push(GlossaryNode::RubyItem { base, rt });
-                }
-                "br" => {
-                    out.push(GlossaryNode::Break);
-                }
-                "table" => {
-                    let Some(content) = map.get("content") else {
-                        return;
-                    };
-                    let mut children = Vec::new();
-                    if !content.is_string() && is_inline_only(content) {
-                        if contains_ruby(content) {
-                            let mut segments = extract_ruby_segments(content);
-                            normalize_glyphs(&mut segments);
-                            children.push(GlossaryNode::InlineRubyFlow(segments));
-                        } else {
-                            children
-                                .push(GlossaryNode::InlineWrapped(parse_inline_node_job(content)));
-                        }
-                    } else {
-                        parse_generic_node(content, &mut children, depth + 1);
-                    }
-                    if !children.is_empty() {
-                        out.push(GlossaryNode::Table(children));
-                    }
-                }
-                _ => {
-                    let Some(content) = map.get("content") else {
-                        return;
-                    };
-                    if !content.is_string() && is_inline_only(content) {
-                        if contains_ruby(content) {
-                            let mut segments = extract_ruby_segments(content);
-                            normalize_glyphs(&mut segments);
-                            out.push(GlossaryNode::InlineRubyFlow(segments));
-                        } else {
-                            out.push(GlossaryNode::InlineWrapped(parse_inline_node_job(content)));
-                        }
-                    } else {
-                        parse_generic_node(content, out, depth + 1);
-                    }
-                }
-            }
-        }
+        serde_json::Value::Object(map) => parse_generic_object(map, out, depth),
         _ => {}
     }
 }
@@ -1719,6 +1881,69 @@ fn render_prebuilt_interactive_job(ui: &mut egui::Ui, prebuilt: &PrebuiltInterac
     }
 }
 
+fn render_numbered_text_node(
+    ui: &mut egui::Ui,
+    number_prefix: Option<&str>,
+    job: &PrebuiltInteractiveJob,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if let Some(prefix) = number_prefix {
+            ui.label(
+                RichText::new(prefix)
+                    .font(dict_font(34.0))
+                    .strong()
+                    .color(COLOR_READING),
+            );
+        }
+        render_prebuilt_interactive_job(ui, job);
+    });
+    ui.add_space(4.0);
+}
+
+fn render_sense_group_node(ui: &mut egui::Ui, tags: &[String], senses: &[ParsedSenseNode]) {
+    if !tags.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for tag in tags {
+                render_pill_badge(ui, tag, TAG_BADGE_STYLE);
+            }
+        });
+        ui.add_space(4.0);
+    }
+    for sense in senses {
+        render_parsed_sense(ui, sense);
+    }
+}
+
+fn render_forms_node(ui: &mut egui::Ui, forms_str: &str) {
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Forms: ")
+                .font(dict_font(30.0))
+                .strong()
+                .color(COLOR_MUTED),
+        );
+        render_interactive_text(ui, forms_str, dict_font(32.0), COLOR_HEADWORD);
+    });
+}
+
+fn render_list_item_node(
+    ui: &mut egui::Ui,
+    symbol: &str,
+    content: Option<&PrebuiltInteractiveJob>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(symbol)
+                .font(dict_font(30.0))
+                .color(COLOR_MUTED),
+        );
+        if let Some(job) = content {
+            render_prebuilt_interactive_job(ui, job);
+        }
+    });
+}
+
 fn render_glossary_node(ui: &mut egui::Ui, node: &GlossaryNode) {
     match node {
         GlossaryNode::CustomNameNotes(notes) => {
@@ -1727,76 +1952,25 @@ fn render_glossary_node(ui: &mut egui::Ui, node: &GlossaryNode) {
             });
         }
         GlossaryNode::NumberedText { number_prefix, job } => {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(prefix) = number_prefix {
-                    ui.label(
-                        RichText::new(prefix)
-                            .font(dict_font(34.0))
-                            .strong()
-                            .color(COLOR_READING),
-                    );
-                }
-                render_prebuilt_interactive_job(ui, job);
-            });
-            ui.add_space(4.0);
+            render_numbered_text_node(ui, number_prefix.as_deref(), job);
         }
-        GlossaryNode::PlainHtml(job) => {
-            render_prebuilt_interactive_job(ui, job);
-        }
+        GlossaryNode::PlainHtml(job) => render_prebuilt_interactive_job(ui, job),
         GlossaryNode::Deinflection(text) => {
             render_interactive_text(ui, text, dict_font(28.0), COLOR_MUTED);
             ui.add_space(4.0);
         }
-        GlossaryNode::SenseGroup { tags, senses } => {
-            if !tags.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for tag in tags {
-                        render_pill_badge(ui, tag, COLOR_TAG_BG, COLOR_TAG_TEXT, COLOR_TAG_BORDER);
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            for sense in senses {
-                render_parsed_sense(ui, sense);
-            }
-        }
-        GlossaryNode::Forms(forms_str) => {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Forms: ")
-                        .font(dict_font(30.0))
-                        .strong()
-                        .color(COLOR_MUTED),
-                );
-                render_interactive_text(ui, forms_str, dict_font(32.0), COLOR_HEADWORD);
-            });
-        }
+        GlossaryNode::SenseGroup { tags, senses } => render_sense_group_node(ui, tags, senses),
+        GlossaryNode::Forms(forms_str) => render_forms_node(ui, forms_str),
         GlossaryNode::Attribution(text) => {
             ui.add_space(6.0);
             ui.label(RichText::new(text).font(dict_font(24.0)).color(COLOR_MUTED));
         }
         GlossaryNode::ListItem { symbol, content } => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(symbol)
-                        .font(dict_font(30.0))
-                        .color(COLOR_MUTED),
-                );
-                if let Some(job) = content {
-                    render_prebuilt_interactive_job(ui, job);
-                }
-            });
+            render_list_item_node(ui, symbol, content.as_ref());
         }
-        GlossaryNode::RubyItem { base, rt } => {
-            render_ruby_item(ui, base, rt);
-        }
-        GlossaryNode::Break => {
-            ui.add_space(2.0);
-        }
-        GlossaryNode::InlineRubyFlow(segments) => {
-            render_ruby_flow(ui, segments, None);
-        }
+        GlossaryNode::RubyItem(ruby) => render_ruby_item(ui, ruby),
+        GlossaryNode::Break => ui.add_space(2.0),
+        GlossaryNode::InlineRubyFlow(segments) => render_ruby_flow(ui, segments, None),
         GlossaryNode::InlineWrapped(job) => {
             ui.horizontal_wrapped(|ui| render_prebuilt_interactive_job(ui, job));
         }
@@ -1804,6 +1978,57 @@ fn render_glossary_node(ui: &mut egui::Ui, node: &GlossaryNode) {
             render_glossary_nodes(ui, children);
         }
     }
+}
+
+fn render_parsed_sense_example(ui: &mut egui::Ui, ex: &ParsedExampleNode) {
+    ui.add_space(4.0);
+    let frame_resp = egui::Frame::none()
+        .fill(COLOR_EXAMPLE_BG)
+        .rounding(egui::Rounding::ZERO)
+        .stroke(egui::Stroke::NONE)
+        .inner_margin(egui::Margin {
+            left: 14.0,
+            right: 10.0,
+            top: 6.0,
+            bottom: 6.0,
+        })
+        .show(ui, |ui| {
+            if !ex.ja_segments.is_empty() {
+                render_ruby_flow(ui, &ex.ja_segments, Some("例  "));
+            }
+            if !ex.en_text.is_empty() {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&ex.en_text)
+                            .font(dict_font(27.0))
+                            .italics()
+                            .color(COLOR_EXAMPLE_EN),
+                    );
+                });
+            }
+        });
+    let r = frame_resp.response.rect;
+    ui.painter().vline(
+        r.min.x + 2.0,
+        r.y_range(),
+        egui::Stroke::new(4.0_f32, theme::EXAMPLE_ACCENT),
+    );
+}
+
+fn render_parsed_sense_xref(ui: &mut egui::Ui, xref: &ParsedXrefNode) {
+    ui.add_space(3.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(20.0);
+        ui.label(RichText::new("🔗").font(dict_font(28.0)).color(COLOR_MUTED));
+        if let Some(target) = &xref.target {
+            render_prebuilt_interactive_job(ui, target);
+        }
+        if let Some(gloss_display) = &xref.gloss_display {
+            render_interactive_text(ui, gloss_display, dict_font(30.0), COLOR_TAG_TEXT);
+        }
+    });
 }
 
 fn render_parsed_sense(ui: &mut egui::Ui, sense: &ParsedSenseNode) {
@@ -1816,7 +2041,6 @@ fn render_parsed_sense(ui: &mut egui::Ui, sense: &ParsedSenseNode) {
         );
         render_interactive_text(ui, &sense.def_str, dict_font(34.0), COLOR_DEFINITION);
     });
-
     for note_text in &sense.notes {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -1825,59 +2049,12 @@ fn render_parsed_sense(ui: &mut egui::Ui, sense: &ParsedSenseNode) {
             render_interactive_text(ui, note_text, dict_font(30.0), COLOR_TAG_TEXT);
         });
     }
-
     for ex in &sense.examples {
-        ui.add_space(4.0);
-        let accent_color = theme::EXAMPLE_ACCENT;
-        let frame_resp = egui::Frame::none()
-            .fill(COLOR_EXAMPLE_BG)
-            .rounding(egui::Rounding::ZERO)
-            .stroke(egui::Stroke::NONE)
-            .inner_margin(egui::Margin {
-                left: 14.0,
-                right: 10.0,
-                top: 6.0,
-                bottom: 6.0,
-            })
-            .show(ui, |ui| {
-                if !ex.ja_segments.is_empty() {
-                    render_ruby_flow(ui, &ex.ja_segments, Some("例  "));
-                }
-                if !ex.en_text.is_empty() {
-                    ui.add_space(3.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&ex.en_text)
-                                .font(dict_font(27.0))
-                                .italics()
-                                .color(COLOR_EXAMPLE_EN),
-                        );
-                    });
-                }
-            });
-        let r = frame_resp.response.rect;
-        ui.painter().vline(
-            r.min.x + 2.0,
-            r.y_range(),
-            egui::Stroke::new(4.0_f32, accent_color),
-        );
+        render_parsed_sense_example(ui, ex);
     }
-
     for xref in &sense.xrefs {
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(20.0);
-            ui.label(RichText::new("🔗").font(dict_font(28.0)).color(COLOR_MUTED));
-            if let Some(target) = &xref.target {
-                render_prebuilt_interactive_job(ui, target);
-            }
-            if let Some(gloss_display) = &xref.gloss_display {
-                render_interactive_text(ui, gloss_display, dict_font(30.0), COLOR_TAG_TEXT);
-            }
-        });
+        render_parsed_sense_xref(ui, xref);
     }
-
     ui.add_space(6.0);
 }
 
@@ -1903,17 +2080,13 @@ fn as_deinflection_glossary(val: &serde_json::Value) -> Option<(&str, Vec<&str>)
 }
 
 /// Renders a small square-edged chip badge (e.g. for tags or deinflections).
-pub fn render_pill_badge(
-    ui: &mut egui::Ui,
-    text: &str,
-    bg: Color32,
-    fg: Color32,
-    border: Color32,
-) -> egui::Response {
+pub fn render_pill_badge(ui: &mut egui::Ui, text: &str, style: BadgeStyle) -> egui::Response {
     let scale = dict_scale();
     let padding = egui::vec2(10.0, 4.0) * scale;
     let font_id = dict_font(23.0);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font_id, fg);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font_id, style.fg);
 
     let desired_size = galley.size() + padding * 2.0;
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
@@ -1921,12 +2094,12 @@ pub fn render_pill_badge(
     ui.painter().rect(
         rect,
         0.0,
-        bg,
-        egui::Stroke::new((2.0 * scale).max(1.0), border),
+        style.bg,
+        egui::Stroke::new((2.0 * scale).max(1.0), style.border),
     );
 
     let text_pos = rect.min + padding;
-    ui.painter().galley(text_pos, galley, fg);
+    ui.painter().galley(text_pos, galley, style.fg);
     response
 }
 
@@ -2049,7 +2222,7 @@ fn render_single_sense_group(ui: &mut egui::Ui, group: &serde_json::Value) {
     if !tags.is_empty() {
         ui.horizontal_wrapped(|ui| {
             for tag in &tags {
-                render_pill_badge(ui, tag, COLOR_TAG_BG, COLOR_TAG_TEXT, COLOR_TAG_BORDER);
+                render_pill_badge(ui, tag, TAG_BADGE_STYLE);
             }
         });
         ui.add_space(4.0);
@@ -2367,6 +2540,29 @@ pub fn extract_ruby_segments(node: &serde_json::Value) -> Vec<RubySegment> {
     segments
 }
 
+fn collect_ruby_object_segments(
+    map: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<RubySegment>,
+    depth: usize,
+) {
+    let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    if tag != "ruby" {
+        if let Some(content) = map.get("content") {
+            collect_ruby_segments_recursive(content, out, depth + 1);
+        }
+        return;
+    }
+    let (base, rt) = extract_ruby_components(map);
+    if base.is_empty() {
+        return;
+    }
+    if !rt.is_empty() {
+        out.push(RubySegment::Ruby { base, rt });
+    } else {
+        push_plain_text_segments(&base, out);
+    }
+}
+
 fn collect_ruby_segments_recursive(
     val: &serde_json::Value,
     out: &mut Vec<RubySegment>,
@@ -2376,51 +2572,46 @@ fn collect_ruby_segments_recursive(
         return;
     }
     match val {
-        serde_json::Value::String(s) => {
-            push_plain_text_segments(s, out);
-        }
+        serde_json::Value::String(s) => push_plain_text_segments(s, out),
         serde_json::Value::Array(arr) => {
             for item in arr {
                 collect_ruby_segments_recursive(item, out, depth + 1);
             }
         }
-        serde_json::Value::Object(map) => {
-            let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            if tag == "ruby" {
-                let (base, rt) = extract_ruby_components(map);
-                if !base.is_empty() {
-                    if !rt.is_empty() {
-                        out.push(RubySegment::Ruby { base, rt });
-                    } else {
-                        push_plain_text_segments(&base, out);
-                    }
-                }
-            } else if let Some(content) = map.get("content") {
-                collect_ruby_segments_recursive(content, out, depth + 1);
-            }
-        }
+        serde_json::Value::Object(map) => collect_ruby_object_segments(map, out, depth),
         _ => {}
     }
+}
+
+fn ruby_rt_glyph_bottom(galley_rt: &egui::Galley) -> f32 {
+    galley_rt
+        .rows
+        .first()
+        .and_then(|r| r.glyphs.first())
+        .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
+        .unwrap_or(galley_rt.size().y * 0.80)
+}
+
+fn ruby_base_glyph_top(galley_base: &egui::Galley) -> f32 {
+    galley_base
+        .rows
+        .first()
+        .and_then(|r| r.glyphs.first())
+        .map(|g| g.pos.y + g.uv_rect.offset.y)
+        .unwrap_or(galley_base.size().y * 0.18)
 }
 
 /// Calculates vertical placement for ruby furigana snugly atop base kanji.
 /// Returns `(base_y_offset, total_h)`.
 pub fn calculate_ruby_metrics(sample_rt: &egui::Galley, sample_base: &egui::Galley) -> (f32, f32) {
-    let rt_bottom = sample_rt
-        .rows
-        .first()
-        .and_then(|r| r.glyphs.first())
-        .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
-        .unwrap_or(sample_rt.size().y * 0.80);
-
+    let rt_bottom = ruby_rt_glyph_bottom(sample_rt);
     let (base_top, base_bottom) = sample_base
         .rows
         .first()
         .and_then(|r| r.glyphs.first())
         .map(|g| {
             let top = g.pos.y + g.uv_rect.offset.y;
-            let bottom = top + g.uv_rect.size.y;
-            (top, bottom)
+            (top, top + g.uv_rect.size.y)
         })
         .unwrap_or((sample_base.size().y * 0.18, sample_base.size().y * 0.84));
 
@@ -2432,72 +2623,69 @@ pub fn calculate_ruby_metrics(sample_rt: &egui::Galley, sample_base: &egui::Gall
     (base_y_offset, total_h)
 }
 
+fn push_ruby_placed_chars(
+    out: &mut Vec<PlacedPopupChar>,
+    rect: egui::Rect,
+    base_pos: egui::Pos2,
+    galley_and_row: (&egui::Galley, usize),
+) {
+    let (galley_base, row_idx) = galley_and_row;
+    for row in &galley_base.rows {
+        let n = row.glyphs.len();
+        for (i, g) in row.glyphs.iter().enumerate() {
+            let mut min_x = base_pos.x + g.pos.x;
+            let mut max_x = min_x + g.size.x;
+            if i == 0 {
+                min_x = min_x.min(rect.min.x);
+            }
+            if i + 1 == n {
+                max_x = max_x.max(rect.max.x);
+            }
+            out.push(PlacedPopupChar {
+                ch: g.chr,
+                rect: egui::Rect::from_min_max(
+                    egui::pos2(min_x, rect.min.y),
+                    egui::pos2(max_x, rect.max.y),
+                ),
+                row_idx,
+            });
+        }
+    }
+}
+
 /// Renders a single ruby element with furigana placed directly on top of the kanji.
-pub fn render_ruby_item(ui: &mut egui::Ui, base: &str, rt: &str) {
-    if base.is_empty() {
+pub fn render_ruby_item(ui: &mut egui::Ui, ruby: &RubyPair) {
+    if ruby.base.is_empty() {
         return;
     }
-    let font_base = dict_font(38.0);
-    let font_rt = dict_font(20.0);
     let galley_rt = ui
         .painter()
-        .layout_no_wrap(rt.to_string(), font_rt.clone(), COLOR_RUBY);
+        .layout_no_wrap(ruby.rt.clone(), dict_font(20.0), COLOR_RUBY);
     let galley_base =
         ui.painter()
-            .layout_no_wrap(base.to_string(), font_base.clone(), COLOR_EXAMPLE_JA);
+            .layout_no_wrap(ruby.base.clone(), dict_font(38.0), COLOR_EXAMPLE_JA);
     let w = galley_rt.size().x.max(galley_base.size().x);
     if w <= 0.0 {
         return;
     }
     let (base_y_offset, total_h) = calculate_ruby_metrics(&galley_rt, &galley_base);
-
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, total_h), egui::Sense::hover());
 
-    let base_top = galley_base
-        .rows
-        .first()
-        .and_then(|r| r.glyphs.first())
-        .map(|g| g.pos.y + g.uv_rect.offset.y)
-        .unwrap_or(galley_base.size().y * 0.18);
-    let rt_glyph_bottom = galley_rt
-        .rows
-        .first()
-        .and_then(|r| r.glyphs.first())
-        .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
-        .unwrap_or(galley_rt.size().y * 0.80);
-    let ruby_gap = 2.0;
-    let target_bottom = base_y_offset + base_top - ruby_gap;
-    let rt_y = (target_bottom - rt_glyph_bottom).max(0.0);
-
-    let rt_x = rect.min.x + (w - galley_rt.size().x) / 2.0;
-    let rt_pos = egui::pos2(rt_x, rect.min.y + rt_y);
+    let target_bottom = base_y_offset + ruby_base_glyph_top(&galley_base) - 2.0;
+    let rt_y = (target_bottom - ruby_rt_glyph_bottom(&galley_rt)).max(0.0);
+    let rt_pos = egui::pos2(
+        rect.min.x + (w - galley_rt.size().x) / 2.0,
+        rect.min.y + rt_y,
+    );
     ui.painter().galley(rt_pos, galley_rt, COLOR_RUBY);
 
-    let base_x = rect.min.x + (w - galley_base.size().x) / 2.0;
-    let base_pos = egui::pos2(base_x, rect.min.y + base_y_offset);
+    let base_pos = egui::pos2(
+        rect.min.x + (w - galley_base.size().x) / 2.0,
+        rect.min.y + base_y_offset,
+    );
     if is_popup_hover_probe_active() {
         let mut placed_chars = Vec::new();
-        for row in &galley_base.rows {
-            let n = row.glyphs.len();
-            for (i, g) in row.glyphs.iter().enumerate() {
-                let mut min_x = base_pos.x + g.pos.x;
-                let mut max_x = min_x + g.size.x;
-                if i == 0 {
-                    min_x = min_x.min(rect.min.x);
-                }
-                if i + 1 == n {
-                    max_x = max_x.max(rect.max.x);
-                }
-                placed_chars.push(PlacedPopupChar {
-                    ch: g.chr,
-                    rect: egui::Rect::from_min_max(
-                        egui::pos2(min_x, rect.min.y),
-                        egui::pos2(max_x, rect.max.y),
-                    ),
-                    row_idx: 0,
-                });
-            }
-        }
+        push_ruby_placed_chars(&mut placed_chars, rect, base_pos, (&galley_base, 0));
         record_placed_chars_hit(placed_chars);
     }
     ui.painter().galley(base_pos, galley_base, COLOR_EXAMPLE_JA);
@@ -2509,16 +2697,185 @@ pub fn render_ruby_sentence(ui: &mut egui::Ui, node: &serde_json::Value) {
     render_ruby_flow(ui, &segments, Some("例  "));
 }
 
+struct RubyFlowMetrics {
+    font_base: FontId,
+    font_rt: FontId,
+    base_y_offset: f32,
+    total_h: f32,
+    target_bottom: f32,
+}
+
+struct RubyProbeTracker {
+    active: bool,
+    placed_chars: Vec<PlacedPopupChar>,
+    current_line_y: Option<f32>,
+    line_idx: usize,
+}
+
+impl RubyProbeTracker {
+    fn new() -> Self {
+        Self {
+            active: is_popup_hover_probe_active(),
+            placed_chars: Vec::new(),
+            current_line_y: None,
+            line_idx: 0,
+        }
+    }
+
+    fn advance_line(&mut self, rect_min_y: f32) {
+        if !self.active {
+            return;
+        }
+        match self.current_line_y {
+            Some(prev_y) if (rect_min_y - prev_y).abs() > 4.0 => {
+                self.line_idx += 1;
+                self.current_line_y = Some(rect_min_y);
+            }
+            None => self.current_line_y = Some(rect_min_y),
+            _ => {}
+        }
+    }
+
+    fn record_plain(&mut self, rect: egui::Rect, base_pos: egui::Pos2, galley: &egui::Galley) {
+        if !self.active {
+            return;
+        }
+        for row in &galley.rows {
+            for g in &row.glyphs {
+                let min_x = base_pos.x + g.pos.x;
+                let max_x = min_x + g.size.x;
+                self.placed_chars.push(PlacedPopupChar {
+                    ch: g.chr,
+                    rect: egui::Rect::from_min_max(
+                        egui::pos2(min_x, rect.min.y),
+                        egui::pos2(max_x, rect.max.y),
+                    ),
+                    row_idx: self.line_idx,
+                });
+            }
+        }
+    }
+}
+
+fn render_ruby_flow_badge(
+    ui: &mut egui::Ui,
+    badge: &str,
+    sample_base: &egui::Galley,
+    metrics: &RubyFlowMetrics,
+) {
+    let badge_galley = ui
+        .painter()
+        .layout_no_wrap(badge.to_string(), dict_font(28.0), COLOR_MUTED);
+    let badge_y_offset = if let (Some(r_base), Some(r_badge)) =
+        (sample_base.rows.first(), badge_galley.rows.first())
+    {
+        let base_ascent = r_base
+            .glyphs
+            .first()
+            .map(|g| g.ascent)
+            .unwrap_or(sample_base.size().y * 0.77);
+        let badge_ascent = r_badge
+            .glyphs
+            .first()
+            .map(|g| g.ascent)
+            .unwrap_or(badge_galley.size().y * 0.77);
+        metrics.base_y_offset + (base_ascent - badge_ascent)
+    } else {
+        metrics.base_y_offset + (sample_base.size().y - badge_galley.size().y) / 2.0
+    };
+    let (badge_rect, _) = ui.allocate_exact_size(
+        egui::vec2(badge_galley.size().x, metrics.total_h),
+        egui::Sense::hover(),
+    );
+    ui.painter().galley(
+        egui::pos2(badge_rect.min.x, badge_rect.min.y + badge_y_offset),
+        badge_galley,
+        COLOR_MUTED,
+    );
+}
+
+fn render_ruby_flow_ruby_cell(
+    ui: &mut egui::Ui,
+    galleys: (std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>),
+    metrics: &RubyFlowMetrics,
+    tracker: &mut RubyProbeTracker,
+) {
+    let (galley_base, galley_rt) = galleys;
+    let w = galley_rt.size().x.max(galley_base.size().x);
+    if w <= 0.0 {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, metrics.total_h), egui::Sense::hover());
+    tracker.advance_line(rect.min.y);
+
+    let rt_y = (metrics.target_bottom - ruby_rt_glyph_bottom(&galley_rt)).max(0.0);
+    let rt_pos = egui::pos2(
+        rect.min.x + (w - galley_rt.size().x) / 2.0,
+        rect.min.y + rt_y,
+    );
+    ui.painter().galley(rt_pos, galley_rt, COLOR_RUBY);
+
+    let base_pos = egui::pos2(
+        rect.min.x + (w - galley_base.size().x) / 2.0,
+        rect.min.y + metrics.base_y_offset,
+    );
+    if tracker.active {
+        push_ruby_placed_chars(
+            &mut tracker.placed_chars,
+            rect,
+            base_pos,
+            (&galley_base, tracker.line_idx),
+        );
+    }
+    ui.painter().galley(base_pos, galley_base, COLOR_EXAMPLE_JA);
+}
+
+fn render_ruby_flow_segment(
+    ui: &mut egui::Ui,
+    seg: &RubySegment,
+    metrics: &RubyFlowMetrics,
+    tracker: &mut RubyProbeTracker,
+) {
+    match seg {
+        RubySegment::Ruby { base, rt } => {
+            let galley_rt =
+                ui.painter()
+                    .layout_no_wrap(rt.clone(), metrics.font_rt.clone(), COLOR_RUBY);
+            let galley_base = ui.painter().layout_no_wrap(
+                base.clone(),
+                metrics.font_base.clone(),
+                COLOR_EXAMPLE_JA,
+            );
+            render_ruby_flow_ruby_cell(ui, (galley_base, galley_rt), metrics, tracker);
+        }
+        RubySegment::Plain(text) => {
+            let galley = ui.painter().layout_no_wrap(
+                text.clone(),
+                metrics.font_base.clone(),
+                COLOR_EXAMPLE_JA,
+            );
+            let w = galley.size().x;
+            if w <= 0.0 {
+                return;
+            }
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(w, metrics.total_h), egui::Sense::hover());
+            tracker.advance_line(rect.min.y);
+            let base_pos = egui::pos2(rect.min.x, rect.min.y + metrics.base_y_offset);
+            tracker.record_plain(rect, base_pos, &galley);
+            ui.painter().galley(base_pos, galley, COLOR_EXAMPLE_JA);
+        }
+    }
+}
+
 /// Renders ruby/plain segments as one wrapped line of text, with furigana on top of the
 /// kanji and all text sharing the same baseline. `badge` is an optional muted prefix.
 fn render_ruby_flow(ui: &mut egui::Ui, segments: &[RubySegment], badge: Option<&str>) {
     if segments.is_empty() {
         return;
     }
-
     let font_base = dict_font(38.0);
     let font_rt = dict_font(20.0);
-
     let sample_rt = ui
         .painter()
         .layout_no_wrap("あ".to_string(), font_rt.clone(), COLOR_RUBY);
@@ -2526,174 +2883,26 @@ fn render_ruby_flow(ui: &mut egui::Ui, segments: &[RubySegment], badge: Option<&
         ui.painter()
             .layout_no_wrap("あ".to_string(), font_base.clone(), COLOR_EXAMPLE_JA);
     let (base_y_offset, total_h) = calculate_ruby_metrics(&sample_rt, &sample_base);
-    let base_top = sample_base
-        .rows
-        .first()
-        .and_then(|r| r.glyphs.first())
-        .map(|g| g.pos.y + g.uv_rect.offset.y)
-        .unwrap_or(sample_base.size().y * 0.18);
-    let ruby_gap = 2.0;
-    let target_bottom = base_y_offset + base_top - ruby_gap;
-    let probe_active = is_popup_hover_probe_active();
-    let mut placed_chars: Vec<PlacedPopupChar> = Vec::new();
-    let mut current_line_y: Option<f32> = None;
-    let mut line_idx: usize = 0;
+    let metrics = RubyFlowMetrics {
+        font_base,
+        font_rt,
+        base_y_offset,
+        total_h,
+        target_bottom: base_y_offset + ruby_base_glyph_top(&sample_base) - 2.0,
+    };
+    let mut tracker = RubyProbeTracker::new();
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-
-        // Render the badge (e.g. example "例 ") aligned at the same base baseline
         if let Some(badge) = badge {
-            let badge_galley =
-                ui.painter()
-                    .layout_no_wrap(badge.to_string(), dict_font(28.0), COLOR_MUTED);
-            let badge_y_offset = if let (Some(r_base), Some(r_badge)) =
-                (sample_base.rows.first(), badge_galley.rows.first())
-            {
-                let base_ascent = r_base
-                    .glyphs
-                    .first()
-                    .map(|g| g.ascent)
-                    .unwrap_or(sample_base.size().y * 0.77);
-                let badge_ascent = r_badge
-                    .glyphs
-                    .first()
-                    .map(|g| g.ascent)
-                    .unwrap_or(badge_galley.size().y * 0.77);
-                base_y_offset + (base_ascent - badge_ascent)
-            } else {
-                base_y_offset + (sample_base.size().y - badge_galley.size().y) / 2.0
-            };
-
-            let (badge_rect, _) = ui.allocate_exact_size(
-                egui::vec2(badge_galley.size().x, total_h),
-                egui::Sense::hover(),
-            );
-            ui.painter().galley(
-                egui::pos2(badge_rect.min.x, badge_rect.min.y + badge_y_offset),
-                badge_galley,
-                COLOR_MUTED,
-            );
+            render_ruby_flow_badge(ui, badge, &sample_base, &metrics);
         }
-
         for seg in segments {
-            match seg {
-                RubySegment::Ruby { base, rt } => {
-                    let galley_rt =
-                        ui.painter()
-                            .layout_no_wrap(rt.clone(), font_rt.clone(), COLOR_RUBY);
-                    let galley_base = ui.painter().layout_no_wrap(
-                        base.clone(),
-                        font_base.clone(),
-                        COLOR_EXAMPLE_JA,
-                    );
-                    let w = galley_rt.size().x.max(galley_base.size().x);
-                    if w <= 0.0 {
-                        continue;
-                    }
-
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(w, total_h), egui::Sense::hover());
-
-                    if probe_active {
-                        if let Some(prev_y) = current_line_y {
-                            if (rect.min.y - prev_y).abs() > 4.0 {
-                                line_idx += 1;
-                                current_line_y = Some(rect.min.y);
-                            }
-                        } else {
-                            current_line_y = Some(rect.min.y);
-                        }
-                    }
-
-                    let rt_glyph_bottom = galley_rt
-                        .rows
-                        .first()
-                        .and_then(|r| r.glyphs.first())
-                        .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
-                        .unwrap_or(galley_rt.size().y * 0.80);
-                    let rt_y = (target_bottom - rt_glyph_bottom).max(0.0);
-
-                    let rt_x = rect.min.x + (w - galley_rt.size().x) / 2.0;
-                    let rt_pos = egui::pos2(rt_x, rect.min.y + rt_y);
-                    ui.painter().galley(rt_pos, galley_rt, COLOR_RUBY);
-
-                    let base_x = rect.min.x + (w - galley_base.size().x) / 2.0;
-                    let base_pos = egui::pos2(base_x, rect.min.y + base_y_offset);
-                    if probe_active {
-                        for row in &galley_base.rows {
-                            let n = row.glyphs.len();
-                            for (i, g) in row.glyphs.iter().enumerate() {
-                                let mut min_x = base_pos.x + g.pos.x;
-                                let mut max_x = min_x + g.size.x;
-                                if i == 0 {
-                                    min_x = min_x.min(rect.min.x);
-                                }
-                                if i + 1 == n {
-                                    max_x = max_x.max(rect.max.x);
-                                }
-                                placed_chars.push(PlacedPopupChar {
-                                    ch: g.chr,
-                                    rect: egui::Rect::from_min_max(
-                                        egui::pos2(min_x, rect.min.y),
-                                        egui::pos2(max_x, rect.max.y),
-                                    ),
-                                    row_idx: line_idx,
-                                });
-                            }
-                        }
-                    }
-                    ui.painter().galley(base_pos, galley_base, COLOR_EXAMPLE_JA);
-                }
-                RubySegment::Plain(text) => {
-                    let galley = ui.painter().layout_no_wrap(
-                        text.clone(),
-                        font_base.clone(),
-                        COLOR_EXAMPLE_JA,
-                    );
-                    let w = galley.size().x;
-                    if w <= 0.0 {
-                        continue;
-                    }
-
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(w, total_h), egui::Sense::hover());
-
-                    if probe_active {
-                        if let Some(prev_y) = current_line_y {
-                            if (rect.min.y - prev_y).abs() > 4.0 {
-                                line_idx += 1;
-                                current_line_y = Some(rect.min.y);
-                            }
-                        } else {
-                            current_line_y = Some(rect.min.y);
-                        }
-                    }
-
-                    let base_pos = egui::pos2(rect.min.x, rect.min.y + base_y_offset);
-                    if probe_active {
-                        for row in &galley.rows {
-                            for g in &row.glyphs {
-                                let min_x = base_pos.x + g.pos.x;
-                                let max_x = min_x + g.size.x;
-                                placed_chars.push(PlacedPopupChar {
-                                    ch: g.chr,
-                                    rect: egui::Rect::from_min_max(
-                                        egui::pos2(min_x, rect.min.y),
-                                        egui::pos2(max_x, rect.max.y),
-                                    ),
-                                    row_idx: line_idx,
-                                });
-                            }
-                        }
-                    }
-                    ui.painter().galley(base_pos, galley, COLOR_EXAMPLE_JA);
-                }
-            }
+            render_ruby_flow_segment(ui, seg, &metrics, &mut tracker);
         }
     });
-    if probe_active {
-        record_placed_chars_hit(placed_chars);
+    if tracker.active {
+        record_placed_chars_hit(tracker.placed_chars);
     }
 }
 
@@ -2733,7 +2942,7 @@ fn is_inline_only_depth(node: &serde_json::Value, depth: usize) -> bool {
             is_inline_tag(tag)
                 && map
                     .get("content")
-                    .map_or(true, |c| is_inline_only_depth(c, depth + 1))
+                    .is_none_or(|c| is_inline_only_depth(c, depth + 1))
         }
         _ => true,
     }
@@ -2771,31 +2980,34 @@ fn normalize_glyphs(segments: &mut [RubySegment]) {
     }
 }
 
-fn push_raw_prebuilt_section(
-    job: &mut PrebuiltInteractiveJob,
-    text: &str,
+#[derive(Clone, Copy)]
+struct PrebuiltSectionStyle {
     base_font_size: f32,
     color: Color32,
     italics: bool,
     is_default_format: bool,
+}
+
+fn push_raw_prebuilt_section(
+    job: &mut PrebuiltInteractiveJob,
+    text: &str,
+    style: PrebuiltSectionStyle,
 ) {
     let start = job.text.len();
     job.text.push_str(text);
     job.sections.push(PrebuiltJobSection {
         byte_range: start..job.text.len(),
-        base_font_size,
-        color,
-        italics,
-        is_default_format,
+        base_font_size: style.base_font_size,
+        color: style.color,
+        italics: style.italics,
+        is_default_format: style.is_default_format,
     });
 }
 
 fn append_to_prebuilt_job(
     job: &mut PrebuiltInteractiveJob,
     text: &str,
-    base_font_size: f32,
-    color: Color32,
-    italics: bool,
+    style: PrebuiltSectionStyle,
 ) {
     if text.is_empty() {
         return;
@@ -2807,16 +3019,67 @@ fn append_to_prebuilt_job(
             && !text.starts_with(' ')
             && should_insert_space(last_char, first_char)
         {
-            push_raw_prebuilt_section(job, " ", base_font_size, color, italics, false);
+            push_raw_prebuilt_section(job, " ", style);
         }
     }
-    push_raw_prebuilt_section(job, text, base_font_size, color, italics, false);
+    push_raw_prebuilt_section(job, text, style);
 }
 
 fn parse_inline_node_job(node: &serde_json::Value) -> PrebuiltInteractiveJob {
     let mut job = PrebuiltInteractiveJob::default();
     build_prebuilt_job_from_node(node, &mut job, false, 0);
     job
+}
+
+fn append_ruby_to_prebuilt_job(
+    map: &serde_json::Map<String, serde_json::Value>,
+    job: &mut PrebuiltInteractiveJob,
+) {
+    let (base, rt) = extract_ruby_components(map);
+    let base_style = PrebuiltSectionStyle {
+        base_font_size: 36.0,
+        color: COLOR_EXAMPLE_JA,
+        italics: false,
+        is_default_format: false,
+    };
+    append_to_prebuilt_job(job, &base, base_style);
+    if rt.is_empty() {
+        return;
+    }
+    let start_char = job.text.chars().count();
+    let rt_style = PrebuiltSectionStyle {
+        base_font_size: 24.0,
+        color: COLOR_RUBY,
+        italics: false,
+        is_default_format: false,
+    };
+    append_to_prebuilt_job(job, &format!("({rt})"), rt_style);
+    let end_char = job.text.chars().count();
+    if end_char > start_char {
+        job.ruby_rt_ranges.push(start_char..end_char);
+    }
+}
+
+fn build_prebuilt_job_from_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    job: &mut PrebuiltInteractiveJob,
+    is_bold: bool,
+    depth: usize,
+) {
+    let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    match tag {
+        "b" | "strong" => {
+            if let Some(content) = map.get("content") {
+                build_prebuilt_job_from_node(content, job, true, depth + 1);
+            }
+        }
+        "ruby" => append_ruby_to_prebuilt_job(map, job),
+        _ => {
+            if let Some(content) = map.get("content") {
+                build_prebuilt_job_from_node(content, job, is_bold, depth + 1);
+            }
+        }
+    }
 }
 
 fn build_prebuilt_job_from_node(
@@ -2830,46 +3093,24 @@ fn build_prebuilt_job_from_node(
     }
     match node {
         serde_json::Value::String(s) => {
-            let color = if is_bold {
-                COLOR_HEADWORD
-            } else {
-                COLOR_DEFINITION
+            let style = PrebuiltSectionStyle {
+                base_font_size: 34.0,
+                color: if is_bold {
+                    COLOR_HEADWORD
+                } else {
+                    COLOR_DEFINITION
+                },
+                italics: false,
+                is_default_format: false,
             };
-            append_to_prebuilt_job(job, s, 34.0, color, false);
+            append_to_prebuilt_job(job, s, style);
         }
         serde_json::Value::Array(arr) => {
             for child in arr {
                 build_prebuilt_job_from_node(child, job, is_bold, depth + 1);
             }
         }
-        serde_json::Value::Object(map) => {
-            let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            match tag {
-                "b" | "strong" => {
-                    if let Some(content) = map.get("content") {
-                        build_prebuilt_job_from_node(content, job, true, depth + 1);
-                    }
-                }
-                "ruby" => {
-                    let (base, rt) = extract_ruby_components(map);
-                    append_to_prebuilt_job(job, &base, 36.0, COLOR_EXAMPLE_JA, false);
-                    if !rt.is_empty() {
-                        let start_char = job.text.chars().count();
-                        let rt_str = format!("({})", rt);
-                        append_to_prebuilt_job(job, &rt_str, 24.0, COLOR_RUBY, false);
-                        let end_char = job.text.chars().count();
-                        if end_char > start_char {
-                            job.ruby_rt_ranges.push(start_char..end_char);
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(content) = map.get("content") {
-                        build_prebuilt_job_from_node(content, job, is_bold, depth + 1);
-                    }
-                }
-            }
-        }
+        serde_json::Value::Object(map) => build_prebuilt_job_from_object(map, job, is_bold, depth),
         _ => {}
     }
 }
@@ -2892,37 +3133,43 @@ fn should_insert_space(last: char, first: char) -> bool {
 #[cfg(test)]
 fn render_ruby_inline(ui: &mut egui::Ui, map: &serde_json::Map<String, serde_json::Value>) {
     let (base, rt) = extract_ruby_components(map);
-    render_ruby_item(ui, &base, &rt);
+    render_ruby_item(ui, &RubyPair { base, rt });
+}
+
+fn push_ruby_component_item(item: &serde_json::Value, out: &mut RubyPair) {
+    match item {
+        serde_json::Value::String(s) => out.base.push_str(s),
+        serde_json::Value::Object(obj) => {
+            let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            if tag == "rt" {
+                out.rt
+                    .push_str(&extract_plain_text_from_node(obj.get("content")));
+            } else {
+                out.base.push_str(&extract_plain_text_from_node(Some(item)));
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn extract_ruby_components(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> (String, String) {
-    let mut base = String::new();
-    let mut rt = String::new();
-
-    if let Some(content) = map.get("content") {
-        if let Some(arr) = content.as_array() {
-            for item in arr {
-                match item {
-                    serde_json::Value::String(s) => base.push_str(s),
-                    serde_json::Value::Object(obj) => {
-                        let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-                        if tag == "rt" {
-                            rt.push_str(&extract_plain_text_from_node(obj.get("content")));
-                        } else {
-                            base.push_str(&extract_plain_text_from_node(Some(item)));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if let Some(s) = content.as_str() {
-            base.push_str(s);
+    let mut pair = RubyPair {
+        base: String::new(),
+        rt: String::new(),
+    };
+    let Some(content) = map.get("content") else {
+        return (pair.base, pair.rt);
+    };
+    if let Some(arr) = content.as_array() {
+        for item in arr {
+            push_ruby_component_item(item, &mut pair);
         }
+    } else if let Some(s) = content.as_str() {
+        pair.base.push_str(s);
     }
-
-    (base, rt)
+    (pair.base, pair.rt)
 }
 
 /// Recursively collects all definition texts from `<li>` elements.
@@ -2930,22 +3177,28 @@ fn collect_definitions(node: &serde_json::Value, out: &mut Vec<String>) {
     collect_definitions_depth(node, out, 0);
 }
 
+fn collect_definition_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<String>,
+    depth: usize,
+) {
+    let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    if tag == "li" {
+        let text = extract_plain_text_from_node(map.get("content"));
+        if !text.is_empty() {
+            out.push(text);
+        }
+    } else if let Some(content) = map.get("content") {
+        collect_definitions_depth(content, out, depth + 1);
+    }
+}
+
 fn collect_definitions_depth(node: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
     if depth > MAX_JSON_WALK_DEPTH {
         return;
     }
     match node {
-        serde_json::Value::Object(map) => {
-            let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            if tag == "li" {
-                let text = extract_plain_text_from_node(map.get("content"));
-                if !text.is_empty() {
-                    out.push(text);
-                }
-            } else if let Some(content) = map.get("content") {
-                collect_definitions_depth(content, out, depth + 1);
-            }
-        }
+        serde_json::Value::Object(map) => collect_definition_object(map, out, depth),
         serde_json::Value::Array(arr) => {
             for item in arr {
                 collect_definitions_depth(item, out, depth + 1);
@@ -2979,12 +3232,7 @@ fn collect_en_text_recursive(val: &serde_json::Value, out: &mut Vec<String>, dep
             }
         }
         serde_json::Value::Object(map) => {
-            let dc = map
-                .get("data")
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            if dc == "attribution-footnote" {
+            if json_data_content(map) == "attribution-footnote" {
                 return;
             }
             if let Some(content) = map.get("content") {
@@ -3019,11 +3267,7 @@ fn collect_text_skip_extras(val: &serde_json::Value, out: &mut String, depth: us
             }
         }
         serde_json::Value::Object(map) => {
-            let dc = map
-                .get("data")
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
+            let dc = json_data_content(map);
             if matches!(
                 dc,
                 "extra-info" | "example-sentence" | "xref" | "sense-note" | "info-gloss"
@@ -3038,6 +3282,22 @@ fn collect_text_skip_extras(val: &serde_json::Value, out: &mut String, depth: us
     }
 }
 
+fn push_tag_children<'a>(
+    content: &'a serde_json::Value,
+    next_depth: usize,
+    stack: &mut Vec<(&'a serde_json::Value, usize)>,
+) {
+    match content {
+        serde_json::Value::Array(arr) => {
+            for c in arr.iter().rev() {
+                stack.push((c, next_depth));
+            }
+        }
+        serde_json::Value::Object(_) => stack.push((content, next_depth)),
+        _ => {}
+    }
+}
+
 /// Collects all tags (POS, field, dialect, misc) in a node.
 fn collect_tags(node: &serde_json::Value, out: &mut Vec<String>) {
     let mut stack = vec![(node, 0usize)];
@@ -3045,31 +3305,20 @@ fn collect_tags(node: &serde_json::Value, out: &mut Vec<String>) {
         if depth > MAX_JSON_WALK_DEPTH {
             continue;
         }
-        if let serde_json::Value::Object(map) = current {
-            let dc = map
-                .get("data")
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            if matches!(
-                dc,
-                "part-of-speech-info" | "field-info" | "misc-info" | "dialect-info"
-            ) {
-                let tag_text = extract_plain_text_from_node(map.get("content"));
-                if !tag_text.is_empty() && !out.contains(&tag_text) {
-                    out.push(tag_text);
-                }
-            } else if let Some(content) = map.get("content") {
-                match content {
-                    serde_json::Value::Array(arr) => {
-                        for c in arr.iter().rev() {
-                            stack.push((c, depth + 1));
-                        }
-                    }
-                    serde_json::Value::Object(_) => stack.push((content, depth + 1)),
-                    _ => {}
-                }
+        let serde_json::Value::Object(map) = current else {
+            continue;
+        };
+        let is_tag = matches!(
+            json_data_content(map),
+            "part-of-speech-info" | "field-info" | "misc-info" | "dialect-info"
+        );
+        if is_tag {
+            let tag_text = extract_plain_text_from_node(map.get("content"));
+            if !tag_text.is_empty() && !out.contains(&tag_text) {
+                out.push(tag_text);
             }
+        } else if let Some(content) = map.get("content") {
+            push_tag_children(content, depth + 1, &mut stack);
         }
     }
 }
@@ -3092,29 +3341,15 @@ fn find_node_by_data_content_depth<'a>(
     }
     match val {
         serde_json::Value::Object(map) => {
-            let dc = map
-                .get("data")
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            if dc == target {
+            if json_data_content(map) == target {
                 return Some(val);
             }
-            if let Some(content) = map.get("content") {
-                if let Some(found) = find_node_by_data_content_depth(content, target, depth + 1) {
-                    return Some(found);
-                }
-            }
-            None
+            map.get("content")
+                .and_then(|c| find_node_by_data_content_depth(c, target, depth + 1))
         }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                if let Some(found) = find_node_by_data_content_depth(item, target, depth + 1) {
-                    return Some(found);
-                }
-            }
-            None
-        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .find_map(|item| find_node_by_data_content_depth(item, target, depth + 1)),
         _ => None,
     }
 }
@@ -3139,12 +3374,7 @@ fn collect_nodes_by_data_content_depth<'a>(
     }
     match val {
         serde_json::Value::Object(map) => {
-            let dc = map
-                .get("data")
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            if dc == target {
+            if json_data_content(map) == target {
                 out.push(val);
                 return;
             }
@@ -3195,64 +3425,75 @@ fn collect_text_recursive(val: &serde_json::Value, out: &mut String, depth: usiz
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct HtmlInlineStyle {
+    bold: bool,
+    italic: bool,
+}
+
+fn apply_html_tag(tag: &str, style: &mut HtmlInlineStyle, job: &mut PrebuiltInteractiveJob) {
+    match tag {
+        "b" | "strong" => style.bold = true,
+        "/b" | "/strong" => style.bold = false,
+        "i" | "em" => style.italic = true,
+        "/i" | "/em" => style.italic = false,
+        "br" | "br/" | "br /" => {
+            let nl_style = PrebuiltSectionStyle {
+                base_font_size: 0.0,
+                color: Color32::TRANSPARENT,
+                italics: false,
+                is_default_format: true,
+            };
+            push_raw_prebuilt_section(job, "\n", nl_style);
+        }
+        _ => {}
+    }
+}
+
 fn parse_plain_html_job(text: &str) -> PrebuiltInteractiveJob {
     let mut remaining = text;
-    let mut is_bold = false;
-    let mut is_italic = false;
+    let mut style = HtmlInlineStyle::default();
     let mut job = PrebuiltInteractiveJob::default();
 
     while !remaining.is_empty() {
-        if let Some(tag_start) = remaining.find('<') {
-            if tag_start > 0 {
-                let piece = &remaining[..tag_start];
-                append_styled_prebuilt(&mut job, piece, is_bold, is_italic);
-            }
-
-            if let Some(tag_end) = remaining[tag_start..].find('>') {
-                let tag = &remaining[tag_start + 1..tag_start + tag_end];
-                match tag {
-                    "b" | "strong" => is_bold = true,
-                    "/b" | "/strong" => is_bold = false,
-                    "i" | "em" => is_italic = true,
-                    "/i" | "/em" => is_italic = false,
-                    "br" | "br/" | "br /" => {
-                        push_raw_prebuilt_section(
-                            &mut job,
-                            "\n",
-                            0.0,
-                            Color32::TRANSPARENT,
-                            false,
-                            true,
-                        );
-                    }
-                    _ => {}
-                }
-                remaining = &remaining[tag_start + tag_end + 1..];
-            } else {
-                append_styled_prebuilt(&mut job, &remaining[tag_start..], is_bold, is_italic);
-                break;
-            }
-        } else {
-            append_styled_prebuilt(&mut job, remaining, is_bold, is_italic);
+        let Some(tag_start) = remaining.find('<') else {
+            append_styled_prebuilt(&mut job, remaining, style);
             break;
+        };
+        if tag_start > 0 {
+            append_styled_prebuilt(&mut job, &remaining[..tag_start], style);
         }
+        let Some(tag_end) = remaining[tag_start..].find('>') else {
+            append_styled_prebuilt(&mut job, &remaining[tag_start..], style);
+            break;
+        };
+        apply_html_tag(
+            &remaining[tag_start + 1..tag_start + tag_end],
+            &mut style,
+            &mut job,
+        );
+        remaining = &remaining[tag_start + tag_end + 1..];
     }
 
     job
 }
 
-fn append_styled_prebuilt(job: &mut PrebuiltInteractiveJob, text: &str, bold: bool, italic: bool) {
-    let color = if bold {
-        COLOR_HEADWORD
-    } else {
-        COLOR_DEFINITION
+fn append_styled_prebuilt(job: &mut PrebuiltInteractiveJob, text: &str, style: HtmlInlineStyle) {
+    let section_style = PrebuiltSectionStyle {
+        base_font_size: if style.bold { 36.0 } else { 34.0 },
+        color: if style.bold {
+            COLOR_HEADWORD
+        } else {
+            COLOR_DEFINITION
+        },
+        italics: style.italic,
+        is_default_format: false,
     };
-    let base_font_size = if bold { 36.0 } else { 34.0 };
-    append_to_prebuilt_job(job, text, base_font_size, color, italic);
+    append_to_prebuilt_job(job, text, section_style);
 }
 
 /// Renders plain HTML text snippets with support for simple `<b>`, `<i>`, `<br>` tags.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn render_plain_html_text(ui: &mut egui::Ui, text: &str) {
     let prebuilt = parse_plain_html_job(text);
     render_prebuilt_interactive_job(ui, &prebuilt);
@@ -3273,6 +3514,45 @@ fn strip_html_tags(text: &str) -> String {
     out.trim().to_string()
 }
 
+fn extract_sense_plain_text(sense: &serde_json::Value) -> String {
+    let mut defs = Vec::new();
+    if let Some(glossary_node) = find_node_by_data_content(sense, "glossary") {
+        collect_definitions(glossary_node, &mut defs);
+    }
+    if defs.is_empty() {
+        extract_plain_text_excluding_extras(sense)
+    } else {
+        defs.join("; ")
+    }
+}
+
+fn collect_structured_plain_senses(val: &serde_json::Value, senses: &mut Vec<String>) {
+    if let Some((term, reasons)) = as_deinflection_glossary(val) {
+        let formatted = if reasons.is_empty() {
+            term.to_string()
+        } else {
+            format!("{term} ({})", reasons.join(", "))
+        };
+        senses.push(formatted);
+        return;
+    }
+    let mut sense_nodes = Vec::new();
+    collect_nodes_by_data_content(val, "sense", &mut sense_nodes);
+    if sense_nodes.is_empty() {
+        let text = extract_plain_text_excluding_extras(val);
+        if !text.is_empty() {
+            senses.push(text);
+        }
+        return;
+    }
+    for sense in sense_nodes {
+        let text = extract_sense_plain_text(sense);
+        if !text.is_empty() {
+            senses.push(text);
+        }
+    }
+}
+
 /// Builds a plain-text summary of all senses of an entry, one sense per line, numbered
 /// like the popup ("① to eat; ...") when there is more than one sense.
 pub fn glossary_plain_text(entry: &TermEntry) -> String {
@@ -3285,38 +3565,7 @@ pub fn glossary_plain_text(entry: &TermEntry) -> String {
                     senses.push(text);
                 }
             }
-            GlossaryEntry::Structured(val) => {
-                if let Some((term, reasons)) = as_deinflection_glossary(val) {
-                    senses.push(if reasons.is_empty() {
-                        term.to_string()
-                    } else {
-                        format!("{term} ({})", reasons.join(", "))
-                    });
-                    continue;
-                }
-                let mut sense_nodes = Vec::new();
-                collect_nodes_by_data_content(val, "sense", &mut sense_nodes);
-                if sense_nodes.is_empty() {
-                    let text = extract_plain_text_excluding_extras(val);
-                    if !text.is_empty() {
-                        senses.push(text);
-                    }
-                }
-                for sense in sense_nodes {
-                    let mut defs = Vec::new();
-                    if let Some(glossary_node) = find_node_by_data_content(sense, "glossary") {
-                        collect_definitions(glossary_node, &mut defs);
-                    }
-                    let text = if defs.is_empty() {
-                        extract_plain_text_excluding_extras(sense)
-                    } else {
-                        defs.join("; ")
-                    };
-                    if !text.is_empty() {
-                        senses.push(text);
-                    }
-                }
-            }
+            GlossaryEntry::Structured(val) => collect_structured_plain_senses(val, &mut senses),
         }
     }
     if senses.len() <= 1 {
@@ -3348,94 +3597,70 @@ pub fn truncate_chat_message(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn compact_semicolon_text_for_chat(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+fn extract_chat_sense_from_node(node: &serde_json::Value) -> String {
+    let mut defs = Vec::new();
+    if let Some(glossary_node) = find_node_by_data_content(node, "glossary") {
+        collect_definitions(glossary_node, &mut defs);
+    }
+    if !defs.is_empty() {
+        return defs
+            .into_iter()
+            .map(|d| d.replace(['\r', '\n'], " ").trim().to_string())
+            .filter(|d| !d.is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" / ");
+    }
+    compact_semicolon_text_for_chat(&extract_plain_text_excluding_extras(node))
+}
+
+fn collect_structured_chat_senses(val: &serde_json::Value, senses: &mut Vec<String>) {
+    if let Some((term, _reasons)) = as_deinflection_glossary(val) {
+        senses.push(term.to_string());
+        return;
+    }
+    let mut sense_nodes = Vec::new();
+    collect_nodes_by_data_content(val, "sense", &mut sense_nodes);
+    let targets: Vec<&serde_json::Value> = if sense_nodes.is_empty() {
+        vec![val]
+    } else {
+        sense_nodes
+    };
+    for node in targets {
+        let sense_str = extract_chat_sense_from_node(node);
+        if !sense_str.is_empty() {
+            senses.push(sense_str);
+        }
+    }
+}
+
 /// Compacts a dictionary entry into a single-line summary suitable for Twitch chat:
 /// - Up to 3 English equivalent translations per definition/sense separated by ` / `.
 /// - Multiple definitions/senses separated by ` || `.
 /// - Omit extra details like example sentences, frequency, tags, or deinflection trail.
 pub fn compact_definition_for_chat(entry: &TermEntry) -> String {
     let mut senses: Vec<String> = Vec::new();
-
     for item in &entry.glossary {
         match item {
             GlossaryEntry::Text(text) => {
-                let text = strip_html_tags(text);
-                let text = text.replace(['\r', '\n'], " ");
-                let parts: Vec<String> = text
-                    .split(';')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .take(3)
-                    .collect();
-                if !parts.is_empty() {
-                    senses.push(parts.join(" / "));
+                let compacted = compact_semicolon_text_for_chat(&strip_html_tags(text));
+                if !compacted.is_empty() {
+                    senses.push(compacted);
                 }
             }
-            GlossaryEntry::Structured(val) => {
-                if let Some((term, _reasons)) = as_deinflection_glossary(val) {
-                    senses.push(term.to_string());
-                    continue;
-                }
-                let mut sense_nodes = Vec::new();
-                collect_nodes_by_data_content(val, "sense", &mut sense_nodes);
-                if sense_nodes.is_empty() {
-                    let mut defs = Vec::new();
-                    if let Some(glossary_node) = find_node_by_data_content(val, "glossary") {
-                        collect_definitions(glossary_node, &mut defs);
-                    }
-                    let sense_str = if !defs.is_empty() {
-                        defs.into_iter()
-                            .map(|d| d.replace(['\r', '\n'], " ").trim().to_string())
-                            .filter(|d| !d.is_empty())
-                            .take(3)
-                            .collect::<Vec<_>>()
-                            .join(" / ")
-                    } else {
-                        let text =
-                            extract_plain_text_excluding_extras(val).replace(['\r', '\n'], " ");
-                        let parts: Vec<String> = text
-                            .split(';')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .take(3)
-                            .collect();
-                        parts.join(" / ")
-                    };
-                    if !sense_str.is_empty() {
-                        senses.push(sense_str);
-                    }
-                } else {
-                    for sense in sense_nodes {
-                        let mut defs = Vec::new();
-                        if let Some(glossary_node) = find_node_by_data_content(sense, "glossary") {
-                            collect_definitions(glossary_node, &mut defs);
-                        }
-                        let sense_str = if !defs.is_empty() {
-                            defs.into_iter()
-                                .map(|d| d.replace(['\r', '\n'], " ").trim().to_string())
-                                .filter(|d| !d.is_empty())
-                                .take(3)
-                                .collect::<Vec<_>>()
-                                .join(" / ")
-                        } else {
-                            let text = extract_plain_text_excluding_extras(sense)
-                                .replace(['\r', '\n'], " ");
-                            let parts: Vec<String> = text
-                                .split(';')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .take(3)
-                                .collect();
-                            parts.join(" / ")
-                        };
-                        if !sense_str.is_empty() {
-                            senses.push(sense_str);
-                        }
-                    }
-                }
-            }
+            GlossaryEntry::Structured(val) => collect_structured_chat_senses(val, &mut senses),
         }
     }
-
     let joined = senses.join(" || ");
     joined.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -3443,16 +3668,19 @@ pub fn compact_definition_for_chat(entry: &TermEntry) -> String {
 /// Formats the two chat messages for a mined vocabulary entry:
 /// - MSG1: `<word>(reading) - <sentence>` (or `<word> - <sentence>` if reading is empty or identical to word)
 /// - MSG2: `<word> - <jitendex definition>`
-pub fn format_mined_chat_messages(
-    term: &str,
-    reading: &str,
-    sentence: &str,
-    definition: &str,
-) -> (String, String) {
-    let clean_term = term.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clean_reading = reading.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clean_sentence = sentence.replace(['\r', '\n'], " ").trim().to_string();
-    let clean_def = definition.replace(['\r', '\n'], " ").trim().to_string();
+pub fn format_mined_chat_messages(input: &MinedChatInput) -> (String, String) {
+    let clean_term = input.term.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean_reading = input
+        .reading
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean_sentence = input.sentence.replace(['\r', '\n'], " ").trim().to_string();
+    let clean_def = input
+        .definition
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string();
 
     let term_with_reading = if clean_reading.is_empty() || clean_reading == clean_term {
         clean_term.clone()
@@ -3711,7 +3939,7 @@ mod tests {
             vec!["noto_sans_jp".to_owned()],
         );
         ctx.set_fonts(fonts);
-        let _ = ctx.begin_frame(egui::RawInput::default());
+        ctx.begin_frame(egui::RawInput::default());
         let font_base = dict_font(38.0);
         let font_rt = dict_font(20.0);
         let galley_base =
@@ -3754,10 +3982,17 @@ mod tests {
             vec!["noto_sans_jp".to_owned()],
         );
         ctx.set_fonts(fonts);
-        let _ = ctx.begin_frame(egui::RawInput::default());
+        ctx.begin_frame(egui::RawInput::default());
 
-        let job =
-            build_headword_reading_job("暗い", "くらい", 48.0, 34.0, COLOR_HEADWORD, COLOR_READING);
+        let job = build_headword_reading_job(
+            &TermKey::new("暗い", "くらい"),
+            &HeadwordStyle {
+                term_size: 48.0,
+                reading_size: 34.0,
+                term_color: COLOR_HEADWORD,
+                reading_color: COLOR_READING,
+            },
+        );
 
         let galley = ctx.fonts(|f| f.layout_job(job));
         assert_eq!(galley.rows.len(), 1);
@@ -3831,12 +4066,12 @@ mod tests {
             "to get tired of / to tire of / to lose interest in || to become sated / to become satiated"
         );
 
-        let (msg1, msg2) = format_mined_chat_messages(
-            &entry.term,
-            &entry.reading,
-            "それは、いつまで見ていても飽きることがない。",
-            &compacted,
-        );
+        let (msg1, msg2) = format_mined_chat_messages(&MinedChatInput {
+            term: entry.term.clone(),
+            reading: entry.reading.clone(),
+            sentence: "それは、いつまで見ていても飽きることがない。".to_string(),
+            definition: compacted.clone(),
+        });
         assert_eq!(
             msg1,
             "飽きる(あきる) - それは、いつまで見ていても飽きることがない。"
@@ -3846,7 +4081,12 @@ mod tests {
             "飽きる - to get tired of / to tire of / to lose interest in || to become sated / to become satiated"
         );
 
-        let (kana_msg1, _) = format_mined_chat_messages("する", "する", "ゲームをする。", "to do");
+        let (kana_msg1, _) = format_mined_chat_messages(&MinedChatInput {
+            term: "する".to_string(),
+            reading: "する".to_string(),
+            sentence: "ゲームをする。".to_string(),
+            definition: "to do".to_string(),
+        });
         assert_eq!(kana_msg1, "する - ゲームをする。");
     }
 
@@ -3899,20 +4139,24 @@ mod tests {
                 let action = render_term_entry(
                     ui,
                     &entry,
-                    0,
-                    Some(crate::bank::MineStatus::Available),
-                    false,
-                    true,
+                    &EntryRenderOptions {
+                        index: 0,
+                        mine_status: Some(crate::bank::MineStatus::Available),
+                        is_mined: false,
+                        can_clip: true,
+                    },
                 );
                 assert_eq!(action, EntryAction::None);
 
                 let action_no_clip = render_term_entry(
                     ui,
                     &entry,
-                    0,
-                    Some(crate::bank::MineStatus::Available),
-                    false,
-                    false,
+                    &EntryRenderOptions {
+                        index: 0,
+                        mine_status: Some(crate::bank::MineStatus::Available),
+                        is_mined: false,
+                        can_clip: false,
+                    },
                 );
                 assert_eq!(action_no_clip, EntryAction::None);
             });
@@ -3941,13 +4185,14 @@ mod tests {
         ];
 
         let (job, spans) = build_headword_reading_pitch_job(
-            "鏡",
-            "かがみ",
+            &TermKey::new("鏡", "かがみ"),
             &pitches,
-            48.0,
-            34.0,
-            COLOR_HEADWORD,
-            COLOR_READING,
+            &HeadwordStyle {
+                term_size: 48.0,
+                reading_size: 34.0,
+                term_color: COLOR_HEADWORD,
+                reading_color: COLOR_READING,
+            },
         );
 
         // First pattern's 2nd mora ('が') is nasalized so dakuten is stripped -> "かかみ",
@@ -4013,15 +4258,14 @@ mod tests {
             },
         ];
 
-        let (job, spans) = build_headword_reading_pitch_job(
-            "汽車",
-            "きっしゃ",
-            &pitches,
-            48.0,
-            34.0,
-            COLOR_HEADWORD,
-            COLOR_READING,
-        );
+        let key = TermKey::new("汽車", "きっしゃ");
+        let style = HeadwordStyle {
+            term_size: 48.0,
+            reading_size: 34.0,
+            term_color: COLOR_HEADWORD,
+            reading_color: COLOR_READING,
+        };
+        let (job, spans) = build_headword_reading_pitch_job(&key, &pitches, &style);
         let _ = ctx.run(Default::default(), |ctx| {
             let galley = ctx.fonts(|f| f.layout_job(job.clone()));
             assert_eq!(galley.rows.len(), 1);
@@ -4038,16 +4282,7 @@ mod tests {
             assert_eq!(spans.len(), 6); // 3 morae ("き", "っ", "しゃ") x 2 patterns
 
             egui::CentralPanel::default().show(ctx, |ui| {
-                let resp = render_headword_and_reading(
-                    ui,
-                    "汽車",
-                    "きっしゃ",
-                    &pitches,
-                    48.0,
-                    34.0,
-                    COLOR_HEADWORD,
-                    COLOR_READING,
-                );
+                let resp = render_headword_and_reading(ui, &key, &pitches, &style);
                 assert!(resp.rect.width() > 0.0);
             });
         });

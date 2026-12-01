@@ -15,30 +15,37 @@ pub enum Fragment {
     Emote { id: String, name: String },
 }
 
+fn parse_emote_entry(entry: &str, char_len: usize) -> Vec<(usize, usize, &str)> {
+    let Some((id, positions)) = entry.split_once(':') else {
+        return Vec::new();
+    };
+    if !is_valid_emote_id(id) {
+        return Vec::new();
+    }
+    positions
+        .split(',')
+        .filter_map(|pos| pos.split_once('-'))
+        .filter_map(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+        .filter(|&(a, b)| a <= b && b < char_len)
+        .map(|(a, b)| (a, b, id))
+        .collect()
+}
+
+fn parse_emote_ranges(emotes_tag: Option<&str>, char_len: usize) -> Vec<(usize, usize, &str)> {
+    let mut ranges: Vec<(usize, usize, &str)> = emotes_tag
+        .unwrap_or_default()
+        .split('/')
+        .flat_map(|entry| parse_emote_entry(entry, char_len))
+        .collect();
+    ranges.sort_by_key(|r| r.0);
+    ranges
+}
+
 /// Split a message into text/emote fragments using the IRC `emotes` tag
 /// (`id:start-end,start-end/id2:start-end`, positions in Unicode code points).
 pub fn split_fragments(text: &str, emotes_tag: Option<&str>) -> Vec<Fragment> {
     let chars: Vec<char> = text.chars().collect();
-    let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
-    for entry in emotes_tag.unwrap_or_default().split('/') {
-        let Some((id, positions)) = entry.split_once(':') else {
-            continue;
-        };
-        if !is_valid_emote_id(id) {
-            continue;
-        }
-        for pos in positions.split(',') {
-            let Some((a, b)) = pos.split_once('-') else {
-                continue;
-            };
-            if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
-                if a <= b && b < chars.len() {
-                    ranges.push((a, b, id));
-                }
-            }
-        }
-    }
-    ranges.sort_by_key(|r| r.0);
+    let ranges = parse_emote_ranges(emotes_tag, chars.len());
 
     let mut out = Vec::new();
     let mut cursor = 0;

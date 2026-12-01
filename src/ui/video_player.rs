@@ -74,463 +74,83 @@ pub fn crt_geometry_for_filter(
     }
 }
 
-pub fn draw_video_player(state: &mut AppState, ui: &mut egui::Ui, ctx: &egui::Context) {
-    state.ocr.start_worker(Some(ctx.clone()));
+#[derive(Clone, Copy)]
+struct PlayerModeFlags {
+    deck_mode: bool,
+    deck_background: bool,
+    is_gamescope: bool,
+    is_pc98: bool,
+    is_pc88: bool,
+}
 
-    let deck_mode = state.steam_deck.is_some();
-    let deck_background = state
-        .steam_deck
-        .as_ref()
-        .is_some_and(|deck| deck.tab != crate::steam_deck::Tab::Game);
-    let is_gamescope = state.gamescope_hook.as_ref().map_or(false, |h| h.is_active);
-    let is_pc98 = state.pc98.is_active;
-    let is_pc88 = state.pc88.is_active;
-    if !deck_mode && is_gamescope {
-        let toggle_passthrough =
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
-        if toggle_passthrough {
-            if let Some(hook) = &mut state.gamescope_hook {
-                let _now_enabled = hook.toggle_passthrough();
-                state.ui.reset_cursor_state_cache();
-                ctx.memory_mut(|m| {
-                    m.stop_text_input();
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
-                ctx.request_repaint();
-            }
-        }
-    } else if !deck_mode && is_pc98 {
-        let toggle_passthrough =
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
-        if toggle_passthrough {
-            let _now_enabled = state.pc98.toggle_passthrough();
-            state.ui.reset_cursor_state_cache();
-            ctx.memory_mut(|m| {
-                m.stop_text_input();
-                if let Some(id) = m.focused() {
-                    m.surrender_focus(id);
-                }
-            });
-            ctx.request_repaint();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F5)) {
-            let slot = state.pc98.active_slot;
-            state
-                .pc98
-                .send_command(crate::pc98::Pc98Command::SaveState { slot });
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F9)) {
-            let slot = state.pc98.active_slot;
-            state
-                .pc98
-                .send_command(crate::pc98::Pc98Command::LoadState { slot });
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6)) {
-            let slot = state.pc98.cycle_slot(-1);
-            state.info(format!(
-                "Selected PC-98 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
-            ));
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7)) {
-            let slot = state.pc98.cycle_slot(1);
-            state.info(format!(
-                "Selected PC-98 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
-            ));
-        }
-    } else if !deck_mode && is_pc88 {
-        let toggle_passthrough =
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
-        if toggle_passthrough {
-            let _now_enabled = state.pc88.toggle_passthrough();
-            state.ui.reset_cursor_state_cache();
-            ctx.memory_mut(|m| {
-                m.stop_text_input();
-                if let Some(id) = m.focused() {
-                    m.surrender_focus(id);
-                }
-            });
-            ctx.request_repaint();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F5)) {
-            let slot = state.pc88.active_slot;
-            state
-                .pc88
-                .send_command(crate::pc88::Pc88Command::SaveState { slot });
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F9)) {
-            let slot = state.pc88.active_slot;
-            state
-                .pc88
-                .send_command(crate::pc88::Pc88Command::LoadState { slot });
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6)) {
-            let slot = state.pc88.cycle_slot(-1);
-            state.info(format!(
-                "Selected PC-88 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
-            ));
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7)) {
-            let slot = state.pc88.cycle_slot(1);
-            state.info(format!(
-                "Selected PC-88 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
-            ));
-        }
-    }
-    let passthrough_active = crate::ocr::overlay::is_input_passthrough_active(state);
-    if passthrough_active {
-        state.ocr.is_box_hovered = false;
-        state.dict.popup = None;
-        if let Some(deck) = &mut state.steam_deck {
-            deck.pinned_dictionary = false;
-        }
-        if let Some(ref r) = state.crt_renderer {
-            r.lock().unwrap().popup_primitives.clear();
-        }
-    }
-
-    let mut new_dma_frame_received = false;
-    state.poll_gamescope_dma_retry(ctx);
-    let is_window_focused = crate::app::is_root_viewport_focused(ctx);
-    if state.ui.is_window_focused != is_window_focused {
-        state.ui.is_window_focused = is_window_focused;
-        state.ui.reset_cursor_state_cache();
-    }
-    let active_filter_top = CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed));
-    let beam_lockstep_active = state.ui.video_window_open
-        && !deck_mode
-        && is_window_focused
-        && active_filter_top == CrtFilter::Beam;
-    if let Some(hook) = &mut state.gamescope_hook {
-        if hook.is_active {
-            if !deck_mode {
-                hook.poll_late_connections();
-            }
-            if !beam_lockstep_active {
-                if let Some(dma) = &hook.dma_handle {
-                    while let Ok(frame) = dma.rx.try_recv() {
-                        hook.current_dmabuf_frame = Some(std::sync::Arc::new(frame));
-                        state.video_frames_since_last_check += 1;
-                        new_dma_frame_received = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Space to capture OCR; Shift+Space to clear OCR boxes (suppressed when passthrough or constant scanning is active)
-    if !deck_mode
-        && !passthrough_active
-        && !state.ocr.is_constant_scanning_active()
-        && !ctx.wants_keyboard_input()
-        && ctx.input(|i| i.key_pressed(egui::Key::Space))
-    {
-        if ctx.input(|i| i.modifiers.shift) {
-            if !state.ocr.boxes.is_empty() {
-                state.clear_ocr();
-            }
-        } else {
-            if !state.ocr.is_processing.load(Ordering::Relaxed) {
-                state
-                    .ocr
-                    .backend_shared
-                    .store(state.ocr.backend.as_u8(), Ordering::Release);
-                state.ocr.capture_requested.store(true, Ordering::Release);
-                state.info(format!(
-                    "Capturing screen for {} OCR...",
-                    state.ocr.backend.short_name()
-                ));
-                ctx.request_repaint();
-            }
-            send_ws_command(serde_json::json!({"command": "manual_ocr"}));
-        }
-    }
-
-    if !state.ui.video_window_open {
-        let gpu = state.replay.gpu.clone();
-        ui.painter().add(egui::PaintCallback {
-            rect: ui.available_rect_before_wrap(),
-            callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
-                gpu.lock().unwrap().destroy(painter.gl());
-            })),
-        });
-    }
-    if state.ui.video_window_open {
-        let non_focus_click = egui::Sense {
-            click: true,
-            drag: false,
-            focusable: false,
-        };
-        let response = ui.allocate_response(ui.available_size(), non_focus_click);
-        let video_texture = state
-            .video_texture
-            .as_ref()
-            .expect("Video texture not initialized");
-        let texture_size = video_texture.size_vec2();
-
-        let filter = CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed));
-        let fft_filter_ref = if state.video.fft_filter_enabled {
-            state.fft_filter.clone()
-        } else {
-            None
-        };
-
-        state
-            .ocr
-            .backend_shared
-            .store(state.ocr.backend.as_u8(), Ordering::Release);
-        let mining_capture_this_frame = state.bank.has_pending();
-        let screenshot_capture_this_frame = state.screenshot.has_pending();
-        if mining_capture_this_frame || screenshot_capture_this_frame {
-            ctx.request_repaint();
-        }
-        let bank_capture = state.bank.capture_handle();
-        let screenshot_capture = state.screenshot.capture_handle();
-
-        let is_preroll_active = state.twitch.preroll.is_some();
-        let is_outro_active = state.twitch.outro.is_some();
-        let is_roll_active = is_preroll_active || is_outro_active;
-        let preroll_fade_in = state.twitch.is_preroll_in_fade_in();
-        let outro_fade_out = state.twitch.is_outro_in_fade_out();
-        let roll_fade_alpha = state.twitch.roll_fade_alpha();
-        let preroll_remaining_secs = state.twitch.preroll_remaining_secs();
-        let outro_remaining_secs = state.twitch.outro_remaining_secs();
-        let is_showing_preroll = is_preroll_active && !preroll_fade_in;
-        let is_showing_outro = is_outro_active && !outro_fade_out;
-        let is_showing_roll = is_showing_preroll || is_showing_outro;
-        let ocr_projection = if is_showing_roll {
-            video::gpu::geometry::OcrProjection::default()
-        } else {
-            match filter {
-                CrtFilter::Lottes => {
-                    video::gpu::geometry::OcrProjection::lottes(state.crt.warp_x, state.crt.warp_y)
-                }
-                CrtFilter::Halo => video::gpu::geometry::OcrProjection::halo(
-                    state.halo.curvature,
-                    state.halo.halo_zoom,
-                ),
-                CrtFilter::Beam => video::gpu::geometry::OcrProjection::beam(
-                    state.beam.curvature,
-                    state.beam.warp_x,
-                    state.beam.warp_y,
-                    state.beam.screen_scale,
-                ),
-                CrtFilter::Off => video::gpu::geometry::OcrProjection::default(),
-            }
-        };
-        state.update_ocr_projection(ocr_projection);
-        let ocr_dispatch = state.ocr.dispatch_handle();
-        let active_frame = if is_showing_preroll {
-            state.twitch.preroll_frame()
-        } else if is_showing_outro {
-            state.twitch.outro_frame()
-        } else {
-            state.latest_frame.clone()
-        };
-
-        if is_roll_active {
-            if let Some(ref r) = state.crt_renderer {
-                let mut renderer = r.lock().unwrap();
-                renderer.popup_primitives.clear();
-                renderer.comment_primitives.clear();
-                renderer.alert_primitives.clear();
-            }
-        }
-
-        let ppp = ctx.pixels_per_point();
-        let output_size = (response.rect.width() * ppp, response.rect.height() * ppp);
-        let latest_frame_dim = active_frame
-            .as_ref()
-            .map(|f| (f.width, f.height))
-            .or_else(|| {
-                state
-                    .gamescope_hook
-                    .as_ref()
-                    .and_then(|h| h.current_dmabuf_frame.as_ref().map(|f| (f.width, f.height)))
-            });
-        let res = latest_frame_dim
-            .or_else(|| {
-                if let Some(hook) = &state.gamescope_hook {
-                    if hook.is_active {
-                        return Some(hook.resolution());
-                    }
-                }
-                if state.hardware.selected_resolution.0 > 0 {
-                    Some(state.hardware.selected_resolution)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or((texture_size.x as u32, texture_size.y as u32));
-        let h_stretch = if is_showing_roll {
-            1.0
-        } else {
-            state.video.horizontal_stretch
-        };
-        let scaler =
-            crate::video::types::ScalerFilter::from_u8(state.scaler_filter.load(Ordering::Relaxed));
-        let mut fitted_res = if !is_showing_roll {
-            match scaler {
-                crate::video::types::ScalerFilter::Anime4kSmall
-                | crate::video::types::ScalerFilter::Anime4kMedium
-                | crate::video::types::ScalerFilter::Anime4kLarge => {
-                    video::gpu::geometry::anime4k_size(
-                        res,
-                        (output_size.0 as u32, output_size.1 as u32),
-                    )
-                }
-                crate::video::types::ScalerFilter::Fsr1 => video::gpu::geometry::fsr1_size(
-                    res,
-                    (output_size.0 as u32, output_size.1 as u32),
-                ),
-                _ => res,
-            }
-        } else {
-            res
-        };
-        if state.video.pixelate_filter_enabled && !is_showing_roll {
-            fitted_res = video::gpu::geometry::pixelate_size(fitted_res);
-        }
-        let rendered_area_geom =
-            crate::video::gpu::geometry::RenderedArea::fit(fitted_res, output_size, h_stretch);
-        let video_rect_min = response.rect.min
-            + egui::vec2(
-                rendered_area_geom.x as f32 / ppp,
-                rendered_area_geom.top(output_size.1 as u32) as f32 / ppp,
-            );
-        let video_rect_size = egui::vec2(
-            rendered_area_geom.width as f32 / ppp,
-            rendered_area_geom.height as f32 / ppp,
-        );
-        let video_rect = egui::Rect::from_min_size(video_rect_min, video_rect_size);
-
-        if deck_mode {
-            crate::steam_deck::forward_inputs(state, ctx, video_rect);
-        } else if is_gamescope && passthrough_active {
-            let is_cursor_hidden = state
-                .gamescope_hook
+impl PlayerModeFlags {
+    fn from_state(state: &AppState) -> Self {
+        Self {
+            deck_mode: state.steam_deck.is_some(),
+            deck_background: state
+                .steam_deck
                 .as_ref()
-                .map_or(false, |h| h.is_cursor_hidden());
-            if is_window_focused && is_cursor_hidden {
-                state.ui.set_cursor_grab(ctx, egui::CursorGrab::Locked);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-            } else {
-                state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
-            }
-
-            if let Some(ref mut hook) = state.gamescope_hook {
-                if !is_window_focused {
-                    // When window loses focus (e.g. Alt+Tab), release inputs to avoid stuck keys
-                    hook.release_all_inputs();
-                } else {
-                    let target_res = hook.resolution();
-                    forward_gamescope_inputs(hook, ctx, video_rect, target_res);
-                }
-            }
-            // Consume key and text events so game inputs don't leak into egui widgets while passthrough is on
-            ctx.input_mut(|i| {
-                i.events
-                    .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
-            });
-        } else if is_gamescope {
-            state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
-        } else if is_pc98 && passthrough_active {
-            let has_system_dialog = state.ui.show_quit_dialog
-                || state.ui.show_stop_stream_dialog
-                || state.ui.show_first_run_dialog
-                || (state.config_load_error.is_some() && !state.ui.dismissed_config_error)
-                || state.video.fft_mask_window_open
-                || state.ui.debug_open;
-
-            if is_window_focused && !has_system_dialog {
-                state.ui.set_cursor_grab(ctx, egui::CursorGrab::Locked);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                let target_res = state.pc98.resolution;
-                crate::pc98::input::forward_pc98_inputs(
-                    &mut state.pc98,
-                    ctx,
-                    video_rect,
-                    target_res,
-                );
-            } else {
-                state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
-                state.pc98.release_all_inputs();
-            }
-            ctx.input_mut(|i| {
-                i.events
-                    .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
-            });
-        } else if is_pc98 {
-            state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
-        } else if is_pc88 && passthrough_active {
-            let has_system_dialog = state.ui.show_quit_dialog
-                || state.ui.show_stop_stream_dialog
-                || state.ui.show_first_run_dialog
-                || (state.config_load_error.is_some() && !state.ui.dismissed_config_error)
-                || state.video.fft_mask_window_open
-                || state.ui.debug_open;
-
-            if is_window_focused && !has_system_dialog {
-                state.ui.set_cursor_grab(ctx, egui::CursorGrab::Locked);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                let target_res = state.pc88.resolution;
-                crate::pc98::input::forward_pc88_inputs(
-                    &mut state.pc88,
-                    ctx,
-                    video_rect,
-                    target_res,
-                );
-            } else {
-                state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
-                state.pc88.release_all_inputs();
-            }
-            ctx.input_mut(|i| {
-                i.events
-                    .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
-            });
-        } else if is_pc88 {
-            state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                .is_some_and(|deck| deck.tab != crate::steam_deck::Tab::Game),
+            is_gamescope: state.gamescope_hook.as_ref().is_some_and(|h| h.is_active),
+            is_pc98: state.pc98.is_active,
+            is_pc88: state.pc88.is_active,
         }
+    }
+}
 
-        // Keep UI surface rendering strictly tied to Gamescope's frame delivery in both active
-        // and input-paused modes. This prevents 144Hz presentation spikes when hovering/interacting
-        // with UI controls or moving the mouse while input is paused.
-        if is_gamescope && !new_dma_frame_received && !beam_lockstep_active {
-            if let Some(ref mut hook) = state.gamescope_hook {
-                if hook.is_active {
-                    if let Some(dma) = &hook.dma_handle {
-                        if let Ok(frame) = dma.rx.recv_timeout(std::time::Duration::from_millis(25))
-                        {
-                            // Use a 25ms safety timeout (1.5 frame periods):
-                            // Under active 60 FPS streaming, this unblocks immediately when Gamescope delivers
-                            // the frame (~16.67ms cadence).
-                            hook.current_dmabuf_frame = Some(std::sync::Arc::new(frame));
-                            state.video_frames_since_last_check += 1;
-                            while let Ok(extra) = dma.rx.try_recv() {
-                                hook.current_dmabuf_frame = Some(std::sync::Arc::new(extra));
-                                state.video_frames_since_last_check += 1;
-                            }
-                        }
-                    }
-                }
-            }
+struct RollSnapshot {
+    is_preroll_active: bool,
+    is_outro_active: bool,
+    is_roll_active: bool,
+    is_showing_preroll: bool,
+    is_showing_outro: bool,
+    is_showing_roll: bool,
+    fade_alpha: f32,
+    preroll_remaining_secs: Option<f64>,
+    outro_remaining_secs: Option<f64>,
+}
+
+impl RollSnapshot {
+    fn from_twitch(tw: &crate::twitch::TwitchState) -> Self {
+        let is_preroll_active = tw.preroll.is_some();
+        let is_outro_active = tw.outro.is_some();
+        let is_showing_preroll = is_preroll_active && !tw.is_preroll_in_fade_in();
+        let is_showing_outro = is_outro_active && !tw.is_outro_in_fade_out();
+        Self {
+            is_preroll_active,
+            is_outro_active,
+            is_roll_active: is_preroll_active || is_outro_active,
+            is_showing_preroll,
+            is_showing_outro,
+            is_showing_roll: is_showing_preroll || is_showing_outro,
+            fade_alpha: tw.roll_fade_alpha(),
+            preroll_remaining_secs: tw.preroll_remaining_secs(),
+            outro_remaining_secs: tw.outro_remaining_secs(),
         }
+    }
+}
 
-        let (latest_dmabuf_frame, egl_importer_cb) = if let Some(hook) = &state.gamescope_hook {
-            (hook.current_dmabuf_frame.clone(), hook.egl_importer.clone())
-        } else {
-            (None, None)
-        };
+#[derive(Clone, Copy)]
+struct VideoSurfaceGeometry {
+    response_rect: egui::Rect,
+    texture_size: egui::Vec2,
+    ppp: f32,
+    output_size: (f32, f32),
+    rendered_area_geom: crate::video::gpu::geometry::RenderedArea,
+    video_rect: egui::Rect,
+}
 
-        let cathode_params = video::gpu::CathodeInterferenceShaderParams::from_state(state);
-        let time = ui.input(|i| i.time) as f32;
+#[derive(Clone, Copy)]
+struct CrtLightingState {
+    retro_pc_frame: bool,
+    effective_dark_mode: bool,
+    retro_pc_ambient_glow: f32,
+    night_mode_glow_intensity: f32,
+    light_switch_flicker_active: bool,
+}
+
+impl CrtLightingState {
+    fn compute(state: &mut AppState, filter: CrtFilter, is_showing_roll: bool) -> Self {
         let is_crt_on = !is_showing_roll && filter != CrtFilter::Off;
         let light_switch_flicker_active = state.video.advance_light_switch_flicker();
         let night_mode_active = is_crt_on && state.video.effective_lights_off_night_mode();
@@ -549,989 +169,2107 @@ pub fn draw_video_player(state: &mut AppState, ui: &mut egui::Ui, ctx: &egui::Co
         } else {
             0.0
         };
+        Self {
+            retro_pc_frame,
+            effective_dark_mode,
+            retro_pc_ambient_glow,
+            night_mode_glow_intensity,
+            light_switch_flicker_active,
+        }
+    }
 
-        let border_crop = [
+    fn full_window_effects(&self) -> bool {
+        self.retro_pc_frame || self.night_mode_glow_intensity > 0.001
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceCursorState {
+    pointer_pos: Option<egui::Pos2>,
+    software_mouse_active: bool,
+    real_mouse_active: bool,
+    passthrough_hide_host_cursor: bool,
+    software_mouse_pos: Option<(f32, f32)>,
+    software_mouse_clip: Option<[i32; 4]>,
+}
+
+impl SurfaceCursorState {
+    fn should_hide_host_cursor(&self) -> bool {
+        self.software_mouse_active || self.real_mouse_active || self.passthrough_hide_host_cursor
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrameGenSnapshot {
+    active: bool,
+    show_interpolated: bool,
+    params: crate::video::gpu::FfxFrameGenParams,
+    effective_captured_at: Option<i64>,
+}
+
+struct PlayerFrameContext {
+    modes: PlayerModeFlags,
+    passthrough_active: bool,
+    is_window_focused: bool,
+    filter: CrtFilter,
+    roll: RollSnapshot,
+    geom: VideoSurfaceGeometry,
+    lighting: CrtLightingState,
+    cursor: SurfaceCursorState,
+    framegen: FrameGenSnapshot,
+    active_frame: Option<std::sync::Arc<crate::video::types::RawFrame>>,
+    mining_capture_this_frame: bool,
+    screenshot_capture_this_frame: bool,
+    bank_capture: crate::bank::BankCaptureHandle,
+    screenshot_capture: crate::screenshot::ScreenshotCaptureHandle,
+    ocr_dispatch: crate::ocr::models::OcrDispatchHandle,
+    time: f32,
+}
+
+struct PaintSourceInput {
+    rect: egui::Rect,
+    ppp: f32,
+    texture_size: egui::Vec2,
+    latest_frame: Option<std::sync::Arc<crate::video::types::RawFrame>>,
+    video_texture_id: Option<egui::TextureId>,
+    latest_dmabuf_frame: Option<std::sync::Arc<crate::gamescope::pipewire_dma::DmaBufFrame>>,
+    egl_importer:
+        Option<std::sync::Arc<std::sync::Mutex<crate::gamescope::egl::EglDmaBufImporter>>>,
+    stream_res: (u32, u32),
+}
+
+struct PaintCaptureHandles {
+    replay_gpu: std::sync::Arc<std::sync::Mutex<crate::replay::gpu::Readback>>,
+    replay: Option<crate::replay::gpu::RuntimeView>,
+    ocr_dispatch: crate::ocr::models::OcrDispatchHandle,
+    bank_capture: crate::bank::BankCaptureHandle,
+    screenshot_capture: crate::screenshot::ScreenshotCaptureHandle,
+}
+
+#[derive(Clone, Copy)]
+struct PaintOverlayFlags {
+    capture_overlays: bool,
+    webcam_enabled: bool,
+    whiteboard_visible: bool,
+    is_roll_active: bool,
+    mining_capture_this_frame: bool,
+    retro_pc_frame: bool,
+    retro_pc_ambient_glow: f32,
+}
+
+struct SharedPaintContext {
+    renderer: std::sync::Arc<std::sync::Mutex<crate::video::gpu::CrtFilterRenderer>>,
+    source: PaintSourceInput,
+    fft_filter: Option<std::sync::Arc<std::sync::Mutex<crate::video::gpu::FftFilter>>>,
+    fft_threshold: f32,
+    fft_black: f32,
+    captures: PaintCaptureHandles,
+    flags: PaintOverlayFlags,
+    software_mouse_pos: Option<(f32, f32)>,
+    software_mouse_clip: Option<[i32; 4]>,
+    framegen: FrameGenSnapshot,
+    time: f32,
+}
+
+impl SharedPaintContext {
+    fn output_size(&self) -> (f32, f32) {
+        (
+            self.source.rect.width() * self.source.ppp,
+            self.source.rect.height() * self.source.ppp,
+        )
+    }
+
+    fn import_fallback_texture(
+        &self,
+        painter: &egui_glow::Painter,
+    ) -> Option<eframe::glow::Texture> {
+        unsafe {
+            crate::gamescope::egl::drain_orphaned_dma_textures(painter.gl());
+        }
+        let mut fallback_tex = self
+            .source
+            .video_texture_id
+            .and_then(|id| painter.texture(id));
+        let (Some(importer_arc), Some(dma_frame)) =
+            (&self.source.egl_importer, &self.source.latest_dmabuf_frame)
+        else {
+            return fallback_tex;
+        };
+        if let Ok(mut importer) = importer_arc.lock() {
+            unsafe {
+                if let Some(imported_tex) = importer.import_or_update(painter.gl(), dma_frame) {
+                    fallback_tex = Some(imported_tex);
+                }
+            }
+        }
+        fallback_tex
+    }
+
+    fn resolve_resolution(&self) -> (u32, u32) {
+        if let Some(f) = &self.source.latest_frame {
+            return (f.width, f.height);
+        }
+        if let Some(f) = &self.source.latest_dmabuf_frame {
+            return (f.width, f.height);
+        }
+        if self.source.stream_res.0 > 0 {
+            return self.source.stream_res;
+        }
+        (
+            self.source.texture_size.x as u32,
+            self.source.texture_size.y as u32,
+        )
+    }
+
+    fn captured_timestamp_us(&self) -> i64 {
+        self.framegen
+            .effective_captured_at
+            .or_else(|| {
+                self.source
+                    .latest_dmabuf_frame
+                    .as_ref()
+                    .map(|f| f.captured_at)
+            })
+            .unwrap_or(0)
+    }
+
+    fn effective_mouse_overlay(
+        &self,
+        hide_mouse: bool,
+    ) -> crate::video::gpu::renderer::SoftwareMouseOverlay {
+        if hide_mouse {
+            crate::video::gpu::renderer::SoftwareMouseOverlay {
+                pos: None,
+                clip: None,
+            }
+        } else {
+            crate::video::gpu::renderer::SoftwareMouseOverlay {
+                pos: self.software_mouse_pos,
+                clip: self.software_mouse_clip,
+            }
+        }
+    }
+
+    fn prepare_ocr_buffer(
+        &self,
+        renderer: &mut crate::video::gpu::CrtFilterRenderer,
+        capture_requested: bool,
+    ) {
+        renderer.capture_ocr_async_next_paint = capture_requested;
+        if renderer.ocr_recycled_buffer.is_none()
+            && (renderer.capture_ocr_async_next_paint || renderer.has_pending_ocr_readback())
+        {
+            renderer.ocr_recycled_buffer = self.captures.ocr_dispatch.try_take_recycled_buffer();
+        }
+    }
+
+    fn dispatch_ocr_capture(&self, captured: Option<(Vec<u8>, u32, u32)>) {
+        if let Some((pixels, width, height)) = captured {
+            self.captures
+                .ocr_dispatch
+                .dispatch(pixels, crate::ocr::models::ImageSize { width, height });
+        }
+    }
+
+    fn run_post_paint_captures(
+        &self,
+        gl: &eframe::glow::Context,
+        area: crate::video::gpu::geometry::RenderedArea,
+    ) {
+        if self.flags.whiteboard_visible {
+            return;
+        }
+        if let Some(request) = self.captures.bank_capture.take_pending() {
+            let shot = capture_frame_pixels(gl, area);
+            self.captures.bank_capture.save(request, shot);
+        }
+        if !self.flags.capture_overlays && !self.flags.webcam_enabled && !self.flags.is_roll_active
+        {
+            self.captures.replay_gpu.lock().unwrap().capture(
+                gl,
+                self.captures.replay.as_ref(),
+                None,
+                crate::replay::gpu::CaptureRequest {
+                    area,
+                    at: self.captured_timestamp_us(),
+                },
+            );
+        }
+    }
+}
+
+struct CrtCaptureFlags {
+    is_mining_capture: bool,
+    is_phone_photo_capture: bool,
+    hide_mouse_capture: bool,
+    is_screenshot_capture: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CrtResolvedGeometry {
+    resolution: (u32, u32),
+    output_size: (f32, f32),
+    warp: [f32; 2],
+    corner_size: f32,
+    filter_type: i32,
+}
+
+struct CrtPaintJob {
+    shared: SharedPaintContext,
+    filter: CrtFilter,
+    params: video::gpu::ShaderParams,
+    halo_params: video::gpu::HaloShaderParams,
+    beam_params: video::gpu::BeamShaderParams,
+    cathode_params: video::gpu::CathodeInterferenceShaderParams,
+    audio_reactive_params: video::gpu::AudioReactiveShaderParams,
+    glass_params: video::gpu::GlassShaderParams,
+    pixelate: bool,
+    effective_dark_mode: bool,
+    night_mode_glow_intensity: f32,
+}
+
+impl CrtPaintJob {
+    fn compute_capture_flags(&self) -> CrtCaptureFlags {
+        let is_mining_capture = self.shared.captures.bank_capture.has_pending();
+        let has_screenshot = self.shared.captures.screenshot_capture.has_pending();
+        let is_phone_photo_capture = self.shared.captures.screenshot_capture.pending_mode()
+            == Some(crate::screenshot::ScreenshotMode::PhonePhoto);
+        let mining_counts = if self.shared.flags.whiteboard_visible {
+            self.shared.flags.mining_capture_this_frame && is_mining_capture
+        } else {
+            is_mining_capture
+        };
+        CrtCaptureFlags {
+            is_mining_capture,
+            is_phone_photo_capture,
+            hide_mouse_capture: is_mining_capture || has_screenshot,
+            is_screenshot_capture: mining_counts || has_screenshot,
+        }
+    }
+
+    fn resolve_paint_geometry(&self, paint_filter: CrtFilter) -> CrtResolvedGeometry {
+        let (warp, corner_size, filter_type) = crt_geometry_for_filter(
+            paint_filter,
+            &self.params,
+            &self.halo_params,
+            &self.beam_params,
+        );
+        CrtResolvedGeometry {
+            resolution: self.shared.resolve_resolution(),
+            output_size: self.shared.output_size(),
+            warp,
+            corner_size,
+            filter_type,
+        }
+    }
+
+    fn adjusted_post_params(
+        &self,
+        paint_filter: CrtFilter,
+        geom: CrtResolvedGeometry,
+    ) -> (
+        video::gpu::AudioReactiveShaderParams,
+        video::gpu::GlassShaderParams,
+    ) {
+        let mut audio_reactive = self.audio_reactive_params.clone();
+        let mut glass = self.glass_params.clone();
+        if paint_filter != self.filter {
+            audio_reactive.warp = geom.warp;
+            audio_reactive.corner_size = geom.corner_size;
+            audio_reactive.filter_type = geom.filter_type;
+            glass.warp = geom.warp;
+            glass.corner_size = geom.corner_size;
+            glass.filter_type = geom.filter_type;
+        }
+        (audio_reactive, glass)
+    }
+
+    fn fft_filter_request(&self) -> crate::video::gpu::renderer::FftFilterRequest {
+        crate::video::gpu::renderer::FftFilterRequest {
+            filter: self.shared.fft_filter.clone(),
+            mask_threshold: self.shared.fft_threshold,
+            black_threshold: self.shared.fft_black,
+        }
+    }
+
+    fn build_paint_request(
+        &self,
+        fallback_texture: Option<eframe::glow::Texture>,
+        paint_filter: CrtFilter,
+        geom: CrtResolvedGeometry,
+        flags: &CrtCaptureFlags,
+    ) -> crate::video::gpu::renderer::PaintFrameRequest {
+        let (audio_reactive_params, glass_params) = self.adjusted_post_params(paint_filter, geom);
+        let run_beam = paint_filter == CrtFilter::Beam;
+        let effective_beam_params = if flags.is_screenshot_capture && run_beam {
+            self.beam_params.as_steady_state_capture()
+        } else {
+            self.beam_params.clone()
+        };
+        crate::video::gpu::renderer::PaintFrameRequest {
+            widget_rect: self.shared.source.rect,
+            fallback_texture,
+            resolution: geom.resolution,
+            output_size: geom.output_size,
+            params: self.params.clone(),
+            halo_params: self.halo_params.clone(),
+            beam_params: effective_beam_params,
+            cathode_params: self.cathode_params.clone(),
+            audio_reactive_params: Some(audio_reactive_params),
+            glass_params: Some(glass_params),
+            time: self.shared.time,
+            flags: crate::video::gpu::renderer::PaintPipelineFlags {
+                run_pixelate: self.pixelate,
+                run_lottes: paint_filter == CrtFilter::Lottes,
+                run_halo: paint_filter == CrtFilter::Halo,
+                run_beam,
+                skip_popup: flags.is_mining_capture,
+            },
+            fft: self.fft_filter_request(),
+            mouse: self
+                .shared
+                .effective_mouse_overlay(flags.hide_mouse_capture),
+        }
+    }
+
+    fn draw_retro_frame_if_enabled(
+        &self,
+        renderer: &mut crate::video::gpu::CrtFilterRenderer,
+        gl: &eframe::glow::Context,
+        geom: CrtResolvedGeometry,
+    ) {
+        if !self.shared.flags.retro_pc_frame {
+            return;
+        }
+        renderer.draw_retro_frame(
+            gl,
+            &crate::video::gpu::renderer::RetroFrameRequest {
+                resolution: geom.resolution,
+                output_size: geom.output_size,
+                horizontal_stretch: self.params.horizontal_stretch,
+                border_crop: self.params.border_crop,
+                warp: geom.warp,
+                corner_size: geom.corner_size,
+                filter_type: geom.filter_type,
+                time: self.shared.time,
+                ambient_glow: self.shared.flags.retro_pc_ambient_glow,
+                dark_mode: self.effective_dark_mode,
+            },
+        );
+    }
+
+    fn draw_night_glow_if_enabled(
+        &self,
+        renderer: &mut crate::video::gpu::CrtFilterRenderer,
+        gl: &eframe::glow::Context,
+        geom: CrtResolvedGeometry,
+    ) {
+        if self.night_mode_glow_intensity <= 0.001 {
+            return;
+        }
+        renderer.draw_night_mode_glow(
+            gl,
+            &crate::video::gpu::renderer::NightGlowRequest {
+                resolution: geom.resolution,
+                output_size: geom.output_size,
+                horizontal_stretch: self.params.horizontal_stretch,
+                border_crop: self.params.border_crop,
+                warp: geom.warp,
+                corner_size: geom.corner_size,
+                filter_type: geom.filter_type,
+                glow_intensity: self.night_mode_glow_intensity,
+            },
+        );
+    }
+
+    fn prepare_renderer_for_paint(
+        &self,
+        renderer: &mut crate::video::gpu::CrtFilterRenderer,
+        paint_filter: CrtFilter,
+        is_screenshot_capture: bool,
+    ) {
+        let capture_ocr = paint_filter == self.filter
+            && self.shared.captures.ocr_dispatch.take_capture_requested();
+        self.shared.prepare_ocr_buffer(renderer, capture_ocr);
+        let run_beam = paint_filter == CrtFilter::Beam;
+        renderer.framegen_next_paint = Some(crate::video::gpu::FrameGenPaintRequest {
+            enabled: self.shared.framegen.active && !run_beam,
+            show_interpolated: self.shared.framegen.show_interpolated
+                && !run_beam
+                && !is_screenshot_capture,
+            params: self.shared.framegen.params,
+        });
+    }
+
+    fn execute(&self, painter: &egui_glow::Painter) {
+        let mut renderer = self.shared.renderer.lock().unwrap();
+        let fallback_tex = self.shared.import_fallback_texture(painter);
+        let flags = self.compute_capture_flags();
+        let paint_filter = resolve_paint_crt_filter(self.filter, flags.is_screenshot_capture);
+        let geom = self.resolve_paint_geometry(paint_filter);
+
+        self.prepare_renderer_for_paint(&mut renderer, paint_filter, flags.is_screenshot_capture);
+        let req = self.build_paint_request(fallback_tex, paint_filter, geom, &flags);
+        let rendered_area = renderer.paint(
+            painter.gl(),
+            painter,
+            self.shared.source.latest_frame.as_deref(),
+            &req,
+        );
+        self.shared
+            .dispatch_ocr_capture(renderer.last_ocr_capture.take());
+        if !flags.is_phone_photo_capture {
+            self.draw_retro_frame_if_enabled(&mut renderer, painter.gl(), geom);
+            self.draw_night_glow_if_enabled(&mut renderer, painter.gl(), geom);
+        }
+
+        let full_window =
+            self.shared.flags.retro_pc_frame || self.night_mode_glow_intensity > 0.001;
+        let capture_area = if full_window {
+            crate::video::gpu::geometry::RenderedArea::full(geom.output_size)
+        } else {
+            rendered_area
+        };
+        self.shared
+            .run_post_paint_captures(painter.gl(), capture_area);
+    }
+}
+
+struct PassthroughCaptureFlags {
+    is_mining_capture: bool,
+    is_phone_photo_capture: bool,
+    force_real: bool,
+}
+
+struct PassthroughPaintJob {
+    shared: SharedPaintContext,
+    is_showing_roll: bool,
+    background_color: [f32; 3],
+    horizontal_stretch: f32,
+    vibrance: f32,
+    scaler_filter: u8,
+    fsr1_sharpness: f32,
+    border_crop: [f32; 4],
+    scan_color: crate::video::gpu::renderer::ScanColorAdjustments,
+    deinterlace: crate::video::gpu::renderer::DeinterlaceSettings,
+    median: crate::video::gpu::renderer::MedianSettings,
+    render_fft_spectrum: bool,
+    glass_params: Option<video::gpu::GlassShaderParams>,
+}
+
+impl PassthroughPaintJob {
+    fn compute_capture_flags(&self) -> PassthroughCaptureFlags {
+        let is_mining_capture = self.shared.captures.bank_capture.has_pending();
+        let has_screenshot = self.shared.captures.screenshot_capture.has_pending();
+        let is_phone_photo_capture = self.shared.captures.screenshot_capture.pending_mode()
+            == Some(crate::screenshot::ScreenshotMode::PhonePhoto);
+        PassthroughCaptureFlags {
+            is_mining_capture,
+            is_phone_photo_capture,
+            force_real: is_mining_capture || has_screenshot,
+        }
+    }
+
+    fn build_request(
+        &self,
+        fallback_texture: Option<eframe::glow::Texture>,
+        resolution: (u32, u32),
+        flags: &PassthroughCaptureFlags,
+    ) -> crate::video::gpu::renderer::PassthroughDrawRequest {
+        crate::video::gpu::renderer::PassthroughDrawRequest {
+            widget_rect: self.shared.source.rect,
+            fallback_texture,
+            resolution,
+            output_size: self.shared.output_size(),
+            background_color: self.background_color,
+            horizontal_stretch: self.horizontal_stretch,
+            vibrance: self.vibrance,
+            scaler_filter: self.scaler_filter,
+            fsr1_sharpness: self.fsr1_sharpness,
+            border_crop: self.border_crop,
+            scan_color: self.scan_color,
+            deinterlace: self.deinterlace,
+            median: self.median,
+            fft: crate::video::gpu::renderer::FftFilterRequest {
+                filter: self.shared.fft_filter.clone(),
+                mask_threshold: self.shared.fft_threshold,
+                black_threshold: self.shared.fft_black,
+            },
+            post_effects: crate::video::gpu::renderer::PostEffectsInput {
+                cathode: None,
+                audio_reactive: None,
+                glass: self.glass_params.clone(),
+            },
+            time: 0.0,
+            mouse: self.shared.effective_mouse_overlay(flags.force_real),
+            skip_popup: flags.is_mining_capture,
+        }
+    }
+
+    fn run_passthrough_draw(
+        &self,
+        painter: &egui_glow::Painter,
+        req: &crate::video::gpu::renderer::PassthroughDrawRequest,
+        force_real: bool,
+    ) -> (
+        crate::video::gpu::geometry::RenderedArea,
+        Option<(Vec<u8>, u32, u32)>,
+    ) {
+        let mut renderer = self.shared.renderer.lock().unwrap();
+        renderer.fallback_captured_at_next_paint = self
+            .shared
+            .source
+            .latest_dmabuf_frame
+            .as_ref()
+            .map(|f| f.captured_at);
+        renderer.render_fft_spectrum_next_paint = self.render_fft_spectrum;
+        let capture_ocr = self.shared.captures.ocr_dispatch.take_capture_requested();
+        self.shared.prepare_ocr_buffer(&mut renderer, capture_ocr);
+        renderer.framegen_next_paint = Some(crate::video::gpu::FrameGenPaintRequest {
+            enabled: self.shared.framegen.active,
+            show_interpolated: self.shared.framegen.show_interpolated && !force_real,
+            params: self.shared.framegen.params,
+        });
+        let area = renderer.draw_passthrough(
+            painter.gl(),
+            painter,
+            self.shared.source.latest_frame.as_deref(),
+            req,
+        );
+        (area, renderer.last_ocr_capture.take())
+    }
+
+    fn draw_retro_frame_if_enabled(
+        &self,
+        gl: &eframe::glow::Context,
+        resolution: (u32, u32),
+        output_size: (f32, f32),
+    ) {
+        self.shared.renderer.lock().unwrap().draw_retro_frame(
+            gl,
+            &crate::video::gpu::renderer::RetroFrameRequest {
+                resolution,
+                output_size,
+                horizontal_stretch: self.horizontal_stretch,
+                border_crop: self.border_crop,
+                warp: [0.0, 0.0],
+                corner_size: 0.0,
+                filter_type: 0,
+                time: self.shared.time,
+                ambient_glow: self.shared.flags.retro_pc_ambient_glow,
+                dark_mode: false,
+            },
+        );
+    }
+
+    fn execute(&self, painter: &egui_glow::Painter) {
+        let fallback_tex = self.shared.import_fallback_texture(painter);
+        let res = self.shared.resolve_resolution();
+        let flags = self.compute_capture_flags();
+        let req = self.build_request(fallback_tex, res, &flags);
+        let (rendered_area, ocr_captured) =
+            self.run_passthrough_draw(painter, &req, flags.force_real);
+        self.shared.dispatch_ocr_capture(ocr_captured);
+
+        let output_size = self.shared.output_size();
+        if self.shared.flags.retro_pc_frame
+            && !self.is_showing_roll
+            && !flags.is_phone_photo_capture
+        {
+            self.draw_retro_frame_if_enabled(painter.gl(), res, output_size);
+        }
+
+        let capture_area = if self.shared.flags.retro_pc_frame {
+            crate::video::gpu::geometry::RenderedArea::full(output_size)
+        } else {
+            rendered_area
+        };
+        self.shared
+            .run_post_paint_captures(painter.gl(), capture_area);
+    }
+}
+
+fn reset_passthrough_focus(state: &mut AppState, ctx: &egui::Context) {
+    state.ui.reset_cursor_state_cache();
+    ctx.memory_mut(|m| {
+        m.stop_text_input();
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    ctx.request_repaint();
+}
+
+fn handle_gamescope_hotkeys(state: &mut AppState, ctx: &egui::Context) {
+    if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+        return;
+    }
+    if let Some(hook) = &mut state.gamescope_hook {
+        let _now_enabled = hook.toggle_passthrough();
+        reset_passthrough_focus(state, ctx);
+    }
+}
+
+fn handle_pc98_hotkeys(state: &mut AppState, ctx: &egui::Context) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+        let _now_enabled = state.pc98.toggle_passthrough();
+        reset_passthrough_focus(state, ctx);
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F5)) {
+        let slot = state.pc98.active_slot;
+        state
+            .pc98
+            .send_command(crate::pc98::Pc98Command::SaveState { slot });
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F9)) {
+        let slot = state.pc98.active_slot;
+        state
+            .pc98
+            .send_command(crate::pc98::Pc98Command::LoadState { slot });
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6)) {
+        let slot = state.pc98.cycle_slot(-1);
+        state.info(format!(
+            "Selected PC-98 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
+        ));
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7)) {
+        let slot = state.pc98.cycle_slot(1);
+        state.info(format!(
+            "Selected PC-98 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
+        ));
+    }
+}
+
+fn handle_pc88_hotkeys(state: &mut AppState, ctx: &egui::Context) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+        let _now_enabled = state.pc88.toggle_passthrough();
+        reset_passthrough_focus(state, ctx);
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F5)) {
+        let slot = state.pc88.active_slot;
+        state
+            .pc88
+            .send_command(crate::pc88::Pc88Command::SaveState { slot });
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F9)) {
+        let slot = state.pc88.active_slot;
+        state
+            .pc88
+            .send_command(crate::pc88::Pc88Command::LoadState { slot });
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6)) {
+        let slot = state.pc88.cycle_slot(-1);
+        state.info(format!(
+            "Selected PC-88 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
+        ));
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7)) {
+        let slot = state.pc88.cycle_slot(1);
+        state.info(format!(
+            "Selected PC-88 Save Slot {slot} (Shift+F5 Save / Shift+F9 Load)"
+        ));
+    }
+}
+
+fn handle_passthrough_and_emulator_hotkeys(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    modes: &PlayerModeFlags,
+) {
+    if modes.deck_mode {
+        return;
+    }
+    if modes.is_gamescope {
+        handle_gamescope_hotkeys(state, ctx);
+    } else if modes.is_pc98 {
+        handle_pc98_hotkeys(state, ctx);
+    } else if modes.is_pc88 {
+        handle_pc88_hotkeys(state, ctx);
+    }
+}
+
+fn clear_ocr_and_popup_for_passthrough(state: &mut AppState) {
+    state.ocr.is_box_hovered = false;
+    state.dict.popup = None;
+    if let Some(deck) = &mut state.steam_deck {
+        deck.pinned_dictionary = false;
+    }
+    if let Some(ref r) = state.crt_renderer {
+        r.lock().unwrap().popup_primitives.clear();
+    }
+}
+
+fn sync_window_focus(state: &mut AppState, ctx: &egui::Context) -> bool {
+    let is_window_focused = crate::app::is_root_viewport_focused(ctx);
+    if state.ui.is_window_focused != is_window_focused {
+        state.ui.is_window_focused = is_window_focused;
+        state.ui.reset_cursor_state_cache();
+    }
+    is_window_focused
+}
+
+fn drain_gamescope_dma_frames(
+    hook: &mut crate::gamescope::GamescopeHookState,
+    frames_counter: &mut u32,
+) -> bool {
+    let Some(dma) = &hook.dma_handle else {
+        return false;
+    };
+    let mut received = false;
+    while let Ok(frame) = dma.rx.try_recv() {
+        hook.current_dmabuf_frame = Some(std::sync::Arc::new(frame));
+        *frames_counter += 1;
+        received = true;
+    }
+    received
+}
+
+#[derive(Clone, Copy)]
+struct DmaPollOptions {
+    deck_mode: bool,
+    beam_lockstep_active: bool,
+}
+
+fn poll_gamescope_dma_nonblocking(state: &mut AppState, opts: DmaPollOptions) -> bool {
+    let Some(hook) = &mut state.gamescope_hook else {
+        return false;
+    };
+    if !hook.is_active {
+        return false;
+    }
+    if !opts.deck_mode {
+        hook.poll_late_connections();
+    }
+    if opts.beam_lockstep_active {
+        return false;
+    }
+    drain_gamescope_dma_frames(hook, &mut state.video_frames_since_last_check)
+}
+
+fn handle_manual_ocr_shortcut(state: &mut AppState, ctx: &egui::Context, blocked: bool) {
+    // Space to capture OCR; Shift+Space to clear OCR boxes
+    if blocked
+        || state.ocr.is_constant_scanning_active()
+        || ctx.wants_keyboard_input()
+        || !ctx.input(|i| i.key_pressed(egui::Key::Space))
+    {
+        return;
+    }
+    if ctx.input(|i| i.modifiers.shift) {
+        if !state.ocr.boxes.is_empty() {
+            state.clear_ocr();
+        }
+        return;
+    }
+    if !state.ocr.is_processing.load(Ordering::Relaxed) {
+        state
+            .ocr
+            .backend_shared
+            .store(state.ocr.backend.as_u8(), Ordering::Release);
+        state.ocr.capture_requested.store(true, Ordering::Release);
+        state.info(format!(
+            "Capturing screen for {} OCR...",
+            state.ocr.backend.short_name()
+        ));
+        ctx.request_repaint();
+    }
+    send_ws_command(serde_json::json!({"command": "manual_ocr"}));
+}
+
+fn destroy_replay_gpu_when_closed(state: &AppState, ui: &egui::Ui) {
+    let gpu = state.replay.gpu.clone();
+    ui.painter().add(egui::PaintCallback {
+        rect: ui.available_rect_before_wrap(),
+        callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
+            gpu.lock().unwrap().destroy(painter.gl());
+        })),
+    });
+}
+
+fn build_ocr_projection(
+    state: &AppState,
+    filter: CrtFilter,
+    is_showing_roll: bool,
+) -> video::gpu::geometry::OcrProjection {
+    if is_showing_roll {
+        return video::gpu::geometry::OcrProjection::default();
+    }
+    match filter {
+        CrtFilter::Lottes => {
+            video::gpu::geometry::OcrProjection::lottes(state.crt.warp_x, state.crt.warp_y)
+        }
+        CrtFilter::Halo => {
+            video::gpu::geometry::OcrProjection::halo(state.halo.curvature, state.halo.halo_zoom)
+        }
+        CrtFilter::Beam => {
+            video::gpu::geometry::OcrProjection::beam(video::gpu::geometry::BeamProjectionConfig {
+                curvature: state.beam.curvature,
+                warp: [state.beam.warp_x, state.beam.warp_y],
+                zoom_percent: state.beam.screen_scale,
+            })
+        }
+        CrtFilter::Off => video::gpu::geometry::OcrProjection::default(),
+    }
+}
+
+fn select_active_frame(
+    state: &AppState,
+    roll: &RollSnapshot,
+) -> Option<std::sync::Arc<crate::video::types::RawFrame>> {
+    if roll.is_showing_preroll {
+        state.twitch.preroll_frame()
+    } else if roll.is_showing_outro {
+        state.twitch.outro_frame()
+    } else {
+        state.latest_frame.clone()
+    }
+}
+
+fn clear_crt_overlays_for_roll(state: &AppState) {
+    if let Some(ref r) = state.crt_renderer {
+        let mut renderer = r.lock().unwrap();
+        renderer.popup_primitives.clear();
+        renderer.comment_primitives.clear();
+        renderer.alert_primitives.clear();
+    }
+}
+
+fn active_stream_resolution(state: &AppState) -> (u32, u32) {
+    if let Some(hook) = &state.gamescope_hook {
+        if hook.is_active {
+            return hook.resolution();
+        }
+    }
+    state.hardware.selected_resolution
+}
+
+fn resolve_source_resolution(
+    state: &AppState,
+    active_frame: Option<&crate::video::types::RawFrame>,
+    texture_size: egui::Vec2,
+) -> (u32, u32) {
+    if let Some(f) = active_frame {
+        return (f.width, f.height);
+    }
+    if let Some(dim) = state
+        .gamescope_hook
+        .as_ref()
+        .and_then(|h| h.current_dmabuf_frame.as_ref().map(|f| (f.width, f.height)))
+    {
+        return dim;
+    }
+    let stream_res = active_stream_resolution(state);
+    if stream_res.0 > 0 {
+        return stream_res;
+    }
+    (texture_size.x as u32, texture_size.y as u32)
+}
+
+fn apply_scaler_sizing(
+    state: &AppState,
+    res: (u32, u32),
+    output_size: (f32, f32),
+    is_showing_roll: bool,
+) -> (u32, u32) {
+    if is_showing_roll {
+        return res;
+    }
+    let scaler =
+        crate::video::types::ScalerFilter::from_u8(state.scaler_filter.load(Ordering::Relaxed));
+    let out_u32 = (output_size.0 as u32, output_size.1 as u32);
+    let mut fitted = match scaler {
+        crate::video::types::ScalerFilter::Anime4kSmall
+        | crate::video::types::ScalerFilter::Anime4kMedium
+        | crate::video::types::ScalerFilter::Anime4kLarge => {
+            video::gpu::geometry::anime4k_size(res, out_u32)
+        }
+        crate::video::types::ScalerFilter::Fsr1 => video::gpu::geometry::fsr1_size(res, out_u32),
+        _ => res,
+    };
+    if state.video.pixelate_filter_enabled {
+        fitted = video::gpu::geometry::pixelate_size(fitted);
+    }
+    fitted
+}
+
+struct SurfaceLayoutRequest {
+    response_rect: egui::Rect,
+    texture_size: egui::Vec2,
+    ppp: f32,
+    is_showing_roll: bool,
+}
+
+fn compute_video_surface_geometry(
+    state: &AppState,
+    active_frame: Option<&crate::video::types::RawFrame>,
+    req: SurfaceLayoutRequest,
+) -> VideoSurfaceGeometry {
+    let output_size = (
+        req.response_rect.width() * req.ppp,
+        req.response_rect.height() * req.ppp,
+    );
+    let res = resolve_source_resolution(state, active_frame, req.texture_size);
+    let fitted_res = apply_scaler_sizing(state, res, output_size, req.is_showing_roll);
+    let h_stretch = if req.is_showing_roll {
+        1.0
+    } else {
+        state.video.horizontal_stretch
+    };
+    let rendered_area_geom =
+        crate::video::gpu::geometry::RenderedArea::fit(fitted_res, output_size, h_stretch);
+    let video_rect_min = req.response_rect.min
+        + egui::vec2(
+            rendered_area_geom.x as f32 / req.ppp,
+            rendered_area_geom.top(output_size.1 as u32) as f32 / req.ppp,
+        );
+    let video_rect_size = egui::vec2(
+        rendered_area_geom.width as f32 / req.ppp,
+        rendered_area_geom.height as f32 / req.ppp,
+    );
+    VideoSurfaceGeometry {
+        response_rect: req.response_rect,
+        texture_size: req.texture_size,
+        ppp: req.ppp,
+        output_size,
+        rendered_area_geom,
+        video_rect: egui::Rect::from_min_size(video_rect_min, video_rect_size),
+    }
+}
+
+fn consume_passthrough_key_events(ctx: &egui::Context) {
+    ctx.input_mut(|i| {
+        i.events
+            .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+    });
+}
+
+fn release_cursor_grab(state: &mut AppState, ctx: &egui::Context) {
+    state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
+    ctx.set_cursor_icon(egui::CursorIcon::Default);
+}
+
+fn forward_gamescope_passthrough(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    video_rect: egui::Rect,
+    is_window_focused: bool,
+) {
+    let is_cursor_hidden = state
+        .gamescope_hook
+        .as_ref()
+        .is_some_and(|h| h.is_cursor_hidden());
+    if is_window_focused && is_cursor_hidden {
+        state.ui.set_cursor_grab(ctx, egui::CursorGrab::Locked);
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+    } else {
+        release_cursor_grab(state, ctx);
+    }
+
+    if let Some(ref mut hook) = state.gamescope_hook {
+        if !is_window_focused {
+            // When window loses focus (e.g. Alt+Tab), release inputs to avoid stuck keys
+            hook.release_all_inputs();
+        } else {
+            let target_res = hook.resolution();
+            forward_gamescope_inputs(hook, ctx, video_rect, target_res);
+        }
+    }
+    consume_passthrough_key_events(ctx);
+}
+
+fn forward_pc98_passthrough(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    video_rect: egui::Rect,
+    is_window_focused: bool,
+) {
+    if is_window_focused && !has_core_system_dialog(state) {
+        state.ui.set_cursor_grab(ctx, egui::CursorGrab::Locked);
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+        let target_res = state.pc98.resolution;
+        crate::pc98::input::forward_pc98_inputs(&mut state.pc98, ctx, video_rect, target_res);
+    } else {
+        release_cursor_grab(state, ctx);
+        state.pc98.release_all_inputs();
+    }
+    consume_passthrough_key_events(ctx);
+}
+
+fn forward_pc88_passthrough(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    video_rect: egui::Rect,
+    is_window_focused: bool,
+) {
+    if is_window_focused && !has_core_system_dialog(state) {
+        state.ui.set_cursor_grab(ctx, egui::CursorGrab::Locked);
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+        let target_res = state.pc88.resolution;
+        crate::pc98::input::forward_pc88_inputs(&mut state.pc88, ctx, video_rect, target_res);
+    } else {
+        release_cursor_grab(state, ctx);
+        state.pc88.release_all_inputs();
+    }
+    consume_passthrough_key_events(ctx);
+}
+
+struct InputForwardContext {
+    modes: PlayerModeFlags,
+    passthrough_active: bool,
+    is_window_focused: bool,
+    video_rect: egui::Rect,
+}
+
+fn handle_surface_input_forwarding(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    info: &InputForwardContext,
+) {
+    if info.modes.deck_mode {
+        crate::steam_deck::forward_inputs(state, ctx, info.video_rect);
+    } else if info.modes.is_gamescope && info.passthrough_active {
+        forward_gamescope_passthrough(state, ctx, info.video_rect, info.is_window_focused);
+    } else if info.modes.is_gamescope {
+        release_cursor_grab(state, ctx);
+    } else if info.modes.is_pc98 && info.passthrough_active {
+        forward_pc98_passthrough(state, ctx, info.video_rect, info.is_window_focused);
+    } else if info.modes.is_pc98 {
+        release_cursor_grab(state, ctx);
+    } else if info.modes.is_pc88 && info.passthrough_active {
+        forward_pc88_passthrough(state, ctx, info.video_rect, info.is_window_focused);
+    } else if info.modes.is_pc88 {
+        release_cursor_grab(state, ctx);
+    }
+}
+
+fn wait_for_gamescope_dma_frame(state: &mut AppState) {
+    // Keep UI surface rendering strictly tied to Gamescope's frame delivery in both active
+    // and input-paused modes, preventing 144Hz presentation spikes on hover/mouse movement.
+    let Some(ref mut hook) = state.gamescope_hook else {
+        return;
+    };
+    if !hook.is_active {
+        return;
+    }
+    let Some(dma) = &hook.dma_handle else {
+        return;
+    };
+    if let Ok(frame) = dma.rx.recv_timeout(std::time::Duration::from_millis(25)) {
+        hook.current_dmabuf_frame = Some(std::sync::Arc::new(frame));
+        state.video_frames_since_last_check += 1;
+        while let Ok(extra) = dma.rx.try_recv() {
+            hook.current_dmabuf_frame = Some(std::sync::Arc::new(extra));
+            state.video_frames_since_last_check += 1;
+        }
+    }
+}
+
+fn sample_surface_pointer_pos(ui: &egui::Ui) -> Option<egui::Pos2> {
+    ui.input(|i| {
+        if let Some(pos) = i.pointer.hover_pos() {
+            Some(pos)
+        } else if i.pointer.any_down() {
+            i.pointer.latest_pos()
+        } else {
+            None
+        }
+    })
+}
+
+fn compute_software_mouse_overlay(
+    pointer_pos: Option<egui::Pos2>,
+    crt_surface: egui::Rect,
+    geom: &VideoSurfaceGeometry,
+) -> (Option<(f32, f32)>, Option<[i32; 4]>) {
+    let ppp = geom.ppp;
+    let origin = geom.response_rect.min;
+    let pos = pointer_pos.map(|p| ((p.x - origin.x) * ppp, (p.y - origin.y) * ppp));
+    let clip_min_x = ((crt_surface.min.x - origin.x) * ppp).round() as i32;
+    let clip_max_x = ((crt_surface.max.x - origin.x) * ppp).round() as i32;
+    let clip_min_y = ((crt_surface.min.y - origin.y) * ppp).round() as i32;
+    let clip_max_y = ((crt_surface.max.y - origin.y) * ppp).round() as i32;
+    let clip_w = (clip_max_x - clip_min_x).max(1);
+    let clip_h = (clip_max_y - clip_min_y).max(1);
+    let clip_y = (geom.output_size.1 as i32 - clip_max_y).max(0);
+    (pos, Some([clip_min_x, clip_y, clip_w, clip_h]))
+}
+
+#[derive(Clone, Copy)]
+struct CursorEvalFlags {
+    deck_background: bool,
+    is_window_focused: bool,
+}
+
+fn compute_crt_raster_surface(state: &AppState, video_rect: egui::Rect) -> egui::Rect {
+    let border_crop = [
+        state.video.border_crop_left,
+        state.video.border_crop_right,
+        state.video.border_crop_top,
+        state.video.border_crop_bottom,
+    ];
+    crate::dict::popup::calculate_crt_raster_surface(
+        video_rect,
+        border_crop,
+        [state.video.underscan_x, state.video.underscan_y],
+        [state.video.overscan_x, state.video.overscan_y],
+    )
+}
+
+fn is_pointer_on_crt_surface(
+    state: &AppState,
+    pointer_pos: Option<egui::Pos2>,
+    crt_surface: egui::Rect,
+    response_rect: egui::Rect,
+) -> bool {
+    pointer_pos.is_some_and(|pos| {
+        crt_surface.contains(pos)
+            && !state.twitch.overlay_contains(pos)
+            && !state.whiteboard.contains_pointer(Some(pos), response_rect)
+    })
+}
+
+fn compute_surface_cursor_state(
+    state: &AppState,
+    ui: &egui::Ui,
+    geom: &VideoSurfaceGeometry,
+    flags: CursorEvalFlags,
+) -> SurfaceCursorState {
+    let crt_surface = compute_crt_raster_surface(state, geom.video_rect);
+    let pointer_pos = sample_surface_pointer_pos(ui);
+    let on_crt = is_pointer_on_crt_surface(state, pointer_pos, crt_surface, geom.response_rect);
+    let hovering_controls = is_hovering_video_controls(state, pointer_pos, geom.response_rect);
+    let software_mouse_active =
+        !flags.deck_background && is_software_mouse_active(state, on_crt) && !hovering_controls;
+    let real_mouse_active = !flags.deck_background
+        && !software_mouse_active
+        && flags.is_window_focused
+        && is_real_game_cursor_active(state, pointer_pos, geom.video_rect, hovering_controls);
+    let passthrough_hide_host_cursor = !flags.deck_background
+        && is_passthrough_host_cursor_hidden(
+            state,
+            pointer_pos,
+            geom.video_rect,
+            hovering_controls,
+        );
+    let (software_mouse_pos, software_mouse_clip) = if software_mouse_active {
+        compute_software_mouse_overlay(pointer_pos, crt_surface, geom)
+    } else {
+        (None, None)
+    };
+    SurfaceCursorState {
+        pointer_pos,
+        software_mouse_active,
+        real_mouse_active,
+        passthrough_hide_host_cursor,
+        software_mouse_pos,
+        software_mouse_clip,
+    }
+}
+
+fn build_framegen_snapshot(
+    state: &AppState,
+    is_showing_roll: bool,
+    active_frame: Option<&crate::video::types::RawFrame>,
+) -> FrameGenSnapshot {
+    let active = !is_showing_roll && state.is_ps5_framegen_active();
+    let effective_captured_at = active_frame.map(|f| {
+        if active {
+            state
+                .ps5_framegen_pacer
+                .effective_captured_at(f.captured_at)
+        } else {
+            f.captured_at
+        }
+    });
+    FrameGenSnapshot {
+        active,
+        show_interpolated: active && state.ps5_framegen_pacer.show_interpolated(),
+        params: state.ps5.config.framegen_params(),
+        effective_captured_at,
+    }
+}
+
+fn schedule_video_repaints(state: &AppState, ctx: &egui::Context, frame: &PlayerFrameContext) {
+    let framegen_continuous_repaint = frame.framegen.active
+        && state
+            .ps5_framegen_pacer
+            .should_request_continuous_repaint(std::time::Instant::now());
+
+    if (!frame.roll.is_showing_roll && frame.filter == CrtFilter::Beam && frame.is_window_focused)
+        || framegen_continuous_repaint
+    {
+        ctx.request_repaint();
+    } else if (!frame.roll.is_showing_roll && frame.filter == CrtFilter::Beam)
+        || state.cathode_interference.enabled
+        || state.should_repaint_audio_reactive()
+        || frame.lighting.light_switch_flicker_active
+        || frame.roll.is_roll_active
+    {
+        ctx.request_repaint_after(std::time::Duration::from_nanos(1_000_000_000 / 60));
+    }
+}
+
+fn build_paint_source_input(state: &AppState, frame: &PlayerFrameContext) -> PaintSourceInput {
+    let (latest_dmabuf_frame, egl_importer) = if let Some(hook) = &state.gamescope_hook {
+        (hook.current_dmabuf_frame.clone(), hook.egl_importer.clone())
+    } else {
+        (None, None)
+    };
+    PaintSourceInput {
+        rect: frame.geom.response_rect,
+        ppp: frame.geom.ppp,
+        texture_size: frame.geom.texture_size,
+        latest_frame: frame.active_frame.clone(),
+        video_texture_id: state.video_texture.as_ref().map(|t| t.id()),
+        latest_dmabuf_frame,
+        egl_importer,
+        stream_res: active_stream_resolution(state),
+    }
+}
+
+fn build_paint_capture_handles(
+    state: &AppState,
+    frame: &PlayerFrameContext,
+) -> PaintCaptureHandles {
+    PaintCaptureHandles {
+        replay_gpu: state.replay.gpu.clone(),
+        replay: state
+            .replay
+            .runtime
+            .as_ref()
+            .map(crate::replay::gpu::RuntimeView::new),
+        ocr_dispatch: frame.ocr_dispatch.clone(),
+        bank_capture: frame.bank_capture.clone(),
+        screenshot_capture: frame.screenshot_capture.clone(),
+    }
+}
+
+fn build_shared_paint_context(
+    state: &AppState,
+    frame: &PlayerFrameContext,
+    renderer: std::sync::Arc<std::sync::Mutex<crate::video::gpu::CrtFilterRenderer>>,
+    clear_fft_for_roll: bool,
+) -> SharedPaintContext {
+    let fft_active = !clear_fft_for_roll && state.video.fft_filter_enabled;
+    SharedPaintContext {
+        renderer,
+        source: build_paint_source_input(state, frame),
+        fft_filter: fft_active.then(|| state.fft_filter.clone()).flatten(),
+        fft_threshold: if clear_fft_for_roll {
+            0.0
+        } else {
+            state.fft_mask_threshold
+        },
+        fft_black: if clear_fft_for_roll {
+            0.0
+        } else {
+            state.fft_black_threshold
+        },
+        captures: build_paint_capture_handles(state, frame),
+        flags: PaintOverlayFlags {
+            capture_overlays: state.replay.config.capture_overlays && !frame.modes.deck_background,
+            webcam_enabled: state.webcam.config.enabled,
+            whiteboard_visible: !frame.modes.deck_background
+                && !frame.roll.is_roll_active
+                && state.whiteboard.is_visible(),
+            is_roll_active: frame.roll.is_roll_active,
+            mining_capture_this_frame: frame.mining_capture_this_frame,
+            retro_pc_frame: frame.lighting.retro_pc_frame,
+            retro_pc_ambient_glow: frame.lighting.retro_pc_ambient_glow,
+        },
+        software_mouse_pos: frame.cursor.software_mouse_pos,
+        software_mouse_clip: frame.cursor.software_mouse_clip,
+        framegen: frame.framegen,
+        time: frame.time,
+    }
+}
+
+fn build_crt_shader_bundle(
+    state: &AppState,
+    frame: &PlayerFrameContext,
+    dma_at: Option<i64>,
+) -> (
+    video::gpu::ShaderParams,
+    video::gpu::HaloShaderParams,
+    video::gpu::BeamShaderParams,
+) {
+    let mut params = video::gpu::ShaderParams::from_state(state);
+    let mut halo_params = video::gpu::HaloShaderParams::from_state(state);
+    let beam_params = video::gpu::BeamShaderParams::from_state(state);
+    params.fallback_captured_at = dma_at;
+    params.render_fft_spectrum = state.video.fft_mask_window_open;
+    halo_params.source_captured_at = frame.framegen.effective_captured_at.or(dma_at);
+    (params, halo_params, beam_params)
+}
+
+fn build_crt_paint_job(state: &AppState, frame: &PlayerFrameContext) -> Option<CrtPaintJob> {
+    let renderer = state.crt_renderer.as_ref()?.clone();
+    let shared = build_shared_paint_context(state, frame, renderer, false);
+    let dma_at = shared
+        .source
+        .latest_dmabuf_frame
+        .as_ref()
+        .map(|f| f.captured_at);
+    let (params, halo_params, beam_params) = build_crt_shader_bundle(state, frame, dma_at);
+    let (warp, corner_size, filter_type) =
+        crt_geometry_for_filter(frame.filter, &params, &halo_params, &beam_params);
+
+    Some(CrtPaintJob {
+        shared,
+        filter: frame.filter,
+        params,
+        halo_params,
+        beam_params,
+        cathode_params: video::gpu::CathodeInterferenceShaderParams::from_state(state),
+        audio_reactive_params: video::gpu::AudioReactiveShaderParams::from_state(
+            state,
+            warp,
+            corner_size,
+            filter_type,
+        ),
+        glass_params: video::gpu::GlassShaderParams::from_state(
+            state,
+            warp,
+            corner_size,
+            filter_type,
+        ),
+        pixelate: state.video.pixelate_filter_enabled,
+        effective_dark_mode: frame.lighting.effective_dark_mode,
+        night_mode_glow_intensity: frame.lighting.night_mode_glow_intensity,
+    })
+}
+
+fn build_passthrough_scan_color(
+    state: &AppState,
+    is_showing_roll: bool,
+) -> crate::video::gpu::renderer::ScanColorAdjustments {
+    if is_showing_roll {
+        return crate::video::gpu::renderer::ScanColorAdjustments {
+            overscan_x: 0.0,
+            overscan_y: 0.0,
+            underscan_x: 0.0,
+            underscan_y: 0.0,
+            brightness: 1.0,
+            gamma: 1.0,
+        };
+    }
+    crate::video::gpu::renderer::ScanColorAdjustments {
+        overscan_x: state.video.overscan_x,
+        overscan_y: state.video.overscan_y,
+        underscan_x: state.video.underscan_x,
+        underscan_y: state.video.underscan_y,
+        brightness: state.video.brightness,
+        gamma: state.video.gamma,
+    }
+}
+
+fn build_passthrough_deinterlace(
+    state: &AppState,
+    is_showing_roll: bool,
+) -> crate::video::gpu::renderer::DeinterlaceSettings {
+    if is_showing_roll {
+        return crate::video::gpu::renderer::DeinterlaceSettings {
+            enabled: false,
+            mode: 0,
+            blend: 0.0,
+            motion_threshold: 0.0,
+            line_spacing: 1.0,
+            spatial_mix: 0.0,
+        };
+    }
+    crate::video::gpu::renderer::DeinterlaceSettings {
+        enabled: state.video.deinterlace_filter_enabled,
+        mode: state.video.deinterlace_mode,
+        blend: state.video.deinterlace_blend,
+        motion_threshold: state.video.deinterlace_motion_threshold,
+        line_spacing: state.video.deinterlace_line_spacing,
+        spatial_mix: state.video.deinterlace_spatial_mix,
+    }
+}
+
+fn build_passthrough_border_crop(state: &AppState, is_showing_roll: bool) -> [f32; 4] {
+    if is_showing_roll {
+        [0.0; 4]
+    } else {
+        [
             state.video.border_crop_left,
             state.video.border_crop_right,
             state.video.border_crop_top,
             state.video.border_crop_bottom,
-        ];
-        let underscan = [state.video.underscan_x, state.video.underscan_y];
-        let overscan = [state.video.overscan_x, state.video.overscan_y];
-        let crt_surface = crate::dict::popup::calculate_crt_raster_surface(
-            video_rect,
-            border_crop,
-            underscan,
-            overscan,
-        );
+        ]
+    }
+}
 
-        let pointer_pos = ui.input(|i| {
-            i.pointer.hover_pos().or_else(|| {
-                if i.pointer.any_down() {
-                    i.pointer.latest_pos()
-                } else {
-                    None
-                }
-            })
-        });
-        let is_on_crt_surface = pointer_pos.map_or(false, |pos| {
-            crt_surface.contains(pos)
-                && !state.twitch.overlay_contains(pos)
-                && !state.whiteboard.contains_pointer(Some(pos), response.rect)
-        });
-        let is_hovering_controls = is_hovering_video_controls(state, pointer_pos, response.rect);
-        let software_mouse_active = !deck_background
-            && is_software_mouse_active(state, is_on_crt_surface)
-            && !is_hovering_controls;
-        let real_mouse_active = !deck_background
-            && !software_mouse_active
-            && is_window_focused
-            && is_real_game_cursor_active(state, pointer_pos, video_rect, is_hovering_controls);
-        let passthrough_hide_host_cursor = !deck_background
-            && is_passthrough_host_cursor_hidden(
-                state,
-                pointer_pos,
-                video_rect,
-                is_hovering_controls,
-            );
+fn passthrough_background_color(state: &AppState, is_showing_roll: bool) -> [f32; 3] {
+    if !is_showing_roll && state.video.use_magenta_background {
+        [1.0, 0.0, 1.0]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
 
-        let (software_mouse_pos, software_mouse_clip) = if software_mouse_active {
-            let pos = pointer_pos.map(|pos| {
-                let rel_x = pos.x - response.rect.min.x;
-                let rel_y = pos.y - response.rect.min.y;
-                (rel_x * ppp, rel_y * ppp)
-            });
-            let clip_min_x = ((crt_surface.min.x - response.rect.min.x) * ppp).round() as i32;
-            let clip_max_x = ((crt_surface.max.x - response.rect.min.x) * ppp).round() as i32;
-            let clip_min_y = ((crt_surface.min.y - response.rect.min.y) * ppp).round() as i32;
-            let clip_max_y = ((crt_surface.max.y - response.rect.min.y) * ppp).round() as i32;
-            let clip_w = (clip_max_x - clip_min_x).max(1);
-            let clip_h = (clip_max_y - clip_min_y).max(1);
-            let clip_y = (output_size.1 as i32 - clip_max_y).max(0);
-            (pos, Some([clip_min_x, clip_y, clip_w, clip_h]))
+fn build_passthrough_median(
+    state: &AppState,
+    is_showing_roll: bool,
+) -> crate::video::gpu::renderer::MedianSettings {
+    crate::video::gpu::renderer::MedianSettings {
+        enabled: !is_showing_roll && state.video.median_filter_enabled,
+        mix: if is_showing_roll {
+            0.0
         } else {
-            (None, None)
-        };
+            state.video.median_mix
+        },
+    }
+}
 
-        if software_mouse_active || real_mouse_active || passthrough_hide_host_cursor {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-        }
+fn build_passthrough_paint_job(
+    state: &AppState,
+    frame: &PlayerFrameContext,
+) -> PassthroughPaintJob {
+    let renderer = state
+        .crt_renderer
+        .as_ref()
+        .expect("Renderer not initialized")
+        .clone();
+    let roll = frame.roll.is_showing_roll;
+    PassthroughPaintJob {
+        shared: build_shared_paint_context(state, frame, renderer, roll),
+        is_showing_roll: roll,
+        background_color: passthrough_background_color(state, roll),
+        horizontal_stretch: if roll {
+            1.0
+        } else {
+            state.video.horizontal_stretch
+        },
+        vibrance: if roll { 0.0 } else { state.video.vibrance },
+        scaler_filter: if roll {
+            0
+        } else {
+            state.scaler_filter.load(Ordering::Relaxed)
+        },
+        fsr1_sharpness: if roll {
+            video::gpu::DEFAULT_FSR1_SHARPNESS
+        } else {
+            state.video.fsr1_sharpness
+        },
+        border_crop: build_passthrough_border_crop(state, roll),
+        scan_color: build_passthrough_scan_color(state, roll),
+        deinterlace: build_passthrough_deinterlace(state, roll),
+        median: build_passthrough_median(state, roll),
+        render_fft_spectrum: !roll && state.video.fft_mask_window_open,
+        glass_params: (!roll)
+            .then(|| video::gpu::GlassShaderParams::from_state(state, [0.0, 0.0], 0.0, 0)),
+    }
+}
 
-        let framegen_active = !is_showing_roll && state.is_ps5_framegen_active();
-        let framegen_continuous_repaint = framegen_active
-            && state
-                .ps5_framegen_pacer
-                .should_request_continuous_repaint(std::time::Instant::now());
-
-        if (!is_showing_roll && filter == CrtFilter::Beam && is_window_focused)
-            || framegen_continuous_repaint
-        {
-            ui.ctx().request_repaint();
-        } else if (!is_showing_roll && filter == CrtFilter::Beam)
+fn add_video_surface_paint_callback(state: &AppState, ui: &egui::Ui, frame: &PlayerFrameContext) {
+    let use_crt_pipeline = !frame.roll.is_showing_roll
+        && (state.video.pixelate_filter_enabled
+            || frame.filter != CrtFilter::Off
             || state.cathode_interference.enabled
-            || state.should_repaint_audio_reactive()
-            || light_switch_flicker_active
-            || is_roll_active
-        {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_nanos(1_000_000_000 / 60));
-        }
-
-        let framegen_show_interpolated =
-            framegen_active && state.ps5_framegen_pacer.show_interpolated();
-        let framegen_params = state.ps5.config.framegen_params();
-        let framegen_effective_captured_at = active_frame.as_ref().map(|f| {
-            if framegen_active {
-                state
-                    .ps5_framegen_pacer
-                    .effective_captured_at(f.captured_at)
-            } else {
-                f.captured_at
-            }
+            || state.audio_reactive.enabled);
+    if use_crt_pipeline {
+        let Some(job) = build_crt_paint_job(state, frame) else {
+            return;
+        };
+        ui.painter().add(egui::PaintCallback {
+            rect: frame.geom.response_rect,
+            callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+                job.execute(painter);
+            })),
         });
+        return;
+    }
 
-        if !is_showing_roll
-            && (state.video.pixelate_filter_enabled
-                || filter != CrtFilter::Off
-                || state.cathode_interference.enabled
-                || state.audio_reactive.enabled)
-        {
-            if let Some(renderer_arc) = &state.crt_renderer {
-                let renderer_clone = renderer_arc.clone();
-                let mut params = video::gpu::ShaderParams::from_state(state);
-                let mut halo_params = video::gpu::HaloShaderParams::from_state(state);
-                let beam_params = video::gpu::BeamShaderParams::from_state(state);
-                let cathode_params_cb = cathode_params.clone();
-                let pixelate = state.video.pixelate_filter_enabled;
-                let (warp, corner_size, filter_type) =
-                    crt_geometry_for_filter(filter, &params, &halo_params, &beam_params);
-                let audio_reactive_params = video::gpu::AudioReactiveShaderParams::from_state(
-                    state,
-                    warp,
-                    corner_size,
-                    filter_type,
+    let job = build_passthrough_paint_job(state, frame);
+    ui.painter().add(egui::PaintCallback {
+        rect: frame.geom.response_rect,
+        callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            job.execute(painter);
+        })),
+    });
+}
+
+fn effective_capture_area(frame: &PlayerFrameContext) -> crate::video::gpu::geometry::RenderedArea {
+    if frame.lighting.full_window_effects() {
+        crate::video::gpu::geometry::RenderedArea::full(frame.geom.output_size)
+    } else {
+        frame.geom.rendered_area_geom
+    }
+}
+
+fn add_whiteboard_mining_capture_callback(ctx: &egui::Context, frame: &PlayerFrameContext) {
+    let bank_capture_cb = frame.bank_capture.clone();
+    let repaint_ctx = ctx.clone();
+    let capture_area = effective_capture_area(frame);
+    let wb_capture_cb = egui::PaintCallback {
+        rect: frame.geom.response_rect,
+        callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            if let Some(request) = bank_capture_cb.take_pending() {
+                let shot = capture_frame_pixels(painter.gl(), capture_area);
+                bank_capture_cb.save(request, shot);
+                repaint_ctx.request_repaint();
+            }
+        })),
+    };
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::PanelResizeLine,
+        egui::Id::new("whiteboard_overlay"),
+    ))
+    .add(wb_capture_cb);
+}
+
+fn add_screenshot_capture_callback(
+    state: &AppState,
+    ctx: &egui::Context,
+    frame: &PlayerFrameContext,
+) {
+    let screenshot_capture_cb = frame.screenshot_capture.clone();
+    let clipboard_cb = state.replay.clipboard();
+    let repaint_ctx = ctx.clone();
+    let normal_capture_area = effective_capture_area(frame);
+    let screen_only_area = frame.geom.rendered_area_geom;
+    let shot_cb = egui::PaintCallback {
+        rect: frame.geom.response_rect,
+        callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            if let Some(request) = screenshot_capture_cb.take_pending() {
+                let area = match request.mode {
+                    crate::screenshot::ScreenshotMode::Normal => normal_capture_area,
+                    crate::screenshot::ScreenshotMode::PhonePhoto => screen_only_area,
+                };
+                let shot = capture_frame_pixels(painter.gl(), area);
+                screenshot_capture_cb.save_to_clipboard(
+                    request,
+                    shot,
+                    clipboard_cb.clone(),
+                    repaint_ctx.clone(),
                 );
-                let glass_params = video::gpu::GlassShaderParams::from_state(
-                    state,
-                    warp,
-                    corner_size,
-                    filter_type,
-                );
-                let rect = response.rect;
-                let latest_frame = active_frame.clone();
-                let video_texture_id = state.video_texture.as_ref().map(|t| t.id());
-                let fft_clone = fft_filter_ref.clone();
-                let fft_threshold = state.fft_mask_threshold;
-                let fft_black = state.fft_black_threshold;
-
-                let replay_gpu = state.replay.gpu.clone();
-                let replay = state
-                    .replay
-                    .runtime
-                    .as_ref()
-                    .map(crate::replay::gpu::RuntimeView::new);
-
-                let ocr_dispatch_cb = ocr_dispatch.clone();
-                let bank_capture_cb = bank_capture.clone();
-                let screenshot_capture_cb = screenshot_capture.clone();
-
-                let latest_dmabuf_frame_cb = latest_dmabuf_frame.clone();
-                let egl_importer_cb = egl_importer_cb.clone();
-                params.fallback_captured_at =
-                    latest_dmabuf_frame_cb.as_ref().map(|f| f.captured_at);
-                params.render_fft_spectrum = state.video.fft_mask_window_open;
-                halo_params.source_captured_at = framegen_effective_captured_at
-                    .or_else(|| latest_dmabuf_frame_cb.as_ref().map(|f| f.captured_at));
-
-                let capture_overlays = state.replay.config.capture_overlays && !deck_background;
-                let webcam_enabled = state.webcam.config.enabled;
-                let whiteboard_visible =
-                    !deck_background && !is_roll_active && state.whiteboard.is_visible();
-                let stream_res = if let Some(hook) = &state.gamescope_hook {
-                    if hook.is_active {
-                        hook.resolution()
-                    } else {
-                        state.hardware.selected_resolution
-                    }
-                } else {
-                    state.hardware.selected_resolution
-                };
-
-                let callback = egui::PaintCallback {
-                    rect: response.rect,
-                    callback: std::sync::Arc::new(egui_glow::CallbackFn::new(
-                        move |_info, painter| {
-                            let mut renderer = renderer_clone.lock().unwrap();
-                            unsafe {
-                                crate::gamescope::egl::drain_orphaned_dma_textures(painter.gl());
-                            }
-                            let output_size = (rect.width() * ppp, rect.height() * ppp);
-                            let mut fallback_tex =
-                                video_texture_id.and_then(|id| painter.texture(id));
-                            if let (Some(importer_arc), Some(dma_frame)) =
-                                (&egl_importer_cb, &latest_dmabuf_frame_cb)
-                            {
-                                if let Ok(mut importer) = importer_arc.lock() {
-                                    unsafe {
-                                        if let Some(imported_tex) =
-                                            importer.import_or_update(painter.gl(), dma_frame)
-                                        {
-                                            fallback_tex = Some(imported_tex);
-                                        }
-                                    }
-                                }
-                            }
-
-                            let res = latest_frame
-                                .as_ref()
-                                .map(|f| (f.width, f.height))
-                                .or_else(|| {
-                                    latest_dmabuf_frame_cb.as_ref().map(|f| (f.width, f.height))
-                                })
-                                .or_else(|| {
-                                    if stream_res.0 > 0 {
-                                        Some(stream_res)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or((texture_size.x as u32, texture_size.y as u32));
-
-                            let is_mining_capture = bank_capture_cb.has_pending();
-                            let is_phone_photo_capture = screenshot_capture_cb.pending_mode()
-                                == Some(crate::screenshot::ScreenshotMode::PhonePhoto);
-                            let hide_mouse_capture =
-                                is_mining_capture || screenshot_capture_cb.has_pending();
-                            let is_screenshot_capture = (if whiteboard_visible {
-                                mining_capture_this_frame && is_mining_capture
-                            } else {
-                                is_mining_capture
-                            }) || screenshot_capture_cb.has_pending();
-                            let paint_filter =
-                                resolve_paint_crt_filter(filter, is_screenshot_capture);
-                            let run_lottes = paint_filter == CrtFilter::Lottes;
-                            let run_halo = paint_filter == CrtFilter::Halo;
-                            let run_beam = paint_filter == CrtFilter::Beam;
-                            let (warp, corner_size, filter_type) = crt_geometry_for_filter(
-                                paint_filter,
-                                &params,
-                                &halo_params,
-                                &beam_params,
-                            );
-                            let mut audio_reactive_params = audio_reactive_params.clone();
-                            let mut glass_params = glass_params.clone();
-                            if paint_filter != filter {
-                                audio_reactive_params.warp = warp;
-                                audio_reactive_params.corner_size = corner_size;
-                                audio_reactive_params.filter_type = filter_type;
-                                glass_params.warp = warp;
-                                glass_params.corner_size = corner_size;
-                                glass_params.filter_type = filter_type;
-                            }
-
-                            let current_software_mouse_pos = if hide_mouse_capture {
-                                None
-                            } else {
-                                software_mouse_pos
-                            };
-                            let current_software_mouse_clip = if hide_mouse_capture {
-                                None
-                            } else {
-                                software_mouse_clip
-                            };
-
-                            renderer.capture_ocr_async_next_paint = if paint_filter != filter {
-                                false
-                            } else {
-                                ocr_dispatch_cb.take_capture_requested()
-                            };
-                            if renderer.ocr_recycled_buffer.is_none()
-                                && (renderer.capture_ocr_async_next_paint
-                                    || renderer.has_pending_ocr_readback())
-                            {
-                                renderer.ocr_recycled_buffer =
-                                    ocr_dispatch_cb.try_take_recycled_buffer();
-                            }
-                            // OCR reads directly from the un-interpolated pre-framegen texture
-                            // inside `renderer.paint()`, so only explicit screenshot/mining captures
-                            // need to force the displayed framebuffer back to the Real frame.
-                            let force_real_for_capture = is_screenshot_capture;
-                            renderer.framegen_next_paint =
-                                Some(crate::video::gpu::FrameGenPaintRequest {
-                                    enabled: framegen_active && !run_beam,
-                                    show_interpolated: framegen_show_interpolated
-                                        && !run_beam
-                                        && !force_real_for_capture,
-                                    params: framegen_params,
-                                });
-                            let effective_beam_params = if is_screenshot_capture && run_beam {
-                                beam_params.as_steady_state_capture()
-                            } else {
-                                beam_params.clone()
-                            };
-                            let rendered_area = renderer.paint(
-                                painter.gl(),
-                                painter,
-                                rect,
-                                latest_frame.as_deref(),
-                                fallback_tex,
-                                res,
-                                output_size,
-                                &params,
-                                &halo_params,
-                                &effective_beam_params,
-                                &cathode_params_cb,
-                                Some(&audio_reactive_params),
-                                Some(&glass_params),
-                                time,
-                                pixelate,
-                                run_lottes,
-                                run_halo,
-                                run_beam,
-                                fft_clone.as_ref(),
-                                fft_threshold,
-                                fft_black,
-                                current_software_mouse_pos,
-                                current_software_mouse_clip,
-                                is_mining_capture,
-                            );
-                            let at = framegen_effective_captured_at
-                                .or_else(|| latest_dmabuf_frame_cb.as_ref().map(|f| f.captured_at))
-                                .unwrap_or(0);
-                            if let Some((pixels, w, h)) = renderer.last_ocr_capture.take() {
-                                ocr_dispatch_cb.dispatch(pixels, w, h);
-                            }
-
-                            if retro_pc_frame && !is_phone_photo_capture {
-                                renderer.draw_retro_frame(
-                                    painter.gl(),
-                                    res,
-                                    output_size,
-                                    params.horizontal_stretch,
-                                    params.border_crop,
-                                    warp,
-                                    corner_size,
-                                    filter_type,
-                                    time,
-                                    retro_pc_ambient_glow,
-                                    effective_dark_mode,
-                                );
-                            }
-
-                            if night_mode_glow_intensity > 0.001 && !is_phone_photo_capture {
-                                renderer.draw_night_mode_glow(
-                                    painter.gl(),
-                                    res,
-                                    output_size,
-                                    params.horizontal_stretch,
-                                    params.border_crop,
-                                    warp,
-                                    corner_size,
-                                    filter_type,
-                                    night_mode_glow_intensity,
-                                );
-                            }
-
-                            let full_window_effects =
-                                retro_pc_frame || night_mode_glow_intensity > 0.001;
-                            let full_or_rendered_area = if full_window_effects {
-                                crate::video::gpu::geometry::RenderedArea::full(output_size)
-                            } else {
-                                rendered_area
-                            };
-
-                            if !whiteboard_visible {
-                                if let Some(request) = bank_capture_cb.take_pending() {
-                                    let shot =
-                                        capture_frame_pixels(painter.gl(), full_or_rendered_area);
-                                    bank_capture_cb.save(request, shot);
-                                }
-
-                                if !capture_overlays && !webcam_enabled && !is_roll_active {
-                                    replay_gpu.lock().unwrap().capture(
-                                        painter.gl(),
-                                        replay.as_ref(),
-                                        None,
-                                        full_or_rendered_area,
-                                        at,
-                                    );
-                                }
-                            }
-                        },
-                    )),
-                };
-                ui.painter().add(callback);
+                repaint_ctx.request_repaint();
             }
-        } else {
-            let renderer_clone = state
-                .crt_renderer
-                .as_ref()
-                .expect("Renderer not initialized")
-                .clone();
-            let rect = response.rect;
-            let background_color = if is_showing_roll {
-                [0.0, 0.0, 0.0]
-            } else if state.video.use_magenta_background {
-                [1.0, 0.0, 1.0]
-            } else {
-                [0.0, 0.0, 0.0]
-            };
-            let horizontal_stretch = if is_showing_roll {
-                1.0
-            } else {
-                state.video.horizontal_stretch
-            };
-            let median_filter_enabled = !is_showing_roll && state.video.median_filter_enabled;
-            let median_mix = if is_showing_roll {
-                0.0
-            } else {
-                state.video.median_mix
-            };
-            let deinterlace_filter_enabled =
-                !is_showing_roll && state.video.deinterlace_filter_enabled;
-            let deinterlace_mode = if is_showing_roll {
-                0
-            } else {
-                state.video.deinterlace_mode
-            };
-            let deinterlace_blend = if is_showing_roll {
-                0.0
-            } else {
-                state.video.deinterlace_blend
-            };
-            let deinterlace_motion_threshold = if is_showing_roll {
-                0.0
-            } else {
-                state.video.deinterlace_motion_threshold
-            };
-            let deinterlace_line_spacing = if is_showing_roll {
-                1.0
-            } else {
-                state.video.deinterlace_line_spacing
-            };
-            let deinterlace_spatial_mix = if is_showing_roll {
-                0.0
-            } else {
-                state.video.deinterlace_spatial_mix
-            };
-            let vibrance = if is_showing_roll {
-                0.0
-            } else {
-                state.video.vibrance
-            };
-            let brightness = if is_showing_roll {
-                1.0
-            } else {
-                state.video.brightness
-            };
-            let gamma = if is_showing_roll {
-                1.0
-            } else {
-                state.video.gamma
-            };
-            let overscan_x = if is_showing_roll {
-                0.0
-            } else {
-                state.video.overscan_x
-            };
-            let overscan_y = if is_showing_roll {
-                0.0
-            } else {
-                state.video.overscan_y
-            };
-            let underscan_x = if is_showing_roll {
-                0.0
-            } else {
-                state.video.underscan_x
-            };
-            let underscan_y = if is_showing_roll {
-                0.0
-            } else {
-                state.video.underscan_y
-            };
-            let border_crop = if is_showing_roll {
-                [0.0, 0.0, 0.0, 0.0]
-            } else {
-                [
-                    state.video.border_crop_left,
-                    state.video.border_crop_right,
-                    state.video.border_crop_top,
-                    state.video.border_crop_bottom,
-                ]
-            };
-            let retro_pc_ambient_glow = if is_showing_roll {
-                0.0
-            } else {
-                retro_pc_ambient_glow
-            };
-            let scaler_filter = if is_showing_roll {
-                0
-            } else {
-                state.scaler_filter.load(Ordering::Relaxed)
-            };
-            let fsr1_sharpness = if is_showing_roll {
-                video::gpu::DEFAULT_FSR1_SHARPNESS
-            } else {
-                state.video.fsr1_sharpness
-            };
-            let latest_frame = active_frame.clone();
-            let video_texture_id = state.video_texture.as_ref().map(|t| t.id());
-            let fft_clone = if is_showing_roll {
-                None
-            } else {
-                fft_filter_ref.clone()
-            };
-            let fft_threshold = if is_showing_roll {
-                0.0
-            } else {
-                state.fft_mask_threshold
-            };
-            let fft_black = if is_showing_roll {
-                0.0
-            } else {
-                state.fft_black_threshold
-            };
-            let render_fft_spectrum = !is_showing_roll && state.video.fft_mask_window_open;
-            let glass_params = if is_showing_roll {
-                None
-            } else {
-                Some(video::gpu::GlassShaderParams::from_state(
-                    state,
-                    [0.0, 0.0],
-                    0.0,
-                    0,
-                ))
-            };
+        })),
+    };
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::PanelResizeLine,
+        egui::Id::new("whiteboard_overlay"),
+    ))
+    .add(shot_cb);
+}
 
-            let replay_gpu = state.replay.gpu.clone();
-            let replay = state
-                .replay
-                .runtime
-                .as_ref()
-                .map(crate::replay::gpu::RuntimeView::new);
+fn draw_whiteboard_and_capture_callbacks(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    frame: &PlayerFrameContext,
+) {
+    if frame.modes.deck_background || frame.roll.is_roll_active {
+        return;
+    }
+    crate::ui::whiteboard::draw_whiteboard(state, ctx, frame.geom.response_rect);
+    if state.whiteboard.is_visible() && frame.mining_capture_this_frame {
+        add_whiteboard_mining_capture_callback(ctx, frame);
+    } else if state.whiteboard.is_visible() && state.bank.has_pending() {
+        ctx.request_repaint();
+    }
+    if frame.screenshot_capture_this_frame {
+        add_screenshot_capture_callback(state, ctx, frame);
+    }
+}
 
-            let ocr_dispatch_cb = ocr_dispatch.clone();
-            let bank_capture_cb = bank_capture.clone();
-            let screenshot_capture_cb = screenshot_capture.clone();
+fn sync_gamescope_cursor_texture(
+    hook: &mut crate::gamescope::GamescopeHookState,
+    ctx: &egui::Context,
+    img: &crate::gamescope::x11_cursor::GameCursorImage,
+) {
+    let needs_new_texture = match &hook.cursor_texture {
+        Some((serial, _)) => *serial != img.cursor_serial,
+        None => true,
+    };
+    if !needs_new_texture {
+        return;
+    }
+    let color_image = egui::ColorImage::from_rgba_premultiplied(
+        [img.width as usize, img.height as usize],
+        &img.rgba_pixels,
+    );
+    let texture = ctx.load_texture(
+        "gamescope_game_cursor",
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    hook.cursor_texture = Some((img.cursor_serial, texture));
+}
 
-            let latest_dmabuf_frame_cb = latest_dmabuf_frame.clone();
-            let egl_importer_cb = egl_importer_cb.clone();
+fn compute_gamescope_cursor_rect(
+    video_rect: egui::Rect,
+    target_res: (u32, u32),
+    pos: egui::Pos2,
+    img: &crate::gamescope::x11_cursor::GameCursorImage,
+) -> egui::Rect {
+    let scale_x = if target_res.0 > 0 {
+        video_rect.width() / target_res.0 as f32
+    } else {
+        1.0
+    };
+    let scale_y = if target_res.1 > 0 {
+        video_rect.height() / target_res.1 as f32
+    } else {
+        1.0
+    };
+    let top_left = egui::pos2(
+        pos.x - img.xhot as f32 * scale_x,
+        pos.y - img.yhot as f32 * scale_y,
+    );
+    egui::Rect::from_min_size(
+        top_left,
+        egui::vec2(img.width as f32 * scale_x, img.height as f32 * scale_y),
+    )
+}
 
-            let capture_overlays = state.replay.config.capture_overlays && !deck_background;
-            let webcam_enabled = state.webcam.config.enabled;
-            let whiteboard_visible =
-                !deck_background && !is_roll_active && state.whiteboard.is_visible();
-            let stream_res = if let Some(hook) = &state.gamescope_hook {
-                if hook.is_active {
-                    hook.resolution()
-                } else {
-                    state.hardware.selected_resolution
-                }
-            } else {
-                state.hardware.selected_resolution
-            };
+fn draw_real_gamescope_cursor(
+    state: &mut AppState,
+    ui: &egui::Ui,
+    ctx: &egui::Context,
+    frame: &PlayerFrameContext,
+) {
+    if !frame.cursor.real_mouse_active
+        || frame.roll.is_roll_active
+        || frame.screenshot_capture_this_frame
+    {
+        return;
+    }
+    let Some(hook) = &mut state.gamescope_hook else {
+        return;
+    };
+    let Some(img) = hook.cursor_image() else {
+        return;
+    };
+    sync_gamescope_cursor_texture(hook, ctx, &img);
 
-            let callback = egui::PaintCallback {
-                rect,
-                callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
-                    unsafe {
-                        crate::gamescope::egl::drain_orphaned_dma_textures(painter.gl());
-                    }
-                    let mut fallback_tex = video_texture_id.and_then(|id| painter.texture(id));
-                    if let (Some(importer_arc), Some(dma_frame)) =
-                        (&egl_importer_cb, &latest_dmabuf_frame_cb)
-                    {
-                        if let Ok(mut importer) = importer_arc.lock() {
-                            unsafe {
-                                if let Some(imported_tex) =
-                                    importer.import_or_update(painter.gl(), dma_frame)
-                                {
-                                    fallback_tex = Some(imported_tex);
-                                }
-                            }
-                        }
-                    }
+    let (Some(pos), Some((_, texture))) = (frame.cursor.pointer_pos, &hook.cursor_texture) else {
+        return;
+    };
+    let cursor_rect =
+        compute_gamescope_cursor_rect(frame.geom.video_rect, hook.resolution(), pos, &img);
+    ui.painter().with_clip_rect(frame.geom.response_rect).image(
+        texture.id(),
+        cursor_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+}
 
-                    let res = latest_frame
-                        .as_ref()
-                        .map(|f| (f.width, f.height))
-                        .or_else(|| latest_dmabuf_frame_cb.as_ref().map(|f| (f.width, f.height)))
-                        .or_else(|| {
-                            if stream_res.0 > 0 {
-                                Some(stream_res)
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or((texture_size.x as u32, texture_size.y as u32));
-                    let is_mining_capture = bank_capture_cb.has_pending();
-                    let is_phone_photo_capture = screenshot_capture_cb.pending_mode()
-                        == Some(crate::screenshot::ScreenshotMode::PhonePhoto);
-                    let hide_mouse_capture =
-                        is_mining_capture || screenshot_capture_cb.has_pending();
-                    let current_software_mouse_pos = if hide_mouse_capture {
-                        None
-                    } else {
-                        software_mouse_pos
-                    };
-                    let current_software_mouse_clip = if hide_mouse_capture {
-                        None
-                    } else {
-                        software_mouse_clip
-                    };
-                    let (rendered_area, ocr_captured) = {
-                        let mut renderer = renderer_clone.lock().unwrap();
-                        renderer.fallback_captured_at_next_paint =
-                            latest_dmabuf_frame_cb.as_ref().map(|f| f.captured_at);
-                        renderer.render_fft_spectrum_next_paint = render_fft_spectrum;
-                        renderer.capture_ocr_async_next_paint =
-                            ocr_dispatch_cb.take_capture_requested();
-                        if renderer.ocr_recycled_buffer.is_none()
-                            && (renderer.capture_ocr_async_next_paint
-                                || renderer.has_pending_ocr_readback())
-                        {
-                            renderer.ocr_recycled_buffer =
-                                ocr_dispatch_cb.try_take_recycled_buffer();
-                        }
-                        // OCR reads directly from the un-interpolated pre-framegen texture inside
-                        // `renderer.draw_passthrough()`, so Constant OCR never interrupts 60 FPS
-                        // display or Replay interpolation.
-                        let force_real_for_capture =
-                            is_mining_capture || screenshot_capture_cb.has_pending();
-                        renderer.framegen_next_paint =
-                            Some(crate::video::gpu::FrameGenPaintRequest {
-                                enabled: framegen_active,
-                                show_interpolated: framegen_show_interpolated
-                                    && !force_real_for_capture,
-                                params: framegen_params,
-                            });
-                        let area = renderer.draw_passthrough(
-                            painter.gl(),
-                            painter,
-                            rect,
-                            latest_frame.as_deref(),
-                            fallback_tex,
-                            res,
-                            (rect.width() * ppp, rect.height() * ppp),
-                            background_color,
-                            horizontal_stretch,
-                            median_filter_enabled,
-                            median_mix,
-                            deinterlace_filter_enabled,
-                            deinterlace_mode,
-                            deinterlace_blend,
-                            deinterlace_motion_threshold,
-                            deinterlace_line_spacing,
-                            deinterlace_spatial_mix,
-                            vibrance,
-                            brightness,
-                            gamma,
-                            scaler_filter,
-                            fsr1_sharpness,
-                            overscan_x,
-                            overscan_y,
-                            underscan_x,
-                            underscan_y,
-                            border_crop,
-                            fft_clone.as_ref(),
-                            fft_threshold,
-                            fft_black,
-                            None,
-                            None,
-                            glass_params.as_ref(),
-                            0.0,
-                            current_software_mouse_pos,
-                            current_software_mouse_clip,
-                            is_mining_capture,
-                        );
-                        (area, renderer.last_ocr_capture.take())
-                    };
-                    let at = framegen_effective_captured_at
-                        .or_else(|| latest_dmabuf_frame_cb.as_ref().map(|f| f.captured_at))
-                        .unwrap_or(0);
-                    if let Some((pixels, w, h)) = ocr_captured {
-                        ocr_dispatch_cb.dispatch(pixels, w, h);
-                    }
+fn should_capture_overlay_replay(state: &AppState, frame: &PlayerFrameContext) -> bool {
+    if frame.roll.is_roll_active {
+        return false;
+    }
+    let whiteboard_visible = !frame.modes.deck_background && state.whiteboard.is_visible();
+    (!frame.modes.deck_background && state.replay.config.capture_overlays)
+        || state.webcam.config.enabled
+        || whiteboard_visible
+}
 
-                    if retro_pc_frame && !is_showing_roll && !is_phone_photo_capture {
-                        renderer_clone.lock().unwrap().draw_retro_frame(
-                            painter.gl(),
-                            res,
-                            (rect.width() * ppp, rect.height() * ppp),
-                            horizontal_stretch,
-                            border_crop,
-                            [0.0, 0.0],
-                            0.0,
-                            0,
-                            time,
-                            retro_pc_ambient_glow,
-                            false,
-                        );
-                    }
+fn build_broadcast_sink(state: &AppState) -> Option<crate::replay::gpu::BroadcastSink> {
+    state
+        .twitch
+        .broadcast
+        .as_ref()
+        .map(|b| crate::replay::gpu::BroadcastSink {
+            tx: b.video_tx.clone(),
+            free_rx: b.video_free_rx.clone(),
+            free_tx: b.video_free_tx.clone(),
+            dropped: b.metrics.video_dropped.clone(),
+        })
+}
 
-                    let full_or_rendered_area = if retro_pc_frame {
-                        crate::video::gpu::geometry::RenderedArea::full((
-                            rect.width() * ppp,
-                            rect.height() * ppp,
-                        ))
-                    } else {
-                        rendered_area
-                    };
+fn build_replay_runtime_view(
+    state: &AppState,
+    capture_replay_here: bool,
+) -> Option<crate::replay::gpu::RuntimeView> {
+    if !capture_replay_here {
+        return None;
+    }
+    state
+        .replay
+        .runtime
+        .as_ref()
+        .map(crate::replay::gpu::RuntimeView::new)
+}
 
-                    if !whiteboard_visible {
-                        if let Some(request) = bank_capture_cb.take_pending() {
-                            let shot = capture_frame_pixels(painter.gl(), full_or_rendered_area);
-                            bank_capture_cb.save(request, shot);
-                        }
+fn add_overlay_replay_and_broadcast_capture(
+    state: &AppState,
+    ctx: &egui::Context,
+    frame: &PlayerFrameContext,
+) {
+    let is_broadcasting = state.twitch.is_broadcasting() || state.twitch.broadcast.is_some();
+    let capture_replay_here = should_capture_overlay_replay(state, frame);
+    if !capture_replay_here && !is_broadcasting {
+        return;
+    }
 
-                        if !capture_overlays && !webcam_enabled && !is_roll_active {
-                            replay_gpu.lock().unwrap().capture(
-                                painter.gl(),
-                                replay.as_ref(),
-                                None,
-                                full_or_rendered_area,
-                                at,
-                            );
-                        }
-                    }
-                })),
-            };
-            ui.painter().add(callback);
-        }
+    let replay_gpu = state.replay.gpu.clone();
+    let replay = build_replay_runtime_view(state, capture_replay_here);
+    let broadcast_sink = build_broadcast_sink(state);
+    let at = frame
+        .framegen
+        .effective_captured_at
+        .unwrap_or_else(crate::replay::now_us);
+    let area = effective_capture_area(frame);
 
-        // Draw interactive OCR bounding box overlay on top of the video image
-        if !deck_background && !is_roll_active && !passthrough_active {
-            crate::ocr::overlay::draw_ocr_overlay(ui, state, video_rect);
-        } else {
-            state.ocr.is_box_hovered = false;
-        }
-
-        // Niconico chat comments, drawn by the renderer under the CRT effects.
-        if !deck_mode && !is_roll_active {
-            crate::ui::niconico::update(state, ctx, video_rect);
-        }
-
-        // Video alert notices, drawn by the renderer under the CRT effects.
-        if !deck_mode && !is_roll_active {
-            crate::ui::alerts::update(state, ctx, video_rect);
-        }
-
-        // Extra widget for local video player mode (scrub bar, play/pause/stop)
-        if state.video_player.is_some() {
-            draw_video_file_controls(state, ui, ctx, response.rect);
-        }
-
-        if (software_mouse_active || real_mouse_active || passthrough_hide_host_cursor)
-            && !is_roll_active
-        {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-        }
-
-        // Draw resizable whiteboard on Order::PanelResizeLine (above CRT borders, Niconico comments,
-        // OCR boxes, and dictionary popups; below Webcam overlay, Debug window, and Twitch chat).
-        if !deck_background && !is_roll_active {
-            crate::ui::whiteboard::draw_whiteboard(state, ctx, response.rect);
-            if state.whiteboard.is_visible() && mining_capture_this_frame {
-                let bank_capture_cb = bank_capture.clone();
-                let repaint_ctx = ctx.clone();
-                let full_window_effects = retro_pc_frame || night_mode_glow_intensity > 0.001;
-                let capture_area = if full_window_effects {
-                    crate::video::gpu::geometry::RenderedArea::full(output_size)
-                } else {
-                    rendered_area_geom
-                };
-                let wb_capture_cb = egui::PaintCallback {
-                    rect: response.rect,
-                    callback: std::sync::Arc::new(egui_glow::CallbackFn::new(
-                        move |_info, painter| {
-                            if let Some(request) = bank_capture_cb.take_pending() {
-                                let shot = capture_frame_pixels(painter.gl(), capture_area);
-                                bank_capture_cb.save(request, shot);
-                                repaint_ctx.request_repaint();
-                            }
-                        },
-                    )),
-                };
-                ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::PanelResizeLine,
-                    egui::Id::new("whiteboard_overlay"),
-                ))
-                .add(wb_capture_cb);
-            } else if state.whiteboard.is_visible() && state.bank.has_pending() {
-                ctx.request_repaint();
-            }
-
-            if screenshot_capture_this_frame {
-                let screenshot_capture_cb = screenshot_capture.clone();
-                let clipboard_cb = state.replay.clipboard();
-                let repaint_ctx = ctx.clone();
-                let full_window_effects = retro_pc_frame || night_mode_glow_intensity > 0.001;
-                let normal_capture_area = if full_window_effects {
-                    crate::video::gpu::geometry::RenderedArea::full(output_size)
-                } else {
-                    rendered_area_geom
-                };
-                let screen_only_area = rendered_area_geom;
-                let shot_cb = egui::PaintCallback {
-                    rect: response.rect,
-                    callback: std::sync::Arc::new(egui_glow::CallbackFn::new(
-                        move |_info, painter| {
-                            if let Some(request) = screenshot_capture_cb.take_pending() {
-                                let area = match request.mode {
-                                    crate::screenshot::ScreenshotMode::Normal => {
-                                        normal_capture_area
-                                    }
-                                    crate::screenshot::ScreenshotMode::PhonePhoto => {
-                                        screen_only_area
-                                    }
-                                };
-                                let shot = capture_frame_pixels(painter.gl(), area);
-                                screenshot_capture_cb.save_to_clipboard(
-                                    request,
-                                    shot,
-                                    clipboard_cb.clone(),
-                                    repaint_ctx.clone(),
-                                );
-                                repaint_ctx.request_repaint();
-                            }
-                        },
-                    )),
-                };
-                ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::PanelResizeLine,
-                    egui::Id::new("whiteboard_overlay"),
-                ))
-                .add(shot_cb);
-            }
-        }
-
-        // Draw webcam overlay on top of everything (suppressed during pre-roll and outro)
-        if !deck_mode && !is_roll_active {
-            crate::ui::webcam_overlay::draw_webcam_overlay(state, ui, ctx, response.rect);
-        }
-
-        // Draw real Gamescope cursor if active
-        if real_mouse_active && !is_roll_active && !screenshot_capture_this_frame {
-            if let Some(hook) = &mut state.gamescope_hook {
-                if let Some(img) = hook.cursor_image() {
-                    let needs_new_texture = match &hook.cursor_texture {
-                        Some((serial, _)) => *serial != img.cursor_serial,
-                        None => true,
-                    };
-                    if needs_new_texture {
-                        let color_image = egui::ColorImage::from_rgba_premultiplied(
-                            [img.width as usize, img.height as usize],
-                            &img.rgba_pixels,
-                        );
-                        let texture = ctx.load_texture(
-                            "gamescope_game_cursor",
-                            color_image,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        hook.cursor_texture = Some((img.cursor_serial, texture));
-                    }
-
-                    if let Some(pos) = pointer_pos {
-                        if let Some((_, texture)) = &hook.cursor_texture {
-                            let target_res = hook.resolution();
-                            let scale_x = if target_res.0 > 0 {
-                                video_rect.width() / target_res.0 as f32
-                            } else {
-                                1.0
-                            };
-                            let scale_y = if target_res.1 > 0 {
-                                video_rect.height() / target_res.1 as f32
-                            } else {
-                                1.0
-                            };
-                            let cursor_w = img.width as f32 * scale_x;
-                            let cursor_h = img.height as f32 * scale_y;
-                            let hot_x = img.xhot as f32 * scale_x;
-                            let hot_y = img.yhot as f32 * scale_y;
-                            let top_left = egui::pos2(pos.x - hot_x, pos.y - hot_y);
-                            let cursor_rect =
-                                egui::Rect::from_min_size(top_left, egui::vec2(cursor_w, cursor_h));
-
-                            ui.painter().with_clip_rect(response.rect).image(
-                                texture.id(),
-                                cursor_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                        }
-                    }
-                }
-            }
-        }
-
-        // During pre-roll / outro fade out / fade in transition, render a black overlay across the video
-        // surface. This is rendered on the UI painter so it will be captured into the livestream
-        // broadcast by the replay_gpu.capture callback below.
-        if is_roll_active && roll_fade_alpha > 0.001 {
-            let black_alpha = (roll_fade_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            ui.painter().rect_filled(
-                response.rect,
-                0.0,
-                egui::Color32::from_black_alpha(black_alpha),
+    let callback = egui::PaintCallback {
+        rect: frame.geom.response_rect,
+        callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            replay_gpu.lock().unwrap().capture(
+                painter.gl(),
+                replay.as_ref(),
+                broadcast_sink.as_ref(),
+                crate::replay::gpu::CaptureRequest { area, at },
             );
+        })),
+    };
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("replay_capture_overlay"),
+    ))
+    .add(callback);
+}
+
+fn draw_roll_fade_overlay(ui: &egui::Ui, rect: egui::Rect, roll: &RollSnapshot) {
+    if roll.is_roll_active && roll.fade_alpha > 0.001 {
+        let black_alpha = (roll.fade_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        ui.painter()
+            .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(black_alpha));
+    }
+}
+
+fn draw_roll_countdown_if_active(ctx: &egui::Context, rect: egui::Rect, roll: &RollSnapshot) {
+    // Rendered on Order::Debug (after Order::Tooltip broadcast capture) so it appears
+    // only in the local streamer preview and is never broadcast to Twitch.
+    if roll.is_preroll_active {
+        if let Some(rem_secs) = roll.preroll_remaining_secs {
+            draw_roll_counter_preview(ctx, rect, rem_secs, "PRE-ROLL (PREVIEW)");
         }
-
-        // When capturing overlays in the replay buffer, when webcam or whiteboard is visible, or when broadcasting to Twitch,
-        // capture the frame after egui has rendered the interactive OCR boxes, dictionary popup, whiteboard, and webcam overlay.
-        let is_broadcasting = state.twitch.is_broadcasting() || state.twitch.broadcast.is_some();
-        let whiteboard_visible =
-            !deck_background && !is_roll_active && state.whiteboard.is_visible();
-        // Pause Replay Buffer capture during Twitch pre-roll/outro videos so an intro/outro
-        // with different dimensions does not wipe gameplay replay history or tear down and
-        // recreate the VAAPI hardware encoder while live decoding is active.
-        let capture_replay_here = !is_roll_active
-            && ((!deck_background && state.replay.config.capture_overlays)
-                || state.webcam.config.enabled
-                || whiteboard_visible);
-        if capture_replay_here || is_broadcasting {
-            let replay_gpu = state.replay.gpu.clone();
-            let replay = if capture_replay_here {
-                state
-                    .replay
-                    .runtime
-                    .as_ref()
-                    .map(crate::replay::gpu::RuntimeView::new)
-            } else {
-                None
-            };
-            let broadcast_sink =
-                state
-                    .twitch
-                    .broadcast
-                    .as_ref()
-                    .map(|b| crate::replay::gpu::BroadcastSink {
-                        tx: b.video_tx.clone(),
-                        free_rx: b.video_free_rx.clone(),
-                        free_tx: b.video_free_tx.clone(),
-                        dropped: b.metrics.video_dropped.clone(),
-                    });
-            let at = framegen_effective_captured_at.unwrap_or_else(crate::replay::now_us);
-            let full_window_effects = retro_pc_frame || night_mode_glow_intensity > 0.001;
-            let rendered_area = if full_window_effects {
-                crate::video::gpu::geometry::RenderedArea::full(output_size)
-            } else {
-                rendered_area_geom
-            };
-
-            let callback = egui::PaintCallback {
-                rect: response.rect,
-                callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
-                    replay_gpu.lock().unwrap().capture(
-                        painter.gl(),
-                        replay.as_ref(),
-                        broadcast_sink.as_ref(),
-                        rendered_area,
-                        at,
-                    );
-                })),
-            };
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Tooltip,
-                egui::Id::new("replay_capture_overlay"),
-            ))
-            .add(callback);
-        }
-
-        // Draw local streamer pre-roll countdown overlay.
-        // NOTE: This is intentionally rendered on egui::Order::Debug (which executes after egui::Order::Tooltip).
-        // That way, it is visible in the local preview window, but replay_gpu.capture (which runs in Order::Tooltip)
-        // never captures it into the livestream broadcast.
-        if is_preroll_active {
-            if let Some(rem_secs) = preroll_remaining_secs {
-                draw_roll_counter_preview(ctx, response.rect, rem_secs, "PRE-ROLL (PREVIEW)");
-            }
-        } else if is_outro_active {
-            if let Some(rem_secs) = outro_remaining_secs {
-                draw_roll_counter_preview(ctx, response.rect, rem_secs, "OUTRO (PREVIEW)");
-            }
-        }
-
-        if state.ps5.is_active && !deck_mode {
-            crate::ui::ps5::draw_ps5_overlays(state, ctx);
-        }
-
-        if !deck_mode
-            && !passthrough_active
-            && !state.ps5.is_modal_prompt_open()
-            && !state.ps5.cant_display_warning
-            && response.double_clicked()
-            && !state
-                .whiteboard
-                .contains_pointer(pointer_pos, response.rect)
-        {
-            let is_fullscreen = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(is_fullscreen));
+    } else if roll.is_outro_active {
+        if let Some(rem_secs) = roll.outro_remaining_secs {
+            draw_roll_counter_preview(ctx, rect, rem_secs, "OUTRO (PREVIEW)");
         }
     }
+}
+
+fn draw_post_video_overlays(
+    state: &mut AppState,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    frame: &PlayerFrameContext,
+) {
+    if !frame.modes.deck_background && !frame.roll.is_roll_active && !frame.passthrough_active {
+        crate::ocr::overlay::draw_ocr_overlay(ui, state, frame.geom.video_rect);
+    } else {
+        state.ocr.is_box_hovered = false;
+    }
+    if !frame.modes.deck_mode && !frame.roll.is_roll_active {
+        crate::ui::niconico::update(state, ctx, frame.geom.video_rect);
+        crate::ui::alerts::update(state, ctx, frame.geom.video_rect);
+    }
+    if state.video_player.is_some() {
+        draw_video_file_controls(state, ui, ctx, frame.geom.response_rect);
+    }
+    if frame.cursor.should_hide_host_cursor() && !frame.roll.is_roll_active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+    }
+
+    draw_whiteboard_and_capture_callbacks(state, ctx, frame);
+    if !frame.modes.deck_mode && !frame.roll.is_roll_active {
+        crate::ui::webcam_overlay::draw_webcam_overlay(state, ui, ctx, frame.geom.response_rect);
+    }
+    draw_real_gamescope_cursor(state, ui, ctx, frame);
+    draw_roll_fade_overlay(ui, frame.geom.response_rect, &frame.roll);
+    add_overlay_replay_and_broadcast_capture(state, ctx, frame);
+    draw_roll_countdown_if_active(ctx, frame.geom.response_rect, &frame.roll);
+    if state.ps5.is_active && !frame.modes.deck_mode {
+        crate::ui::ps5::draw_ps5_overlays(state, ctx);
+    }
+}
+
+fn handle_double_click_fullscreen(
+    state: &AppState,
+    ctx: &egui::Context,
+    response: &egui::Response,
+    frame: &PlayerFrameContext,
+) {
+    if !frame.modes.deck_mode
+        && !frame.passthrough_active
+        && !state.ps5.is_modal_prompt_open()
+        && !state.ps5.cant_display_warning
+        && response.double_clicked()
+        && !state
+            .whiteboard
+            .contains_pointer(frame.cursor.pointer_pos, response.rect)
+    {
+        let is_fullscreen = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(is_fullscreen));
+    }
+}
+
+struct OpenSurfaceSetup {
+    modes: PlayerModeFlags,
+    passthrough_active: bool,
+    is_window_focused: bool,
+    new_dma_frame_received: bool,
+    beam_lockstep_active: bool,
+}
+
+struct PreparedSurfaceStage {
+    response: egui::Response,
+    filter: CrtFilter,
+    roll: RollSnapshot,
+    geom: VideoSurfaceGeometry,
+    active_frame: Option<std::sync::Arc<crate::video::types::RawFrame>>,
+    mining_capture_this_frame: bool,
+    screenshot_capture_this_frame: bool,
+}
+
+fn allocate_video_surface_response(ui: &mut egui::Ui) -> egui::Response {
+    ui.allocate_response(
+        ui.available_size(),
+        egui::Sense {
+            click: true,
+            drag: false,
+            focusable: false,
+        },
+    )
+}
+
+fn check_pending_capture_repaints(state: &AppState, ctx: &egui::Context) -> (bool, bool) {
+    let mining = state.bank.has_pending();
+    let screenshot = state.screenshot.has_pending();
+    if mining || screenshot {
+        ctx.request_repaint();
+    }
+    (mining, screenshot)
+}
+
+fn sync_ocr_and_roll_frame(
+    state: &mut AppState,
+    filter: CrtFilter,
+) -> (
+    RollSnapshot,
+    Option<std::sync::Arc<crate::video::types::RawFrame>>,
+) {
+    state
+        .ocr
+        .backend_shared
+        .store(state.ocr.backend.as_u8(), Ordering::Release);
+    let roll = RollSnapshot::from_twitch(&state.twitch);
+    state.update_ocr_projection(build_ocr_projection(state, filter, roll.is_showing_roll));
+    let active_frame = select_active_frame(state, &roll);
+    if roll.is_roll_active {
+        clear_crt_overlays_for_roll(state);
+    }
+    (roll, active_frame)
+}
+
+fn prepare_surface_stage(
+    state: &mut AppState,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+) -> PreparedSurfaceStage {
+    let response = allocate_video_surface_response(ui);
+    let texture_size = state
+        .video_texture
+        .as_ref()
+        .expect("Video texture not initialized")
+        .size_vec2();
+    let filter = CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed));
+    let (mining_capture_this_frame, screenshot_capture_this_frame) =
+        check_pending_capture_repaints(state, ctx);
+    let (roll, active_frame) = sync_ocr_and_roll_frame(state, filter);
+    let geom = compute_video_surface_geometry(
+        state,
+        active_frame.as_deref(),
+        SurfaceLayoutRequest {
+            response_rect: response.rect,
+            texture_size,
+            ppp: ctx.pixels_per_point(),
+            is_showing_roll: roll.is_showing_roll,
+        },
+    );
+    PreparedSurfaceStage {
+        response,
+        filter,
+        roll,
+        geom,
+        active_frame,
+        mining_capture_this_frame,
+        screenshot_capture_this_frame,
+    }
+}
+
+fn forward_inputs_and_pace_gamescope(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    setup: &OpenSurfaceSetup,
+    video_rect: egui::Rect,
+) {
+    handle_surface_input_forwarding(
+        state,
+        ctx,
+        &InputForwardContext {
+            modes: setup.modes,
+            passthrough_active: setup.passthrough_active,
+            is_window_focused: setup.is_window_focused,
+            video_rect,
+        },
+    );
+    if setup.modes.is_gamescope && !setup.new_dma_frame_received && !setup.beam_lockstep_active {
+        wait_for_gamescope_dma_frame(state);
+    }
+}
+
+fn compute_frame_visuals(
+    state: &mut AppState,
+    ui: &egui::Ui,
+    setup: &OpenSurfaceSetup,
+    stage: &PreparedSurfaceStage,
+) -> (CrtLightingState, SurfaceCursorState, FrameGenSnapshot) {
+    let lighting = CrtLightingState::compute(state, stage.filter, stage.roll.is_showing_roll);
+    let cursor = compute_surface_cursor_state(
+        state,
+        ui,
+        &stage.geom,
+        CursorEvalFlags {
+            deck_background: setup.modes.deck_background,
+            is_window_focused: setup.is_window_focused,
+        },
+    );
+    let framegen = build_framegen_snapshot(
+        state,
+        stage.roll.is_showing_roll,
+        stage.active_frame.as_deref(),
+    );
+    (lighting, cursor, framegen)
+}
+
+fn prepare_open_surface_frame(
+    state: &mut AppState,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    setup: OpenSurfaceSetup,
+) -> (egui::Response, PlayerFrameContext) {
+    let stage = prepare_surface_stage(state, ui, ctx);
+    forward_inputs_and_pace_gamescope(state, ctx, &setup, stage.geom.video_rect);
+    let (lighting, cursor, framegen) = compute_frame_visuals(state, ui, &setup, &stage);
+    let frame = PlayerFrameContext {
+        modes: setup.modes,
+        passthrough_active: setup.passthrough_active,
+        is_window_focused: setup.is_window_focused,
+        filter: stage.filter,
+        roll: stage.roll,
+        geom: stage.geom,
+        lighting,
+        cursor,
+        framegen,
+        active_frame: stage.active_frame,
+        mining_capture_this_frame: stage.mining_capture_this_frame,
+        screenshot_capture_this_frame: stage.screenshot_capture_this_frame,
+        bank_capture: state.bank.capture_handle(),
+        screenshot_capture: state.screenshot.capture_handle(),
+        ocr_dispatch: state.ocr.dispatch_handle(),
+        time: ui.input(|i| i.time) as f32,
+    };
+    (stage.response, frame)
+}
+
+fn is_beam_lockstep_active(
+    state: &AppState,
+    modes: &PlayerModeFlags,
+    is_window_focused: bool,
+) -> bool {
+    state.ui.video_window_open
+        && !modes.deck_mode
+        && is_window_focused
+        && CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed)) == CrtFilter::Beam
+}
+
+fn prepare_pre_surface_frame(state: &mut AppState, ctx: &egui::Context) -> OpenSurfaceSetup {
+    let modes = PlayerModeFlags::from_state(state);
+    handle_passthrough_and_emulator_hotkeys(state, ctx, &modes);
+    let passthrough_active = crate::ocr::overlay::is_input_passthrough_active(state);
+    if passthrough_active {
+        clear_ocr_and_popup_for_passthrough(state);
+    }
+
+    state.poll_gamescope_dma_retry(ctx);
+    let is_window_focused = sync_window_focus(state, ctx);
+    let beam_lockstep_active = is_beam_lockstep_active(state, &modes, is_window_focused);
+    let new_dma_frame_received = poll_gamescope_dma_nonblocking(
+        state,
+        DmaPollOptions {
+            deck_mode: modes.deck_mode,
+            beam_lockstep_active,
+        },
+    );
+    handle_manual_ocr_shortcut(state, ctx, modes.deck_mode || passthrough_active);
+
+    OpenSurfaceSetup {
+        modes,
+        passthrough_active,
+        is_window_focused,
+        new_dma_frame_received,
+        beam_lockstep_active,
+    }
+}
+
+pub fn draw_video_player(state: &mut AppState, ui: &mut egui::Ui, ctx: &egui::Context) {
+    state.ocr.start_worker(Some(ctx.clone()));
+    let setup = prepare_pre_surface_frame(state, ctx);
+
+    if !state.ui.video_window_open {
+        destroy_replay_gpu_when_closed(state, ui);
+        return;
+    }
+
+    let (response, frame) = prepare_open_surface_frame(state, ui, ctx, setup);
+    if frame.cursor.should_hide_host_cursor() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+    }
+    schedule_video_repaints(state, ctx, &frame);
+    add_video_surface_paint_callback(state, ui, &frame);
+    draw_post_video_overlays(state, ui, ctx, &frame);
+    handle_double_click_fullscreen(state, ctx, &response, &frame);
+}
+
+fn has_core_system_dialog(state: &AppState) -> bool {
+    state.ui.show_quit_dialog
+        || state.ui.show_stop_stream_dialog
+        || state.ui.show_first_run_dialog
+        || (state.config_load_error.is_some() && !state.ui.dismissed_config_error)
+        || state.video.fft_mask_window_open
+        || state.ui.debug_open
+}
+
+fn has_cursor_blocking_dialog(state: &AppState) -> bool {
+    has_core_system_dialog(state)
+        || state.ps5.is_modal_prompt_open()
+        || state.ps5.cant_display_warning
+}
+
+fn is_retro_pc_passthrough_active(state: &AppState) -> bool {
+    (state.pc98.is_active && state.pc98.passthrough_enabled)
+        || (state.pc88.is_active && state.pc88.passthrough_enabled)
+}
+
+fn is_overlay_blocking_passthrough_cursor(
+    state: &AppState,
+    pointer_pos: Option<egui::Pos2>,
+    video_rect: egui::Rect,
+) -> bool {
+    let popup_above_crt = state.dict.popup.is_some() && !state.dict.popup_under_crt;
+    let webcam_active = state.webcam.config.enabled
+        && (state.webcam.is_dragging || state.webcam.resizing_corner.is_some());
+    let whiteboard_active = state.whiteboard.is_interacting()
+        || state.whiteboard.contains_pointer(pointer_pos, video_rect);
+    has_cursor_blocking_dialog(state) || popup_above_crt || webcam_active || whiteboard_active
 }
 
 /// Determines if the retro software mouse pointer should be active.
@@ -1539,42 +2277,27 @@ pub fn draw_video_player(state: &mut AppState, ui: &mut egui::Ui, ctx: &egui::Co
 /// the CRT video surface, any system dialog/overlay is open, or if the
 /// dictionary popup is active and rendered on top of the CRT filter.
 pub fn is_software_mouse_active(state: &AppState, is_on_crt_surface: bool) -> bool {
-    if state.twitch.is_roll_active() {
+    if state.twitch.is_roll_active() || is_retro_pc_passthrough_active(state) {
         return false;
     }
     if state
         .gamescope_hook
         .as_ref()
-        .map_or(false, |h| h.is_active && h.is_cursor_hidden())
+        .is_some_and(|h| h.is_active && h.is_cursor_hidden())
     {
         return false;
     }
-    if (state.pc98.is_active && state.pc98.passthrough_enabled)
-        || (state.pc88.is_active && state.pc88.passthrough_enabled)
-    {
-        return false;
-    }
-    let filter = CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed));
-    let is_crt_on = filter != CrtFilter::Off;
-    let popup_active = state.dict.popup.is_some();
-    let popup_under_crt = state.dict.popup_under_crt;
-
-    let has_system_dialog = state.ui.show_quit_dialog
-        || state.ui.show_stop_stream_dialog
-        || state.ui.show_first_run_dialog
-        || state.ps5.is_modal_prompt_open()
-        || state.ps5.cant_display_warning
-        || (state.config_load_error.is_some() && !state.ui.dismissed_config_error)
-        || state.video.fft_mask_window_open
-        || state.ui.debug_open;
+    let is_crt_on = CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed)) != CrtFilter::Off;
+    let popup_above_crt = state.dict.popup.is_some() && !state.dict.popup_under_crt;
+    let webcam_active = state.webcam.config.enabled
+        && (state.webcam.is_dragging || state.webcam.resizing_corner.is_some());
 
     is_crt_on
         && state.video.retro_software_mouse
         && is_on_crt_surface
-        && !has_system_dialog
-        && !(popup_active && !popup_under_crt)
-        && !(state.webcam.config.enabled
-            && (state.webcam.is_dragging || state.webcam.resizing_corner.is_some()))
+        && !has_cursor_blocking_dialog(state)
+        && !popup_above_crt
+        && !webcam_active
         && !state.whiteboard.is_interacting()
 }
 
@@ -1607,60 +2330,22 @@ pub fn is_passthrough_host_cursor_hidden(
     video_rect: egui::Rect,
     is_hovering_controls: bool,
 ) -> bool {
-    if state.twitch.is_roll_active() {
+    if state.twitch.is_roll_active() || is_hovering_controls {
         return false;
     }
-    let retro_pc_passthrough = (state.pc98.is_active && state.pc98.passthrough_enabled)
-        || (state.pc88.is_active && state.pc88.passthrough_enabled);
+    let retro_pc_passthrough = is_retro_pc_passthrough_active(state);
     let passthrough_on = state
         .gamescope_hook
         .as_ref()
-        .map_or(false, |h| h.is_active && h.passthrough_enabled)
+        .is_some_and(|h| h.is_active && h.passthrough_enabled)
         || retro_pc_passthrough;
-    if !passthrough_on || is_hovering_controls {
+    if !passthrough_on {
         return false;
     }
-    if !retro_pc_passthrough {
-        let Some(pos) = pointer_pos else {
-            return false;
-        };
-        if !video_rect.contains(pos) {
-            return false;
-        }
-    }
-
-    let has_system_dialog = state.ui.show_quit_dialog
-        || state.ui.show_stop_stream_dialog
-        || state.ui.show_first_run_dialog
-        || state.ps5.is_modal_prompt_open()
-        || state.ps5.cant_display_warning
-        || (state.config_load_error.is_some() && !state.ui.dismissed_config_error)
-        || state.video.fft_mask_window_open
-        || state.ui.debug_open;
-
-    if has_system_dialog {
+    if !retro_pc_passthrough && !pointer_pos.is_some_and(|pos| video_rect.contains(pos)) {
         return false;
     }
-
-    let popup_active = state.dict.popup.is_some();
-    let popup_under_crt = state.dict.popup_under_crt;
-    if popup_active && !popup_under_crt {
-        return false;
-    }
-
-    if state.webcam.config.enabled
-        && (state.webcam.is_dragging || state.webcam.resizing_corner.is_some())
-    {
-        return false;
-    }
-
-    if state.whiteboard.is_interacting()
-        || state.whiteboard.contains_pointer(pointer_pos, video_rect)
-    {
-        return false;
-    }
-
-    true
+    !is_overlay_blocking_passthrough_cursor(state, pointer_pos, video_rect)
 }
 
 /// Determines if the real game mouse cursor extracted from Gamescope/X11 should be active.
@@ -1682,6 +2367,272 @@ pub fn is_real_game_cursor_active(
     is_passthrough_host_cursor_hidden(state, pointer_pos, video_rect, is_hovering_controls)
 }
 
+fn styled_video_control_button(icon: &str, font_size: f32) -> egui::Button<'_> {
+    egui::Button::new(
+        egui::RichText::new(icon)
+            .size(font_size)
+            .strong()
+            .color(egui::Color32::WHITE),
+    )
+    .fill(egui::Color32::from_rgb(34, 34, 34))
+    .stroke(egui::Stroke::new(
+        1.0_f32,
+        egui::Color32::from_rgb(68, 68, 68),
+    ))
+    .rounding(egui::Rounding::same(2.0))
+}
+
+fn draw_video_time_label(ui: &mut egui::Ui, player: &crate::app::models::VideoPlayerState) {
+    let cur_str = crate::video::player::format_time_with_duration(
+        player.current_position_secs,
+        player.duration_secs,
+    );
+    let dur_str = crate::video::player::format_time(player.duration_secs);
+    ui.label(
+        egui::RichText::new(format!("{cur_str} / {dur_str}"))
+            .monospace()
+            .size(11.5)
+            .strong()
+            .color(egui::Color32::from_rgb(220, 220, 220)),
+    );
+}
+
+fn draw_video_transport_buttons(
+    ui: &mut egui::Ui,
+    player: &mut crate::app::models::VideoPlayerState,
+    ctx: &egui::Context,
+) {
+    let is_paused = player.is_paused;
+    let play_pause_icon = if is_paused { "▶" } else { "⏸" };
+    let play_pause_tip = if is_paused { "Play (P)" } else { "Pause (P)" };
+    if ui
+        .add(styled_video_control_button(play_pause_icon, 13.0))
+        .on_hover_text(play_pause_tip)
+        .clicked()
+    {
+        let cmd = if is_paused {
+            crate::video::player::PlayerCommand::Play
+        } else {
+            crate::video::player::PlayerCommand::Pause
+        };
+        let _ = player.command_sender.send(cmd);
+        ctx.request_repaint();
+    }
+
+    if ui
+        .add(styled_video_control_button("⏹", 12.0))
+        .on_hover_text("Stop (Reset to beginning)")
+        .clicked()
+    {
+        let _ = player
+            .command_sender
+            .send(crate::video::player::PlayerCommand::Stop);
+        ctx.request_repaint();
+    }
+    draw_video_time_label(ui, player);
+}
+
+fn seek_target_from_pointer(mouse_x: f32, seek_rect: egui::Rect, duration: f64) -> f64 {
+    let fraction = ((mouse_x - seek_rect.min.x) / seek_rect.width()).clamp(0.0, 1.0);
+    fraction as f64 * duration
+}
+
+fn apply_pointer_seek(
+    player: &mut crate::app::models::VideoPlayerState,
+    seek_rect: egui::Rect,
+    mouse_pos: egui::Pos2,
+    duration: f64,
+) {
+    let seek_target = seek_target_from_pointer(mouse_pos.x, seek_rect, duration);
+    player.current_position_secs = seek_target;
+    let _ = player
+        .command_sender
+        .send(crate::video::player::PlayerCommand::Seek(seek_target));
+}
+
+fn handle_seek_drag_stopped(
+    player: &mut crate::app::models::VideoPlayerState,
+    seek_rect: egui::Rect,
+    seek_resp: &egui::Response,
+    ctx: &egui::Context,
+) {
+    player.is_seeking = false;
+    if let Some(mouse_pos) = seek_resp.interact_pointer_pos() {
+        apply_pointer_seek(player, seek_rect, mouse_pos, player.duration_secs.max(0.1));
+    }
+    if player.was_playing_before_scrub {
+        let _ = player
+            .command_sender
+            .send(crate::video::player::PlayerCommand::Play);
+    }
+    player.was_playing_before_scrub = false;
+    ctx.request_repaint();
+}
+
+fn handle_seek_bar_input(
+    player: &mut crate::app::models::VideoPlayerState,
+    seek_rect: egui::Rect,
+    seek_resp: &egui::Response,
+    ctx: &egui::Context,
+) {
+    let duration = player.duration_secs.max(0.1);
+    if seek_resp.drag_started() {
+        player.is_seeking = true;
+        player.was_playing_before_scrub = !player.is_paused;
+        if player.was_playing_before_scrub {
+            let _ = player
+                .command_sender
+                .send(crate::video::player::PlayerCommand::Pause);
+        }
+    }
+    if seek_resp.dragged() {
+        if let Some(mouse_pos) = seek_resp.interact_pointer_pos() {
+            apply_pointer_seek(player, seek_rect, mouse_pos, duration);
+            ctx.request_repaint();
+        }
+    }
+    if seek_resp.drag_stopped() {
+        handle_seek_drag_stopped(player, seek_rect, seek_resp, ctx);
+    }
+    if seek_resp.clicked() && !seek_resp.dragged() {
+        if let Some(mouse_pos) = seek_resp.interact_pointer_pos() {
+            apply_pointer_seek(player, seek_rect, mouse_pos, duration);
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn paint_seek_bar_hover_tooltip(seek_rect: egui::Rect, seek_resp: &egui::Response, duration: f64) {
+    let Some(hover_pos) = seek_resp.hover_pos() else {
+        return;
+    };
+    let hover_secs = seek_target_from_pointer(hover_pos.x, seek_rect, duration);
+    seek_resp.clone().on_hover_ui_at_pointer(|ui| {
+        ui.label(
+            egui::RichText::new(crate::video::player::format_time_with_duration(
+                hover_secs, duration,
+            ))
+            .monospace()
+            .size(11.0)
+            .color(egui::Color32::WHITE),
+        );
+    });
+}
+
+fn seek_thumb_radius(seek_resp: &egui::Response) -> f32 {
+    if seek_resp.dragged() {
+        7.0
+    } else if seek_resp.hovered() {
+        6.0
+    } else {
+        4.5
+    }
+}
+
+fn paint_seek_bar_track(
+    ui: &egui::Ui,
+    seek_rect: egui::Rect,
+    seek_resp: &egui::Response,
+    progress_fraction: f32,
+) {
+    let painter = ui.painter();
+    let track_center_y = seek_rect.center().y;
+    let track_h = if seek_resp.hovered() || seek_resp.dragged() {
+        6.0
+    } else {
+        4.0
+    };
+    let rounding = egui::Rounding::same(track_h / 2.0);
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(seek_rect.min.x, track_center_y - track_h / 2.0),
+        egui::pos2(seek_rect.max.x, track_center_y + track_h / 2.0),
+    );
+    painter.rect_filled(track_rect, rounding, egui::Color32::from_rgb(55, 55, 55));
+
+    let progress_x = seek_rect.min.x + progress_fraction * seek_rect.width();
+    let progress_rect =
+        egui::Rect::from_min_max(track_rect.min, egui::pos2(progress_x, track_rect.max.y));
+    painter.rect_filled(
+        progress_rect,
+        rounding,
+        egui::Color32::from_rgb(45, 140, 255),
+    );
+    painter.circle_filled(
+        egui::pos2(progress_x, track_center_y),
+        seek_thumb_radius(seek_resp),
+        egui::Color32::WHITE,
+    );
+}
+
+fn draw_video_seek_bar(
+    ui: &mut egui::Ui,
+    player: &mut crate::app::models::VideoPlayerState,
+    ctx: &egui::Context,
+    seek_width: f32,
+) {
+    let duration = player.duration_secs.max(0.1);
+    let current_pos = player.current_position_secs.clamp(0.0, duration);
+    let (seek_rect, seek_resp) =
+        ui.allocate_exact_size(egui::vec2(seek_width, 22.0), egui::Sense::click_and_drag());
+
+    handle_seek_bar_input(player, seek_rect, &seek_resp, ctx);
+    paint_seek_bar_hover_tooltip(seek_rect, &seek_resp, duration);
+    let progress_fraction = (current_pos / duration).clamp(0.0, 1.0) as f32;
+    paint_seek_bar_track(ui, seek_rect, &seek_resp, progress_fraction);
+}
+
+fn draw_exit_video_button(ui: &mut egui::Ui, width: f32) -> bool {
+    let exit_btn = egui::Button::new(
+        egui::RichText::new("Stop & Exit")
+            .size(10.5)
+            .color(egui::Color32::from_rgb(255, 180, 180)),
+    )
+    .fill(egui::Color32::from_rgb(60, 20, 20))
+    .stroke(egui::Stroke::new(
+        1.0_f32,
+        egui::Color32::from_rgb(100, 30, 30),
+    ))
+    .rounding(egui::Rounding::same(2.0));
+
+    ui.add_sized([width, 22.0], exit_btn)
+        .on_hover_text("Exit video player and return to main controls")
+        .clicked()
+}
+
+fn draw_video_controls_bar_contents(
+    ui: &mut egui::Ui,
+    player: &mut crate::app::models::VideoPlayerState,
+    ctx: &egui::Context,
+    bar_width: f32,
+) -> bool {
+    let mut should_stop = false;
+    ui.set_min_width((bar_width - 28.0).max(0.0));
+    ui.set_max_width((bar_width - 28.0).max(0.0));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
+        draw_video_transport_buttons(ui, player, ctx);
+
+        let exit_btn_width = 85.0;
+        let item_spacing = ui.spacing().item_spacing.x;
+        let seek_width = (ui.available_width() - exit_btn_width - item_spacing).max(60.0);
+        draw_video_seek_bar(ui, player, ctx, seek_width);
+        if draw_exit_video_button(ui, exit_btn_width) {
+            should_stop = true;
+        }
+    });
+    should_stop
+}
+
+fn video_controls_bar_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(egui::Color32::from_rgba_unmultiplied(16, 16, 16, 235))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgb(50, 50, 50),
+        ))
+        .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+}
+
 /// Draws the auto-hiding playback control widget with scrub bar, play, pause, and stop buttons.
 pub fn draw_video_file_controls(
     state: &mut AppState,
@@ -1693,17 +2644,14 @@ pub fn draw_video_file_controls(
     if !is_hovering_video_controls(state, pointer_pos, screen_rect) {
         return;
     }
-
     let Some(ref mut player) = state.video_player else {
         return;
     };
 
-    let bar_height = 46.0;
     let bar_rect = egui::Rect::from_min_max(
-        egui::pos2(screen_rect.min.x, screen_rect.max.y - bar_height),
+        egui::pos2(screen_rect.min.x, screen_rect.max.y - 46.0),
         egui::pos2(screen_rect.max.x, screen_rect.max.y),
     );
-
     let mut should_stop = false;
 
     egui::Area::new(egui::Id::new("video_file_bottom_bar"))
@@ -1712,249 +2660,35 @@ pub fn draw_video_file_controls(
         .show(ctx, |ui| {
             ui.set_min_width(bar_rect.width());
             ui.set_max_width(bar_rect.width());
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgba_unmultiplied(16, 16, 16, 235))
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    egui::Color32::from_rgb(50, 50, 50),
-                ))
-                .inner_margin(egui::Margin::symmetric(14.0, 8.0))
-                .show(ui, |ui| {
-                    ui.set_min_width((bar_rect.width() - 28.0).max(0.0));
-                    ui.set_max_width((bar_rect.width() - 28.0).max(0.0));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
-
-                        // Play / Pause button
-                        let is_paused = player.is_paused;
-                        let play_pause_icon = if is_paused { "▶" } else { "⏸" };
-                        let play_pause_tip = if is_paused { "Play (P)" } else { "Pause (P)" };
-                        let play_btn = egui::Button::new(
-                            egui::RichText::new(play_pause_icon)
-                                .size(13.0)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(34, 34, 34))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(68, 68, 68),
-                        ))
-                        .rounding(egui::Rounding::same(2.0));
-
-                        if ui.add(play_btn).on_hover_text(play_pause_tip).clicked() {
-                            let cmd = if is_paused {
-                                crate::video::player::PlayerCommand::Play
-                            } else {
-                                crate::video::player::PlayerCommand::Pause
-                            };
-                            let _ = player.command_sender.send(cmd);
-                            ctx.request_repaint();
-                        }
-
-                        // Stop button (resets to 0 and pauses)
-                        let stop_btn = egui::Button::new(
-                            egui::RichText::new("⏹")
-                                .size(12.0)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(34, 34, 34))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(68, 68, 68),
-                        ))
-                        .rounding(egui::Rounding::same(2.0));
-
-                        if ui
-                            .add(stop_btn)
-                            .on_hover_text("Stop (Reset to beginning)")
-                            .clicked()
-                        {
-                            let _ = player
-                                .command_sender
-                                .send(crate::video::player::PlayerCommand::Stop);
-                            ctx.request_repaint();
-                        }
-
-                        // Current time / Total duration label
-                        let cur_str = crate::video::player::format_time_with_duration(
-                            player.current_position_secs,
-                            player.duration_secs,
-                        );
-                        let dur_str = crate::video::player::format_time(player.duration_secs);
-                        ui.label(
-                            egui::RichText::new(format!("{} / {}", cur_str, dur_str))
-                                .monospace()
-                                .size(11.5)
-                                .strong()
-                                .color(egui::Color32::from_rgb(220, 220, 220)),
-                        );
-
-                        // Horizontal seek / scrub bar filling the entire middle width
-                        let exit_btn_width = 85.0;
-                        let item_spacing = ui.spacing().item_spacing.x;
-                        let remaining_width = ui.available_width();
-                        let seek_width =
-                            (remaining_width - exit_btn_width - item_spacing).max(60.0);
-
-                        let duration = player.duration_secs.max(0.1);
-                        let current_pos = player.current_position_secs.clamp(0.0, duration);
-
-                        let (seek_rect, seek_resp) = ui.allocate_exact_size(
-                            egui::vec2(seek_width, 22.0),
-                            egui::Sense::click_and_drag(),
-                        );
-
-                        if seek_resp.drag_started() {
-                            player.is_seeking = true;
-                            player.was_playing_before_scrub = !player.is_paused;
-                            if player.was_playing_before_scrub {
-                                let _ = player
-                                    .command_sender
-                                    .send(crate::video::player::PlayerCommand::Pause);
-                            }
-                        }
-
-                        if seek_resp.dragged() {
-                            if let Some(mouse_pos) = seek_resp.interact_pointer_pos() {
-                                let fraction = ((mouse_pos.x - seek_rect.min.x)
-                                    / seek_rect.width())
-                                .clamp(0.0, 1.0);
-                                let seek_target = fraction as f64 * duration;
-                                player.current_position_secs = seek_target;
-                                let _ = player
-                                    .command_sender
-                                    .send(crate::video::player::PlayerCommand::Seek(seek_target));
-                                ctx.request_repaint();
-                            }
-                        }
-
-                        if seek_resp.drag_stopped() {
-                            player.is_seeking = false;
-                            if let Some(mouse_pos) = seek_resp.interact_pointer_pos() {
-                                let fraction = ((mouse_pos.x - seek_rect.min.x)
-                                    / seek_rect.width())
-                                .clamp(0.0, 1.0);
-                                let seek_target = fraction as f64 * duration;
-                                player.current_position_secs = seek_target;
-                                let _ = player
-                                    .command_sender
-                                    .send(crate::video::player::PlayerCommand::Seek(seek_target));
-                            }
-                            if player.was_playing_before_scrub {
-                                let _ = player
-                                    .command_sender
-                                    .send(crate::video::player::PlayerCommand::Play);
-                            }
-                            player.was_playing_before_scrub = false;
-                            ctx.request_repaint();
-                        }
-
-                        if seek_resp.clicked() && !seek_resp.dragged() {
-                            if let Some(mouse_pos) = seek_resp.interact_pointer_pos() {
-                                let fraction = ((mouse_pos.x - seek_rect.min.x)
-                                    / seek_rect.width())
-                                .clamp(0.0, 1.0);
-                                let seek_target = fraction as f64 * duration;
-                                player.current_position_secs = seek_target;
-                                let _ = player
-                                    .command_sender
-                                    .send(crate::video::player::PlayerCommand::Seek(seek_target));
-                                ctx.request_repaint();
-                            }
-                        }
-
-                        // Hover timestamp tooltip
-                        if let Some(hover_pos) = seek_resp.hover_pos() {
-                            let hover_fraction = ((hover_pos.x - seek_rect.min.x)
-                                / seek_rect.width())
-                            .clamp(0.0, 1.0);
-                            let hover_secs = hover_fraction as f64 * duration;
-                            seek_resp.clone().on_hover_ui_at_pointer(|ui| {
-                                ui.label(
-                                    egui::RichText::new(
-                                        crate::video::player::format_time_with_duration(
-                                            hover_secs, duration,
-                                        ),
-                                    )
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(egui::Color32::WHITE),
-                                );
-                            });
-                        }
-
-                        // Paint seek track and thumb handle
-                        let painter = ui.painter();
-                        let track_center_y = seek_rect.center().y;
-                        let track_h = if seek_resp.hovered() || seek_resp.dragged() {
-                            6.0
-                        } else {
-                            4.0
-                        };
-                        let track_rect = egui::Rect::from_min_max(
-                            egui::pos2(seek_rect.min.x, track_center_y - track_h / 2.0),
-                            egui::pos2(seek_rect.max.x, track_center_y + track_h / 2.0),
-                        );
-                        painter.rect_filled(
-                            track_rect,
-                            egui::Rounding::same(track_h / 2.0),
-                            egui::Color32::from_rgb(55, 55, 55),
-                        );
-
-                        let progress_fraction = (current_pos / duration).clamp(0.0, 1.0) as f32;
-                        let progress_x = seek_rect.min.x + progress_fraction * seek_rect.width();
-                        let progress_rect = egui::Rect::from_min_max(
-                            track_rect.min,
-                            egui::pos2(progress_x, track_rect.max.y),
-                        );
-                        painter.rect_filled(
-                            progress_rect,
-                            egui::Rounding::same(track_h / 2.0),
-                            egui::Color32::from_rgb(45, 140, 255),
-                        );
-
-                        let pip_radius = if seek_resp.dragged() {
-                            7.0
-                        } else if seek_resp.hovered() {
-                            6.0
-                        } else {
-                            4.5
-                        };
-                        painter.circle_filled(
-                            egui::pos2(progress_x, track_center_y),
-                            pip_radius,
-                            egui::Color32::WHITE,
-                        );
-
-                        // Stop & Exit video mode button
-                        let exit_btn = egui::Button::new(
-                            egui::RichText::new("Stop & Exit")
-                                .size(10.5)
-                                .color(egui::Color32::from_rgb(255, 180, 180)),
-                        )
-                        .fill(egui::Color32::from_rgb(60, 20, 20))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(100, 30, 30),
-                        ))
-                        .rounding(egui::Rounding::same(2.0));
-
-                        if ui
-                            .add_sized([exit_btn_width, 22.0], exit_btn)
-                            .on_hover_text("Exit video player and return to main controls")
-                            .clicked()
-                        {
-                            should_stop = true;
-                        }
-                    });
-                });
+            video_controls_bar_frame().show(ui, |ui| {
+                should_stop = draw_video_controls_bar_contents(ui, player, ctx, bar_rect.width());
+            });
         });
 
     if should_stop {
         state.stop_stream(ctx);
     }
+}
+
+fn format_roll_countdown(rem_secs: f64) -> String {
+    let mins = (rem_secs / 60.0).floor() as u64;
+    let secs = (rem_secs % 60.0).floor() as u64;
+    format!("{mins:02}:{secs:02}")
+}
+
+fn paint_roll_badge_frame(painter: &egui::Painter, badge_rect: egui::Rect) {
+    painter.rect_filled(
+        badge_rect,
+        egui::Rounding::same(6.0),
+        egui::Color32::from_rgba_premultiplied(16, 18, 24, 230),
+    );
+    painter.rect_stroke(
+        badge_rect,
+        egui::Rounding::same(6.0),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(240, 160, 32)),
+    );
+    let dot_center = egui::pos2(badge_rect.left() + 14.0, badge_rect.top() + 13.0);
+    painter.circle_filled(dot_center, 3.5, egui::Color32::from_rgb(240, 160, 32));
 }
 
 /// Renders a local-only countdown badge over the video preview on Order::Debug.
@@ -1970,11 +2704,6 @@ fn draw_roll_counter_preview(
         egui::Order::Debug,
         egui::Id::new("preroll_countdown_preview"),
     ));
-
-    let mins = (rem_secs / 60.0).floor() as u64;
-    let secs = (rem_secs % 60.0).floor() as u64;
-    let time_str = format!("{:02}:{:02}", mins, secs);
-
     let badge_width = 140.0;
     let badge_height = 42.0;
     let margin = 16.0;
@@ -1986,23 +2715,7 @@ fn draw_roll_counter_preview(
         egui::vec2(badge_width, badge_height),
     );
 
-    // Subtle dark translucent background with amber/orange border
-    painter.rect_filled(
-        badge_rect,
-        egui::Rounding::same(6.0),
-        egui::Color32::from_rgba_premultiplied(16, 18, 24, 230),
-    );
-    painter.rect_stroke(
-        badge_rect,
-        egui::Rounding::same(6.0),
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(240, 160, 32)),
-    );
-
-    // Indicator dot
-    let dot_center = egui::pos2(badge_rect.left() + 14.0, badge_rect.top() + 13.0);
-    painter.circle_filled(dot_center, 3.5, egui::Color32::from_rgb(240, 160, 32));
-
-    // Label
+    paint_roll_badge_frame(&painter, badge_rect);
     painter.text(
         egui::pos2(badge_rect.left() + 24.0, badge_rect.top() + 13.0),
         egui::Align2::LEFT_CENTER,
@@ -2010,15 +2723,171 @@ fn draw_roll_counter_preview(
         egui::FontId::monospace(9.0),
         egui::Color32::from_gray(190),
     );
-
-    // Digital countdown
     painter.text(
         egui::pos2(badge_rect.center().x, badge_rect.bottom() - 13.0),
         egui::Align2::CENTER_CENTER,
-        time_str,
+        format_roll_countdown(rem_secs),
         egui::FontId::monospace(16.0),
         egui::Color32::from_rgb(255, 255, 255),
     );
+}
+
+#[derive(Clone, Copy)]
+struct GamescopeInputSurface {
+    video_rect: egui::Rect,
+    target_res: (u32, u32),
+    is_cursor_hidden: bool,
+}
+
+fn map_pointer_to_gamescope(
+    pos: egui::Pos2,
+    video_rect: egui::Rect,
+    target_res: (u32, u32),
+) -> (f64, f64) {
+    let rel_x = ((pos.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0);
+    let rel_y = ((pos.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0);
+    (
+        rel_x as f64 * target_res.0 as f64,
+        rel_y as f64 * target_res.1 as f64,
+    )
+}
+
+fn forward_gamescope_pointer_motion(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    ctx: &egui::Context,
+    surface: GamescopeInputSurface,
+) {
+    if surface.is_cursor_hidden {
+        // Under CursorGrab::Locked, egui's pointer position is frozen so pointer.delta() is (0,0).
+        // The raw movement is reported via pointer.motion() (fed by DeviceEvent::MouseMotion).
+        let raw_motion = ctx.input(|i| {
+            i.pointer
+                .motion()
+                .filter(|m| m.x != 0.0 || m.y != 0.0)
+                .unwrap_or_else(|| i.pointer.delta())
+        });
+        if raw_motion.x != 0.0 || raw_motion.y != 0.0 {
+            let scale_x = surface.target_res.0 as f64 / surface.video_rect.width().max(1.0) as f64;
+            let scale_y = surface.target_res.1 as f64 / surface.video_rect.height().max(1.0) as f64;
+            client
+                .send_pointer_motion(raw_motion.x as f64 * scale_x, raw_motion.y as f64 * scale_y);
+        }
+        return;
+    }
+
+    // Standard mode (Slay the Spire 2, RPGs, strategy): stream absolute coordinates on hover/drag.
+    let is_any_button_down = ctx.input(|i| i.pointer.any_down());
+    let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else {
+        return;
+    };
+    if surface.video_rect.contains(pos) || is_any_button_down {
+        let (gs_x, gs_y) = map_pointer_to_gamescope(pos, surface.video_rect, surface.target_res);
+        client.send_pointer_motion_absolute(gs_x, gs_y);
+    }
+}
+
+fn forward_gamescope_modifiers(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    ctx: &egui::Context,
+    prev: &mut egui::Modifiers,
+) {
+    let current = ctx.input(|i| i.modifiers);
+    let pairs = [
+        (42u32, current.shift, prev.shift),
+        (29u32, current.ctrl, prev.ctrl),
+        (56u32, current.alt, prev.alt),
+        (125u32, current.mac_cmd, prev.mac_cmd),
+    ];
+    for (code, now_down, was_down) in pairs {
+        if now_down != was_down {
+            client.send_key(code, now_down);
+        }
+    }
+    *prev = current;
+}
+
+fn pointer_button_to_evdev(button: egui::PointerButton) -> u32 {
+    match button {
+        egui::PointerButton::Primary => crate::gamescope::input::BTN_LEFT,
+        egui::PointerButton::Secondary => crate::gamescope::input::BTN_RIGHT,
+        egui::PointerButton::Middle => crate::gamescope::input::BTN_MIDDLE,
+        _ => crate::gamescope::input::BTN_LEFT,
+    }
+}
+
+fn forward_gamescope_pointer_button(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    surface: GamescopeInputSurface,
+    pos: egui::Pos2,
+    button_press: (egui::PointerButton, bool),
+) {
+    let (button, pressed) = button_press;
+    let btn_code = pointer_button_to_evdev(button);
+    if surface.is_cursor_hidden || !pressed {
+        client.send_button(btn_code, pressed);
+        return;
+    }
+    if surface.video_rect.contains(pos) {
+        let (gs_x, gs_y) = map_pointer_to_gamescope(pos, surface.video_rect, surface.target_res);
+        client.send_pointer_motion_absolute(gs_x, gs_y);
+        client.send_button(btn_code, true);
+    }
+}
+
+fn forward_gamescope_scroll(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    ctx: &egui::Context,
+    surface: GamescopeInputSurface,
+    scroll: (egui::MouseWheelUnit, egui::Vec2),
+) {
+    let (unit, delta) = scroll;
+    let is_hovered = ctx
+        .input(|i| i.pointer.latest_pos())
+        .is_some_and(|pos| surface.video_rect.contains(pos));
+    if !surface.is_cursor_hidden && !is_hovered {
+        return;
+    }
+    // Gamescope passes (dy * 120.0) as discrete units to wlr_seat_pointer_notify_axis.
+    // In Wayland/libei, positive dy is scroll DOWN; in egui, delta.y > 0 is scroll UP.
+    let (scroll_x, scroll_y) = match unit {
+        egui::MouseWheelUnit::Line => (delta.x as f64, -delta.y as f64),
+        egui::MouseWheelUnit::Point => (delta.x as f64 / 50.0, -delta.y as f64 / 50.0),
+        egui::MouseWheelUnit::Page => (delta.x as f64 * 5.0, -delta.y as f64 * 5.0),
+    };
+    client.send_scroll(scroll_x, scroll_y);
+}
+
+fn forward_gamescope_event(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    ctx: &egui::Context,
+    surface: GamescopeInputSurface,
+    event: &egui::Event,
+) {
+    match *event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            ..
+        } => forward_gamescope_pointer_button(client, surface, pos, (button, pressed)),
+        egui::Event::MouseWheel { unit, delta, .. } => {
+            forward_gamescope_scroll(client, ctx, surface, (unit, delta));
+        }
+        egui::Event::Key {
+            key,
+            pressed,
+            modifiers,
+            ..
+        } => {
+            if key == egui::Key::Tab && modifiers.shift {
+                return;
+            }
+            if let Some(code) = crate::gamescope::input::egui_key_to_evdev(key) {
+                client.send_key(code, pressed);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Forwards pointer, button, scroll, keyboard, and modifier inputs to Gamescope virtual input via libei.
@@ -2031,138 +2900,24 @@ pub fn forward_gamescope_inputs(
     if !hook.is_active || !hook.passthrough_enabled {
         return;
     }
-
-    let is_cursor_hidden = hook.is_cursor_hidden();
-
+    let surface = GamescopeInputSurface {
+        video_rect,
+        target_res,
+        is_cursor_hidden: hook.is_cursor_hidden(),
+    };
     let Some(client) = &mut hook.input_client else {
         return;
     };
 
     // Ensure incoming EIS events (seat added, device resumed, etc.) are processed
     client.dispatch();
+    forward_gamescope_pointer_motion(client, ctx, surface);
+    forward_gamescope_modifiers(client, ctx, &mut hook.prev_modifiers);
 
-    // Forward pointer motion:
-    if is_cursor_hidden {
-        // When game hides cursor (camera control / mouselook): send relative motion deltas.
-        // Under CursorGrab::Locked, egui's pointer position is frozen so pointer.delta() is (0,0).
-        // The raw movement is reported via pointer.motion() (fed by DeviceEvent::MouseMotion).
-        let raw_motion = ctx.input(|i| {
-            if let Some(m) = i.pointer.motion() {
-                if m.x != 0.0 || m.y != 0.0 {
-                    return m;
-                }
-            }
-            i.pointer.delta()
-        });
-        if raw_motion.x != 0.0 || raw_motion.y != 0.0 {
-            let scale_x = target_res.0 as f64 / video_rect.width().max(1.0) as f64;
-            let scale_y = target_res.1 as f64 / video_rect.height().max(1.0) as f64;
-            client
-                .send_pointer_motion(raw_motion.x as f64 * scale_x, raw_motion.y as f64 * scale_y);
-        }
-    } else {
-        // In standard mode (Slay the Spire 2, RPGs, strategy):
-        // Stream absolute coordinates on hover and drag
-        let is_any_button_down = ctx.input(|i| i.pointer.any_down());
-        if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-            if video_rect.contains(pos) || is_any_button_down {
-                let rel_x = ((pos.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0);
-                let rel_y = ((pos.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0);
-                let gs_x = rel_x as f64 * target_res.0 as f64;
-                let gs_y = rel_y as f64 * target_res.1 as f64;
-                client.send_pointer_motion_absolute(gs_x, gs_y);
-            }
-        }
-    }
-
-    // Forward modifiers transition
-    let current_modifiers = ctx.input(|i| i.modifiers);
-    if current_modifiers.shift != hook.prev_modifiers.shift {
-        client.send_key(42, current_modifiers.shift);
-    }
-    if current_modifiers.ctrl != hook.prev_modifiers.ctrl {
-        client.send_key(29, current_modifiers.ctrl);
-    }
-    if current_modifiers.alt != hook.prev_modifiers.alt {
-        client.send_key(56, current_modifiers.alt);
-    }
-    if current_modifiers.mac_cmd != hook.prev_modifiers.mac_cmd {
-        client.send_key(125, current_modifiers.mac_cmd);
-    }
-    hook.prev_modifiers = current_modifiers;
-
-    // Forward discrete events
     let events = ctx.input(|i| i.events.clone());
-    for event in events {
-        match event {
-            egui::Event::PointerButton {
-                pos,
-                button,
-                pressed,
-                ..
-            } => {
-                let btn_code = match button {
-                    egui::PointerButton::Primary => crate::gamescope::input::BTN_LEFT,
-                    egui::PointerButton::Secondary => crate::gamescope::input::BTN_RIGHT,
-                    egui::PointerButton::Middle => crate::gamescope::input::BTN_MIDDLE,
-                    _ => crate::gamescope::input::BTN_LEFT,
-                };
-                if is_cursor_hidden {
-                    // When game hides cursor for camera control, cursor is locked and hidden.
-                    // Forward buttons directly without warping to stale screen coordinates or dropping clicks.
-                    client.send_button(btn_code, pressed);
-                } else if pressed {
-                    if video_rect.contains(pos) {
-                        let rel_x =
-                            ((pos.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0);
-                        let rel_y =
-                            ((pos.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0);
-                        let gs_x = rel_x as f64 * target_res.0 as f64;
-                        let gs_y = rel_y as f64 * target_res.1 as f64;
-                        client.send_pointer_motion_absolute(gs_x, gs_y);
-                        client.send_button(btn_code, true);
-                    }
-                } else {
-                    client.send_button(btn_code, false);
-                }
-            }
-            egui::Event::MouseWheel { unit, delta, .. } => {
-                let is_hovered = ctx
-                    .input(|i| i.pointer.latest_pos())
-                    .map_or(false, |pos| video_rect.contains(pos));
-                if is_cursor_hidden || is_hovered {
-                    // Gamescope passes (dy * 120.0) as discrete units to wlr_seat_pointer_notify_axis.
-                    // In Wayland/libei, positive dy is scroll DOWN, negative dy is scroll UP.
-                    // In egui, delta.y > 0 is scroll UP, so we invert delta.y.
-                    let (scroll_x, scroll_y) = match unit {
-                        egui::MouseWheelUnit::Line => (delta.x as f64, -delta.y as f64),
-                        egui::MouseWheelUnit::Point => {
-                            // Touchpad / smooth scroll: 50 points per notch
-                            (delta.x as f64 / 50.0, -delta.y as f64 / 50.0)
-                        }
-                        egui::MouseWheelUnit::Page => (delta.x as f64 * 5.0, -delta.y as f64 * 5.0),
-                    };
-                    client.send_scroll(scroll_x, scroll_y);
-                }
-            }
-            egui::Event::Key {
-                key,
-                pressed,
-                modifiers,
-                ..
-            } => {
-                // Ignore Shift+Tab (handled as passthrough toggle)
-                if key == egui::Key::Tab && modifiers.shift {
-                    continue;
-                }
-                if let Some(code) = crate::gamescope::input::egui_key_to_evdev(key) {
-                    client.send_key(code, pressed);
-                }
-            }
-            _ => {}
-        }
+    for event in &events {
+        forward_gamescope_event(client, ctx, surface, event);
     }
-
     client.dispatch();
 }
 

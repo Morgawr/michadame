@@ -1,43 +1,181 @@
-use super::programs::*;
+use super::geometry::TexDims;
+use super::programs::{
+    bind_fbo_color_texture, compile_program, configure_tex_2d_sampling, create_fullscreen_quad,
+    ShaderSourcePair, FS_FFT_BITREV, FS_FFT_BUTTERFLY, FS_FFT_EXTRACT, FS_FFT_INIT, FS_FFT_MASK,
+    FS_FFT_SPECTRUM, VS_SRC,
+};
 use eframe::glow::{self, HasContext};
+
+const BLIT_FS_SRC: &str = r#"#version 330 core
+    in vec2 v_tc;
+    out vec4 fragColor;
+    uniform sampler2D tex;
+    void main() {
+        fragColor = texture(tex, v_tc);
+    }
+"#;
+
+/// Per-frame request for `FftFilter::apply`.
+#[derive(Clone, Copy, Debug)]
+pub struct FftApplyRequest {
+    pub input_texture: glow::Texture,
+    pub orig_size: TexDims,
+    pub mask_threshold: f32,
+    pub black_threshold: f32,
+    pub render_spectrum: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FftTexSpec {
+    tex: glow::Texture,
+    fbo: glow::Framebuffer,
+    size: TexDims,
+    internal_format: u32,
+    format: u32,
+    pixel_type: u32,
+    filter: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ButterflyStep {
+    read_idx: usize,
+    write_idx: usize,
+    stage: u32,
+}
+
+#[derive(Clone, Copy)]
+enum FftDirection {
+    Forward = 0,
+    Inverse = 1,
+}
+
+#[derive(Clone, Copy)]
+struct FftStageDims {
+    fft: TexDims,
+    stages_x: u32,
+    stages_y: u32,
+}
+
+struct FftPrograms {
+    init: glow::Program,
+    butterfly: glow::Program,
+    mask: glow::Program,
+    extract: glow::Program,
+    spectrum: glow::Program,
+    blit: glow::Program,
+    bitrev: glow::Program,
+}
+
+impl FftPrograms {
+    unsafe fn compile_frag(gl: &glow::Context, fragment: &'static str) -> glow::Program {
+        compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment,
+            },
+        )
+    }
+
+    unsafe fn bind_samplers_on(gl: &glow::Context, prog: glow::Program, bindings: &[(&str, i32)]) {
+        gl.use_program(Some(prog));
+        for &(name, unit) in bindings {
+            gl.uniform_1_i32(gl.get_uniform_location(prog, name).as_ref(), unit);
+        }
+    }
+
+    unsafe fn compile(gl: &glow::Context) -> Self {
+        let progs = Self {
+            init: Self::compile_frag(gl, FS_FFT_INIT),
+            butterfly: Self::compile_frag(gl, FS_FFT_BUTTERFLY),
+            mask: Self::compile_frag(gl, FS_FFT_MASK),
+            extract: Self::compile_frag(gl, FS_FFT_EXTRACT),
+            spectrum: Self::compile_frag(gl, FS_FFT_SPECTRUM),
+            blit: Self::compile_frag(gl, BLIT_FS_SRC),
+            bitrev: Self::compile_frag(gl, FS_FFT_BITREV),
+        };
+        Self::bind_samplers_on(gl, progs.blit, &[("tex", 0)]);
+        Self::bind_samplers_on(gl, progs.bitrev, &[("input_texture", 0)]);
+        Self::bind_samplers_on(gl, progs.init, &[("input_texture", 0)]);
+        Self::bind_samplers_on(gl, progs.butterfly, &[("input_texture", 0)]);
+        Self::bind_samplers_on(gl, progs.mask, &[("fft_texture", 0), ("mask_texture", 1)]);
+        Self::bind_samplers_on(
+            gl,
+            progs.extract,
+            &[("ifft_texture", 0), ("original_texture", 1)],
+        );
+        Self::bind_samplers_on(
+            gl,
+            progs.spectrum,
+            &[("fft_texture", 0), ("mask_texture", 1)],
+        );
+        gl.use_program(None);
+        progs
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        for prog in [
+            self.init,
+            self.butterfly,
+            self.mask,
+            self.extract,
+            self.spectrum,
+            self.blit,
+            self.bitrev,
+        ] {
+            gl.delete_program(prog);
+        }
+    }
+}
+
+struct FftUniforms {
+    init_fft_size: Option<glow::UniformLocation>,
+    init_orig_size: Option<glow::UniformLocation>,
+    init_log2_size: Option<glow::UniformLocation>,
+    butterfly_axis: Option<glow::UniformLocation>,
+    butterfly_stage: Option<glow::UniformLocation>,
+    butterfly_direction: Option<glow::UniformLocation>,
+    butterfly_fft_size: Option<glow::UniformLocation>,
+    mask_fft_size: Option<glow::UniformLocation>,
+    mask_threshold: Option<glow::UniformLocation>,
+    extract_fft_size: Option<glow::UniformLocation>,
+    extract_orig_size: Option<glow::UniformLocation>,
+    extract_black_threshold: Option<glow::UniformLocation>,
+    spectrum_fft_size: Option<glow::UniformLocation>,
+    bitrev_fft_size: Option<glow::UniformLocation>,
+    bitrev_log2_size: Option<glow::UniformLocation>,
+}
+
+impl FftUniforms {
+    unsafe fn from_programs(gl: &glow::Context, p: &FftPrograms) -> Self {
+        Self {
+            init_fft_size: gl.get_uniform_location(p.init, "fft_size"),
+            init_orig_size: gl.get_uniform_location(p.init, "orig_size"),
+            init_log2_size: gl.get_uniform_location(p.init, "u_log2_size"),
+            butterfly_axis: gl.get_uniform_location(p.butterfly, "axis"),
+            butterfly_stage: gl.get_uniform_location(p.butterfly, "stage"),
+            butterfly_direction: gl.get_uniform_location(p.butterfly, "direction"),
+            butterfly_fft_size: gl.get_uniform_location(p.butterfly, "fft_size"),
+            mask_fft_size: gl.get_uniform_location(p.mask, "fft_size"),
+            mask_threshold: gl.get_uniform_location(p.mask, "mask_threshold"),
+            extract_fft_size: gl.get_uniform_location(p.extract, "fft_size"),
+            extract_orig_size: gl.get_uniform_location(p.extract, "orig_size"),
+            extract_black_threshold: gl.get_uniform_location(p.extract, "black_threshold"),
+            spectrum_fft_size: gl.get_uniform_location(p.spectrum, "fft_size"),
+            bitrev_fft_size: gl.get_uniform_location(p.bitrev, "fft_size"),
+            bitrev_log2_size: gl.get_uniform_location(p.bitrev, "u_log2_size"),
+        }
+    }
+}
 
 /// GPU-based 2D FFT filter with interactive mask editing.
 /// Operates on decoded RGB textures: forward FFT → apply mask → inverse FFT.
 /// Pads to power-of-2 internally and crops back after.
 pub struct FftFilter {
-    // Shader programs
-    init_prog: glow::Program,
-    butterfly_prog: glow::Program,
-    mask_prog: glow::Program,
-    extract_prog: glow::Program,
-    spectrum_prog: glow::Program,
-    blit_prog: glow::Program,
-    bitrev_prog: glow::Program,
-
-    // Uniform locations (Option to handle driver optimizations)
-    init_fft_size_loc: Option<glow::UniformLocation>,
-    init_orig_size_loc: Option<glow::UniformLocation>,
-    init_log2_size_loc: Option<glow::UniformLocation>,
-
-    butterfly_axis_loc: Option<glow::UniformLocation>,
-    butterfly_stage_loc: Option<glow::UniformLocation>,
-    butterfly_direction_loc: Option<glow::UniformLocation>,
-    butterfly_fft_size_loc: Option<glow::UniformLocation>,
-
-    mask_fft_size_loc: Option<glow::UniformLocation>,
-    mask_threshold_loc: Option<glow::UniformLocation>,
-
-    extract_fft_size_loc: Option<glow::UniformLocation>,
-    extract_orig_size_loc: Option<glow::UniformLocation>,
-    extract_black_threshold_loc: Option<glow::UniformLocation>,
-
-    spectrum_fft_size_loc: Option<glow::UniformLocation>,
-
-    bitrev_fft_size_loc: Option<glow::UniformLocation>,
-    bitrev_log2_size_loc: Option<glow::UniformLocation>,
+    progs: FftPrograms,
+    u: FftUniforms,
 
     // Two textures for ping-pong (RG32F for complex data)
-    // FBOs are permanently attached to their respective textures
     tex: [glow::Texture; 2],
     fbo: [glow::Framebuffer; 2],
 
@@ -57,8 +195,8 @@ pub struct FftFilter {
     vbo: glow::Buffer,
 
     // State tracking
-    last_fft_size: (u32, u32),
-    last_orig_size: (u32, u32),
+    last_fft_size: TexDims,
+    last_orig_size: TexDims,
     mask_generation: std::sync::atomic::AtomicU64,
 }
 
@@ -91,162 +229,65 @@ fn log2_u32(n: u32) -> u32 {
     31 - n.leading_zeros()
 }
 
+unsafe fn alloc_fbo_tex_target(gl: &glow::Context, spec: FftTexSpec) {
+    gl.bind_texture(glow::TEXTURE_2D, Some(spec.tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        spec.internal_format as i32,
+        spec.size.width as i32,
+        spec.size.height as i32,
+        0,
+        spec.format,
+        spec.pixel_type,
+        None,
+    );
+    configure_tex_2d_sampling(gl, spec.filter);
+    bind_fbo_color_texture(gl, spec.fbo, spec.tex);
+}
+
+unsafe fn alloc_mask_texture(gl: &glow::Context, mask_tex: glow::Texture, fft_size: TexDims) {
+    let mask_data = vec![255u8; (fft_size.width * fft_size.height) as usize];
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+    gl.bind_texture(glow::TEXTURE_2D, Some(mask_tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::R8 as i32,
+        fft_size.width as i32,
+        fft_size.height as i32,
+        0,
+        glow::RED,
+        glow::UNSIGNED_BYTE,
+        Some(&mask_data),
+    );
+    configure_tex_2d_sampling(gl, glow::NEAREST);
+}
+
 impl FftFilter {
     pub fn new(gl: &glow::Context) -> Self {
         unsafe {
-            let init_prog = compile_program(gl, VS_SRC, FS_FFT_INIT);
-            let butterfly_prog = compile_program(gl, VS_SRC, FS_FFT_BUTTERFLY);
-            let mask_prog = compile_program(gl, VS_SRC, FS_FFT_MASK);
-            let extract_prog = compile_program(gl, VS_SRC, FS_FFT_EXTRACT);
-            let spectrum_prog = compile_program(gl, VS_SRC, FS_FFT_SPECTRUM);
-
-            // Simple blit shader for rendering spectrum to screen
-            let blit_fs = r#"#version 330 core
-                in vec2 v_tc;
-                out vec4 fragColor;
-                uniform sampler2D tex;
-                void main() {
-                    fragColor = texture(tex, v_tc);
-                }
-            "#;
-            let blit_prog = compile_program(gl, VS_SRC, blit_fs);
-            gl.use_program(Some(blit_prog));
-            let blit_tex_loc = gl.get_uniform_location(blit_prog, "tex");
-            gl.uniform_1_i32(blit_tex_loc.as_ref(), 0);
-
-            // Bit-reverse permutation shader
-            let bitrev_prog = compile_program(gl, VS_SRC, FS_FFT_BITREV);
-            let bitrev_input_loc = gl.get_uniform_location(bitrev_prog, "input_texture");
-            let bitrev_fft_size_loc = gl.get_uniform_location(bitrev_prog, "fft_size");
-            let bitrev_log2_size_loc = gl.get_uniform_location(bitrev_prog, "u_log2_size");
-            gl.use_program(Some(bitrev_prog));
-            gl.uniform_1_i32(bitrev_input_loc.as_ref(), 0);
-
-            // Get uniform locations (no unwrap — driver may optimize away unused uniforms)
-            let init_input_loc = gl.get_uniform_location(init_prog, "input_texture");
-            let init_fft_size_loc = gl.get_uniform_location(init_prog, "fft_size");
-            let init_orig_size_loc = gl.get_uniform_location(init_prog, "orig_size");
-            let init_log2_size_loc = gl.get_uniform_location(init_prog, "u_log2_size");
-            gl.use_program(Some(init_prog));
-            gl.uniform_1_i32(init_input_loc.as_ref(), 0);
-
-            let butterfly_input_loc = gl.get_uniform_location(butterfly_prog, "input_texture");
-            let butterfly_axis_loc = gl.get_uniform_location(butterfly_prog, "axis");
-            let butterfly_stage_loc = gl.get_uniform_location(butterfly_prog, "stage");
-            let butterfly_direction_loc = gl.get_uniform_location(butterfly_prog, "direction");
-            let butterfly_fft_size_loc = gl.get_uniform_location(butterfly_prog, "fft_size");
-            gl.use_program(Some(butterfly_prog));
-            gl.uniform_1_i32(butterfly_input_loc.as_ref(), 0);
-
-            let mask_fft_loc = gl.get_uniform_location(mask_prog, "fft_texture");
-            let mask_mask_loc = gl.get_uniform_location(mask_prog, "mask_texture");
-            let mask_fft_size_loc = gl.get_uniform_location(mask_prog, "fft_size");
-            let mask_threshold_loc = gl.get_uniform_location(mask_prog, "mask_threshold");
-            gl.use_program(Some(mask_prog));
-            gl.uniform_1_i32(mask_fft_loc.as_ref(), 0);
-            gl.uniform_1_i32(mask_mask_loc.as_ref(), 1);
-
-            let extract_ifft_loc = gl.get_uniform_location(extract_prog, "ifft_texture");
-            let extract_orig_loc = gl.get_uniform_location(extract_prog, "original_texture");
-            let extract_fft_size_loc = gl.get_uniform_location(extract_prog, "fft_size");
-            let extract_orig_size_loc = gl.get_uniform_location(extract_prog, "orig_size");
-            let extract_black_threshold_loc =
-                gl.get_uniform_location(extract_prog, "black_threshold");
-            gl.use_program(Some(extract_prog));
-            gl.uniform_1_i32(extract_ifft_loc.as_ref(), 0);
-            gl.uniform_1_i32(extract_orig_loc.as_ref(), 1);
-
-            let spectrum_fft_loc = gl.get_uniform_location(spectrum_prog, "fft_texture");
-            let spectrum_mask_loc = gl.get_uniform_location(spectrum_prog, "mask_texture");
-            let spectrum_fft_size_loc = gl.get_uniform_location(spectrum_prog, "fft_size");
-            gl.use_program(Some(spectrum_prog));
-            gl.uniform_1_i32(spectrum_fft_loc.as_ref(), 0);
-            gl.uniform_1_i32(spectrum_mask_loc.as_ref(), 1);
-
-            gl.use_program(None);
-
-            // Create textures and FBOs
-            let tex = [gl.create_texture().unwrap(), gl.create_texture().unwrap()];
-            let fbo = [
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-            ];
-            let output_tex = gl.create_texture().unwrap();
-            let output_fbo = gl.create_framebuffer().unwrap();
-            let spectrum_tex = gl.create_texture().unwrap();
-            let spectrum_fbo = gl.create_framebuffer().unwrap();
-            let mask_tex = gl.create_texture().unwrap();
-
-            // Setup VAO + VBO (full-screen quad)
-            let vertex_array = gl.create_vertex_array().unwrap();
-            let vertices: [f32; 16] = [
-                -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-            ];
-            let vbo = gl.create_buffer().unwrap();
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&vertices),
-                glow::STATIC_DRAW,
-            );
-
-            gl.bind_vertex_array(Some(vertex_array));
-            gl.vertex_attrib_pointer_f32(
-                0,
-                2,
-                glow::FLOAT,
-                false,
-                4 * std::mem::size_of::<f32>() as i32,
-                0,
-            );
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(
-                1,
-                2,
-                glow::FLOAT,
-                false,
-                4 * std::mem::size_of::<f32>() as i32,
-                (2 * std::mem::size_of::<f32>()) as i32,
-            );
-            gl.enable_vertex_attrib_array(1);
-
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_vertex_array(None);
+            let progs = FftPrograms::compile(gl);
+            let u = FftUniforms::from_programs(gl, &progs);
+            let (vertex_array, vbo) = create_fullscreen_quad(gl);
 
             Self {
-                init_prog,
-                butterfly_prog,
-                mask_prog,
-                extract_prog,
-                spectrum_prog,
-                blit_prog,
-                bitrev_prog,
-                init_fft_size_loc,
-                init_orig_size_loc,
-                init_log2_size_loc,
-                butterfly_axis_loc,
-                butterfly_stage_loc,
-                butterfly_direction_loc,
-                butterfly_fft_size_loc,
-                mask_fft_size_loc,
-                mask_threshold_loc,
-                extract_fft_size_loc,
-                extract_orig_size_loc,
-                extract_black_threshold_loc,
-                spectrum_fft_size_loc,
-                bitrev_fft_size_loc,
-                bitrev_log2_size_loc,
-                tex,
-                fbo,
-                output_tex,
-                output_fbo,
-                spectrum_tex,
-                spectrum_fbo,
-                mask_tex,
+                progs,
+                u,
+                tex: [gl.create_texture().unwrap(), gl.create_texture().unwrap()],
+                fbo: [
+                    gl.create_framebuffer().unwrap(),
+                    gl.create_framebuffer().unwrap(),
+                ],
+                output_tex: gl.create_texture().unwrap(),
+                output_fbo: gl.create_framebuffer().unwrap(),
+                spectrum_tex: gl.create_texture().unwrap(),
+                spectrum_fbo: gl.create_framebuffer().unwrap(),
+                mask_tex: gl.create_texture().unwrap(),
                 vertex_array,
                 vbo,
-                last_fft_size: (0, 0),
-                last_orig_size: (0, 0),
+                last_fft_size: TexDims::default(),
+                last_orig_size: TexDims::default(),
                 mask_generation: std::sync::atomic::AtomicU64::new(0),
             }
         }
@@ -258,201 +299,77 @@ impl FftFilter {
     }
 
     /// Returns the power-of-2 FFT dimensions for a given input size.
-    pub fn fft_dimensions(width: u32, height: u32) -> (u32, u32) {
-        (next_power_of_2(width), next_power_of_2(height))
+    pub fn fft_dimensions(size: TexDims) -> (u32, u32) {
+        (next_power_of_2(size.width), next_power_of_2(size.height))
     }
 
     /// Setup or resize internal textures/FBOs for the given dimensions.
-    fn setup_resources(
-        &mut self,
-        gl: &glow::Context,
-        fft_w: u32,
-        fft_h: u32,
-        orig_w: u32,
-        orig_h: u32,
-    ) {
-        if self.last_fft_size == (fft_w, fft_h) && self.last_orig_size == (orig_w, orig_h) {
+    fn setup_resources(&mut self, gl: &glow::Context, fft_size: TexDims, orig_size: TexDims) {
+        if self.last_fft_size == fft_size && self.last_orig_size == orig_size {
             return;
         }
-
         unsafe {
-            // Ping-pong textures (RG32F for complex data)
-            for i in 0..2 {
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[i]));
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    fft_complex_texture_internal_format() as i32,
-                    fft_w as i32,
-                    fft_h as i32,
-                    0,
-                    fft_complex_texture_format(),
-                    glow::FLOAT,
-                    None,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::NEAREST as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::NEAREST as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_S,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_T,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[i]));
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    Some(self.tex[i]),
-                    0,
+            for (&tex, &fbo) in self.tex.iter().zip(self.fbo.iter()) {
+                alloc_fbo_tex_target(
+                    gl,
+                    FftTexSpec {
+                        tex,
+                        fbo,
+                        size: fft_size,
+                        internal_format: fft_complex_texture_internal_format(),
+                        format: fft_complex_texture_format(),
+                        pixel_type: glow::FLOAT,
+                        filter: glow::NEAREST,
+                    },
                 );
             }
-
-            // Output texture: extracted linear RGB that is later presented by the
-            // main pipeline, so keep it in half-float to avoid reintroducing banding.
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.output_tex));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                fft_output_texture_internal_format() as i32,
-                orig_w as i32,
-                orig_h as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.output_fbo));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(self.output_tex),
-                0,
-            );
-
-            // Spectrum visualization texture (RGBA8, FFT resolution)
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.spectrum_tex));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA as i32,
-                fft_w as i32,
-                fft_h as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.spectrum_fbo));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(self.spectrum_tex),
-                0,
-            );
-
-            // Mask texture (R8, FFT resolution) - initialize to all 255 (pass all)
-            let mask_data = vec![255u8; (fft_w * fft_h) as usize];
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::R8 as i32,
-                fft_w as i32,
-                fft_h as i32,
-                0,
-                glow::RED,
-                glow::UNSIGNED_BYTE,
-                Some(&mask_data),
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-
+            self.alloc_output_and_aux_targets(gl, fft_size, orig_size);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
-
-        self.last_fft_size = (fft_w, fft_h);
-        self.last_orig_size = (orig_w, orig_h);
+        self.last_fft_size = fft_size;
+        self.last_orig_size = orig_size;
         self.mask_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    unsafe fn alloc_output_and_aux_targets(
+        &self,
+        gl: &glow::Context,
+        fft_size: TexDims,
+        orig_size: TexDims,
+    ) {
+        // Output texture: extracted linear RGB in half-float to avoid banding.
+        alloc_fbo_tex_target(
+            gl,
+            FftTexSpec {
+                tex: self.output_tex,
+                fbo: self.output_fbo,
+                size: orig_size,
+                internal_format: fft_output_texture_internal_format(),
+                format: glow::RGBA,
+                pixel_type: glow::UNSIGNED_BYTE,
+                filter: glow::NEAREST,
+            },
+        );
+        // Spectrum visualization texture (RGBA8, FFT resolution).
+        alloc_fbo_tex_target(
+            gl,
+            FftTexSpec {
+                tex: self.spectrum_tex,
+                fbo: self.spectrum_fbo,
+                size: fft_size,
+                internal_format: glow::RGBA,
+                format: glow::RGBA,
+                pixel_type: glow::UNSIGNED_BYTE,
+                filter: glow::LINEAR,
+            },
+        );
+        alloc_mask_texture(gl, self.mask_tex, fft_size);
+    }
+
     /// Upload mask data from CPU to GPU.
-    pub fn upload_mask(&self, gl: &glow::Context, mask_data: &[u8], width: u32, height: u32) {
+    pub fn upload_mask(&self, gl: &glow::Context, mask_data: &[u8], size: TexDims) {
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
@@ -461,8 +378,8 @@ impl FftFilter {
                 0,
                 0,
                 0,
-                width as i32,
-                height as i32,
+                size.width as i32,
+                size.height as i32,
                 glow::RED,
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(mask_data),
@@ -473,201 +390,203 @@ impl FftFilter {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Perform a single butterfly pass: read from tex[read_idx], write to tex[write_idx].
-    /// Returns nothing — the caller tracks the current read index.
-    unsafe fn butterfly_pass(
-        &self,
-        gl: &glow::Context,
-        read_idx: usize,
-        write_idx: usize,
-        stage: u32,
-    ) {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[write_idx]));
+    unsafe fn butterfly_pass(&self, gl: &glow::Context, step: ButterflyStep) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[step.write_idx]));
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[read_idx]));
-        gl.uniform_1_i32(self.butterfly_stage_loc.as_ref(), stage as i32);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[step.read_idx]));
+        gl.uniform_1_i32(self.u.butterfly_stage.as_ref(), step.stage as i32);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
     }
 
-    /// Apply the FFT filter to the input texture. Returns the output texture.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply(
-        &mut self,
+    unsafe fn run_butterfly_2d(
+        &self,
         gl: &glow::Context,
-        input_texture: glow::Texture,
-        orig_width: u32,
-        orig_height: u32,
-        mask_threshold: f32,
-        black_threshold: f32,
-        render_spectrum: bool,
-    ) -> glow::Texture {
-        let (fft_w, fft_h) = Self::fft_dimensions(orig_width, orig_height);
-        self.setup_resources(gl, fft_w, fft_h, orig_width, orig_height);
+        mut cur: usize,
+        direction: FftDirection,
+        dims: FftStageDims,
+    ) -> usize {
+        gl.use_program(Some(self.progs.butterfly));
+        gl.uniform_2_i32(
+            self.u.butterfly_fft_size.as_ref(),
+            dims.fft.width as i32,
+            dims.fft.height as i32,
+        );
+        gl.uniform_1_i32(self.u.butterfly_direction.as_ref(), direction as i32);
 
-        let stages_x = log2_u32(fft_w);
-        let stages_y = log2_u32(fft_h);
+        for (axis, stages) in [(0, dims.stages_x), (1, dims.stages_y)] {
+            gl.uniform_1_i32(self.u.butterfly_axis.as_ref(), axis);
+            for stage in 1..=stages {
+                let write_idx = 1 - cur;
+                self.butterfly_pass(
+                    gl,
+                    ButterflyStep {
+                        read_idx: cur,
+                        write_idx,
+                        stage,
+                    },
+                );
+                cur = write_idx;
+            }
+        }
+        cur
+    }
+
+    unsafe fn run_init_pass(
+        &self,
+        gl: &glow::Context,
+        req: &FftApplyRequest,
+        dims: FftStageDims,
+    ) -> usize {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[0]));
+        gl.use_program(Some(self.progs.init));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(req.input_texture));
+        gl.uniform_2_i32(
+            self.u.init_fft_size.as_ref(),
+            dims.fft.width as i32,
+            dims.fft.height as i32,
+        );
+        gl.uniform_2_i32(
+            self.u.init_orig_size.as_ref(),
+            req.orig_size.width as i32,
+            req.orig_size.height as i32,
+        );
+        gl.uniform_2_i32(
+            self.u.init_log2_size.as_ref(),
+            dims.stages_x as i32,
+            dims.stages_y as i32,
+        );
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        0
+    }
+
+    unsafe fn run_spectrum_pass(&self, gl: &glow::Context, cur: usize, fft_size: TexDims) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.spectrum_fbo));
+        gl.use_program(Some(self.progs.spectrum));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
+        gl.uniform_2_i32(
+            self.u.spectrum_fft_size.as_ref(),
+            fft_size.width as i32,
+            fft_size.height as i32,
+        );
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
+
+    unsafe fn run_mask_pass(
+        &self,
+        gl: &glow::Context,
+        cur: usize,
+        mask_threshold: f32,
+        fft_size: TexDims,
+    ) -> usize {
+        let mask_dst = 1 - cur;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[mask_dst]));
+        gl.use_program(Some(self.progs.mask));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
+        gl.uniform_2_i32(
+            self.u.mask_fft_size.as_ref(),
+            fft_size.width as i32,
+            fft_size.height as i32,
+        );
+        gl.uniform_1_f32(self.u.mask_threshold.as_ref(), mask_threshold);
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        mask_dst
+    }
+
+    unsafe fn run_bitrev_pass(&self, gl: &glow::Context, cur: usize, dims: FftStageDims) -> usize {
+        let bitrev_dst = 1 - cur;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[bitrev_dst]));
+        gl.use_program(Some(self.progs.bitrev));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
+        gl.uniform_2_i32(
+            self.u.bitrev_fft_size.as_ref(),
+            dims.fft.width as i32,
+            dims.fft.height as i32,
+        );
+        gl.uniform_2_i32(
+            self.u.bitrev_log2_size.as_ref(),
+            dims.stages_x as i32,
+            dims.stages_y as i32,
+        );
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        bitrev_dst
+    }
+
+    unsafe fn run_extract_pass(
+        &self,
+        gl: &glow::Context,
+        cur: usize,
+        req: &FftApplyRequest,
+        fft_size: TexDims,
+    ) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.output_fbo));
+        gl.viewport(
+            0,
+            0,
+            req.orig_size.width as i32,
+            req.orig_size.height as i32,
+        );
+        gl.use_program(Some(self.progs.extract));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(req.input_texture));
+        gl.uniform_2_i32(
+            self.u.extract_fft_size.as_ref(),
+            fft_size.width as i32,
+            fft_size.height as i32,
+        );
+        gl.uniform_2_i32(
+            self.u.extract_orig_size.as_ref(),
+            req.orig_size.width as i32,
+            req.orig_size.height as i32,
+        );
+        gl.uniform_1_f32(self.u.extract_black_threshold.as_ref(), req.black_threshold);
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
+
+    unsafe fn cleanup_apply_state(gl: &glow::Context) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_vertex_array(None);
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+    }
+
+    /// Apply the FFT filter to the input texture. Returns the output texture.
+    pub fn apply(&mut self, gl: &glow::Context, req: FftApplyRequest) -> glow::Texture {
+        let fft_size = TexDims::from(Self::fft_dimensions(req.orig_size));
+        self.setup_resources(gl, fft_size, req.orig_size);
+        let dims = FftStageDims {
+            fft: fft_size,
+            stages_x: log2_u32(fft_size.width),
+            stages_y: log2_u32(fft_size.height),
+        };
 
         unsafe {
-            // Disable scissor test — egui sets a scissor rect for paint callbacks
-            // that would clip our FBO renders to the visible widget area
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::BLEND);
             gl.bind_vertex_array(Some(self.vertex_array));
-            gl.viewport(0, 0, fft_w as i32, fft_h as i32);
+            gl.viewport(0, 0, fft_size.width as i32, fft_size.height as i32);
 
-            // === Step 1: Initialize — write bit-reversed grayscale to tex[0] ===
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[0]));
-            gl.use_program(Some(self.init_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(input_texture));
-            gl.uniform_2_i32(self.init_fft_size_loc.as_ref(), fft_w as i32, fft_h as i32);
-            gl.uniform_2_i32(
-                self.init_orig_size_loc.as_ref(),
-                orig_width as i32,
-                orig_height as i32,
-            );
-            gl.uniform_2_i32(
-                self.init_log2_size_loc.as_ref(),
-                stages_x as i32,
-                stages_y as i32,
-            );
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            // Current data is in tex[0]
-            let mut cur = 0usize;
-
-            // === Step 2: Forward FFT — horizontal butterfly passes ===
-            gl.use_program(Some(self.butterfly_prog));
-            gl.uniform_2_i32(
-                self.butterfly_fft_size_loc.as_ref(),
-                fft_w as i32,
-                fft_h as i32,
-            );
-            gl.uniform_1_i32(self.butterfly_direction_loc.as_ref(), 0); // forward
-            gl.uniform_1_i32(self.butterfly_axis_loc.as_ref(), 0); // horizontal
-
-            for stage in 1..=stages_x {
-                let next = 1 - cur;
-                self.butterfly_pass(gl, cur, next, stage);
-                cur = next;
+            let mut cur = self.run_init_pass(gl, &req, dims);
+            cur = self.run_butterfly_2d(gl, cur, FftDirection::Forward, dims);
+            if req.render_spectrum {
+                self.run_spectrum_pass(gl, cur, fft_size);
             }
-
-            // === Step 3: Forward FFT — vertical butterfly passes ===
-            gl.uniform_1_i32(self.butterfly_axis_loc.as_ref(), 1); // vertical
-
-            for stage in 1..=stages_y {
-                let next = 1 - cur;
-                self.butterfly_pass(gl, cur, next, stage);
-                cur = next;
-            }
-
-            // tex[cur] now holds the complete forward FFT result
-
-            // === Step 3.5: Render spectrum visualization (only when mask editor is open) ===
-            if render_spectrum {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.spectrum_fbo));
-                gl.use_program(Some(self.spectrum_prog));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
-                gl.uniform_2_i32(
-                    self.spectrum_fft_size_loc.as_ref(),
-                    fft_w as i32,
-                    fft_h as i32,
-                );
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            }
-
-            // === Step 4: Apply mask ===
-            let mask_dst = 1 - cur;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[mask_dst]));
-            gl.use_program(Some(self.mask_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
-            gl.uniform_2_i32(self.mask_fft_size_loc.as_ref(), fft_w as i32, fft_h as i32);
-            gl.uniform_1_f32(self.mask_threshold_loc.as_ref(), mask_threshold);
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            cur = mask_dst;
-
-            // === Step 4.5: Bit-reverse permutation before inverse FFT ===
-            // The DIT butterfly requires bit-reversed input. Forward FFT did this
-            // in the init shader, but the masked data is in natural order.
-            let bitrev_dst = 1 - cur;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo[bitrev_dst]));
-            gl.use_program(Some(self.bitrev_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
-            gl.uniform_2_i32(
-                self.bitrev_fft_size_loc.as_ref(),
-                fft_w as i32,
-                fft_h as i32,
-            );
-            gl.uniform_2_i32(
-                self.bitrev_log2_size_loc.as_ref(),
-                stages_x as i32,
-                stages_y as i32,
-            );
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            cur = bitrev_dst;
-
-            // === Step 5: Inverse FFT — horizontal butterfly passes ===
-            gl.use_program(Some(self.butterfly_prog));
-            gl.uniform_2_i32(
-                self.butterfly_fft_size_loc.as_ref(),
-                fft_w as i32,
-                fft_h as i32,
-            );
-            gl.uniform_1_i32(self.butterfly_direction_loc.as_ref(), 1); // inverse
-            gl.uniform_1_i32(self.butterfly_axis_loc.as_ref(), 0); // horizontal
-
-            for stage in 1..=stages_x {
-                let next = 1 - cur;
-                self.butterfly_pass(gl, cur, next, stage);
-                cur = next;
-            }
-
-            // === Step 6: Inverse FFT — vertical butterfly passes ===
-            gl.uniform_1_i32(self.butterfly_axis_loc.as_ref(), 1); // vertical
-
-            for stage in 1..=stages_y {
-                let next = 1 - cur;
-                self.butterfly_pass(gl, cur, next, stage);
-                cur = next;
-            }
-
-            // tex[cur] now holds the IFFT result
-
-            // === Step 7: Extract result — crop to original resolution, restore color ===
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.output_fbo));
-            gl.viewport(0, 0, orig_width as i32, orig_height as i32);
-            gl.use_program(Some(self.extract_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[cur]));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(input_texture));
-            gl.uniform_2_i32(
-                self.extract_fft_size_loc.as_ref(),
-                fft_w as i32,
-                fft_h as i32,
-            );
-            gl.uniform_2_i32(
-                self.extract_orig_size_loc.as_ref(),
-                orig_width as i32,
-                orig_height as i32,
-            );
-            gl.uniform_1_f32(self.extract_black_threshold_loc.as_ref(), black_threshold);
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            // === Cleanup ===
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.bind_vertex_array(None);
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            cur = self.run_mask_pass(gl, cur, req.mask_threshold, fft_size);
+            cur = self.run_bitrev_pass(gl, cur, dims);
+            cur = self.run_butterfly_2d(gl, cur, FftDirection::Inverse, dims);
+            self.run_extract_pass(gl, cur, &req, fft_size);
+            Self::cleanup_apply_state(gl);
         }
 
         self.output_tex
@@ -677,7 +596,7 @@ impl FftFilter {
     /// Used by the mask editor to display the spectrum preview.
     pub fn blit_texture(&self, gl: &glow::Context, texture: glow::Texture) {
         unsafe {
-            gl.use_program(Some(self.blit_prog));
+            gl.use_program(Some(self.progs.blit));
             gl.bind_vertex_array(Some(self.vertex_array));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -690,27 +609,22 @@ impl FftFilter {
     pub fn spectrum_texture(&self) -> glow::Texture {
         self.spectrum_tex
     }
+
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
-            gl.delete_program(self.init_prog);
-            gl.delete_program(self.butterfly_prog);
-            gl.delete_program(self.mask_prog);
-            gl.delete_program(self.extract_prog);
-            gl.delete_program(self.spectrum_prog);
-            gl.delete_program(self.blit_prog);
-            gl.delete_program(self.bitrev_prog);
-
-            gl.delete_texture(self.tex[0]);
-            gl.delete_texture(self.tex[1]);
-            gl.delete_texture(self.output_tex);
-            gl.delete_texture(self.spectrum_tex);
-            gl.delete_texture(self.mask_tex);
-
-            gl.delete_framebuffer(self.fbo[0]);
-            gl.delete_framebuffer(self.fbo[1]);
-            gl.delete_framebuffer(self.output_fbo);
-            gl.delete_framebuffer(self.spectrum_fbo);
-
+            self.progs.destroy(gl);
+            for tex in [
+                self.tex[0],
+                self.tex[1],
+                self.output_tex,
+                self.spectrum_tex,
+                self.mask_tex,
+            ] {
+                gl.delete_texture(tex);
+            }
+            for fbo in [self.fbo[0], self.fbo[1], self.output_fbo, self.spectrum_fbo] {
+                gl.delete_framebuffer(fbo);
+            }
             gl.delete_vertex_array(self.vertex_array);
             gl.delete_buffer(self.vbo);
         }
@@ -775,7 +689,7 @@ mod tests {
             x = ((x & 0x3333_3333) << 2) | ((x >> 2) & 0x3333_3333);
             x = ((x & 0x0F0F_0F0F) << 4) | ((x >> 4) & 0x0F0F_0F0F);
             x = ((x & 0x00FF_00FF) << 8) | ((x >> 8) & 0x00FF_00FF);
-            let rev32 = (x << 16) | (x >> 16);
+            let rev32 = x.rotate_right(16);
             rev32 >> (32 - bits)
         }
 
@@ -793,21 +707,39 @@ mod tests {
 
     #[test]
     fn test_fft_dimensions_already_power_of_2() {
-        assert_eq!(FftFilter::fft_dimensions(256, 256), (256, 256));
-        assert_eq!(FftFilter::fft_dimensions(1024, 512), (1024, 512));
+        assert_eq!(
+            FftFilter::fft_dimensions(TexDims::from((256, 256))),
+            (256, 256)
+        );
+        assert_eq!(
+            FftFilter::fft_dimensions(TexDims::from((1024, 512))),
+            (1024, 512)
+        );
     }
 
     #[test]
     fn test_fft_dimensions_non_power_of_2() {
-        assert_eq!(FftFilter::fft_dimensions(640, 480), (1024, 512));
-        assert_eq!(FftFilter::fft_dimensions(720, 480), (1024, 512));
-        assert_eq!(FftFilter::fft_dimensions(1920, 1080), (2048, 2048));
-        assert_eq!(FftFilter::fft_dimensions(1600, 1200), (2048, 2048));
+        assert_eq!(
+            FftFilter::fft_dimensions(TexDims::from((640, 480))),
+            (1024, 512)
+        );
+        assert_eq!(
+            FftFilter::fft_dimensions(TexDims::from((720, 480))),
+            (1024, 512)
+        );
+        assert_eq!(
+            FftFilter::fft_dimensions(TexDims::from((1920, 1080))),
+            (2048, 2048)
+        );
+        assert_eq!(
+            FftFilter::fft_dimensions(TexDims::from((1600, 1200))),
+            (2048, 2048)
+        );
     }
 
     #[test]
     fn test_fft_dimensions_small() {
-        assert_eq!(FftFilter::fft_dimensions(1, 1), (1, 1));
-        assert_eq!(FftFilter::fft_dimensions(3, 5), (4, 8));
+        assert_eq!(FftFilter::fft_dimensions(TexDims::from((1, 1))), (1, 1));
+        assert_eq!(FftFilter::fft_dimensions(TexDims::from((3, 5))), (4, 8));
     }
 }

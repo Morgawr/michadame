@@ -67,6 +67,19 @@ impl Settings {
     ];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabDirection {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeckShortcut {
+    StepTab(TabDirection),
+    ToggleCursor,
+    ToggleWhiteboard,
+}
+
 #[derive(Default)]
 pub struct SteamDeckState {
     pub tab: Tab,
@@ -105,30 +118,31 @@ pub struct SteamDeckState {
 }
 
 impl SteamDeckState {
-    fn step_tab(&mut self, right: bool) {
-        match (self.tab, right) {
-            (Tab::Bank, true) => self.tab = Tab::Game,
-            (Tab::Game, false) => self.tab = Tab::Bank,
-            (Tab::Game, true) => {
+    fn step_settings_tab(&mut self, dir: TabDirection) {
+        let current = Settings::TABS
+            .iter()
+            .position(|(tab, _)| *tab == self.settings)
+            .expect("Every settings section has a tab");
+        let next = match dir {
+            TabDirection::Right => Some(current + 1),
+            TabDirection::Left => current.checked_sub(1),
+        };
+        if let Some((tab, _)) = next.and_then(|index| Settings::TABS.get(index)) {
+            self.settings = *tab;
+        } else if dir == TabDirection::Left {
+            self.tab = Tab::Game;
+        }
+    }
+
+    fn step_tab(&mut self, dir: TabDirection) {
+        match (self.tab, dir) {
+            (Tab::Bank, TabDirection::Right) => self.tab = Tab::Game,
+            (Tab::Game, TabDirection::Left) => self.tab = Tab::Bank,
+            (Tab::Game, TabDirection::Right) => {
                 self.tab = Tab::Settings;
                 self.settings = Settings::Primary;
             }
-            (Tab::Settings, right) => {
-                let current = Settings::TABS
-                    .iter()
-                    .position(|(tab, _)| *tab == self.settings)
-                    .expect("Every settings section has a tab");
-                let next = if right {
-                    Some(current + 1)
-                } else {
-                    current.checked_sub(1)
-                };
-                if let Some((tab, _)) = next.and_then(|index| Settings::TABS.get(index)) {
-                    self.settings = *tab;
-                } else if !right {
-                    self.tab = Tab::Game;
-                }
-            }
+            (Tab::Settings, dir) => self.step_settings_tab(dir),
             _ => {}
         }
     }
@@ -183,6 +197,85 @@ pub fn change_source(state: &mut AppState, source: Source) {
     config::apply_profile_to_state(state, &profile);
 }
 
+fn classify_shortcut(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    typing: bool,
+) -> Option<DeckShortcut> {
+    if modifiers.ctrl && modifiers.shift && !modifiers.alt {
+        return match key {
+            egui::Key::ArrowLeft => Some(DeckShortcut::StepTab(TabDirection::Left)),
+            egui::Key::ArrowRight => Some(DeckShortcut::StepTab(TabDirection::Right)),
+            _ => None,
+        };
+    }
+    if key == egui::Key::H && modifiers.is_none() && !typing {
+        return Some(DeckShortcut::ToggleWhiteboard);
+    }
+    if key == egui::Key::Space && modifiers.ctrl && modifiers.alt && !modifiers.shift {
+        return Some(DeckShortcut::ToggleCursor);
+    }
+    None
+}
+
+fn process_shortcut_event(
+    event: &egui::Event,
+    typing: bool,
+    reserved: &mut HashSet<egui::Key>,
+    actions: &mut Vec<DeckShortcut>,
+) -> bool {
+    let egui::Event::Key {
+        key,
+        pressed,
+        repeat,
+        modifiers,
+        ..
+    } = event
+    else {
+        return true;
+    };
+    let action = classify_shortcut(*key, *modifiers, typing);
+    match (*pressed, action) {
+        (true, Some(action)) => {
+            reserved.insert(*key);
+            if !repeat {
+                actions.push(action);
+            }
+            false
+        }
+        (true, None) => true,
+        (false, _) if reserved.remove(key) => false,
+        (false, action) => action.is_none(),
+    }
+}
+
+fn clear_widget_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+}
+
+fn execute_shortcut(state: &mut AppState, ctx: &egui::Context, action: DeckShortcut) {
+    match action {
+        DeckShortcut::StepTab(dir) => {
+            let deck = state.steam_deck.as_mut().unwrap();
+            deck.step_tab(dir);
+            state.dict.popup = None;
+            deck.pinned_dictionary = false;
+            state.ui.reset_cursor_state_cache();
+            state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
+            clear_widget_focus(ctx);
+        }
+        DeckShortcut::ToggleCursor => toggle_cursor(state, ctx),
+        DeckShortcut::ToggleWhiteboard => {
+            state.steam_deck.as_mut().unwrap().tab = Tab::Game;
+            state.whiteboard.toggle();
+        }
+    }
+}
+
 /// Consume only Deck actions, including their releases, before any game/UI sees them.
 /// Ordinary keyboard/gamepad mappings never become desktop application shortcuts.
 pub fn shortcuts(state: &mut AppState, ctx: &egui::Context) {
@@ -194,70 +287,11 @@ pub fn shortcuts(state: &mut AppState, ctx: &egui::Context) {
             deck.reserved_keys.clear();
         }
         input.events.retain(|event| {
-            let egui::Event::Key {
-                key,
-                pressed,
-                repeat,
-                modifiers,
-                ..
-            } = event
-            else {
-                return true;
-            };
-            let action = if modifiers.ctrl && modifiers.shift && !modifiers.alt {
-                match key {
-                    egui::Key::ArrowLeft => Some(0),
-                    egui::Key::ArrowRight => Some(1),
-                    _ => None,
-                }
-            } else if *key == egui::Key::H && modifiers.is_none() && !typing {
-                Some(3)
-            } else if *key == egui::Key::Space
-                && modifiers.ctrl
-                && modifiers.alt
-                && !modifiers.shift
-            {
-                Some(2)
-            } else {
-                None
-            };
-            if *pressed {
-                if let Some(action) = action {
-                    deck.reserved_keys.insert(*key);
-                    if !repeat {
-                        actions.push(action);
-                    }
-                    return false;
-                }
-            }
-            if !pressed && deck.reserved_keys.remove(key) {
-                return false;
-            }
-            action.is_none()
+            process_shortcut_event(event, typing, &mut deck.reserved_keys, &mut actions)
         });
     });
     for action in actions {
-        match action {
-            0 | 1 => {
-                let deck = state.steam_deck.as_mut().unwrap();
-                deck.step_tab(action == 1);
-                state.dict.popup = None;
-                deck.pinned_dictionary = false;
-                state.ui.reset_cursor_state_cache();
-                state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-                ctx.memory_mut(|m| {
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
-            }
-            2 => toggle_cursor(state, ctx),
-            3 => {
-                state.steam_deck.as_mut().unwrap().tab = Tab::Game;
-                state.whiteboard.toggle();
-            }
-            _ => unreachable!(),
-        }
+        execute_shortcut(state, ctx, action);
     }
 }
 
@@ -301,21 +335,32 @@ const EIS_MODIFIER_KEYS: [(u8, u32); 4] = [
     (MOD_BIT_LOGO, 125),
 ];
 
+const GAMESCOPE_MOUSE_BUTTONS: [(u32, egui::PointerButton); 3] = [
+    (
+        crate::gamescope::input::BTN_LEFT,
+        egui::PointerButton::Primary,
+    ),
+    (
+        crate::gamescope::input::BTN_RIGHT,
+        egui::PointerButton::Secondary,
+    ),
+    (
+        crate::gamescope::input::BTN_MIDDLE,
+        egui::PointerButton::Middle,
+    ),
+];
+
 fn modifiers_to_eis_mask(modifiers: egui::Modifiers) -> u8 {
-    let mut mask = 0u8;
-    if modifiers.ctrl {
-        mask |= MOD_BIT_CTRL;
-    }
-    if modifiers.shift {
-        mask |= MOD_BIT_SHIFT;
-    }
-    if modifiers.alt {
-        mask |= MOD_BIT_ALT;
-    }
-    if modifiers.mac_cmd {
-        mask |= MOD_BIT_LOGO;
-    }
-    mask
+    let flags = [
+        (modifiers.ctrl, MOD_BIT_CTRL),
+        (modifiers.shift, MOD_BIT_SHIFT),
+        (modifiers.alt, MOD_BIT_ALT),
+        (modifiers.mac_cmd, MOD_BIT_LOGO),
+    ];
+    flags
+        .into_iter()
+        .filter(|&(active, _)| active)
+        .fold(0u8, |mask, (_, bit)| mask | bit)
 }
 
 pub(crate) fn sync_forwarded_modifiers(
@@ -342,17 +387,55 @@ pub(crate) fn release_forwarded_modifiers(
     sync_forwarded_modifiers(client, current_mask, 0);
 }
 
-/// The Deck's gamepad remains owned by Steam/the game. This path forwards only
-/// keyboard mappings and the hooked mouse, without stealing game buttons for UI.
-pub fn forward_inputs(state: &mut AppState, ctx: &egui::Context, video: egui::Rect) {
-    use crate::pc98::input as retro;
-    let events = ctx.input(|i| i.events.clone());
-    let focused = ctx.input(|i| i.focused);
-    let typing = ctx.wants_keyboard_input();
-    let deck = state.steam_deck.as_ref().unwrap();
-    let in_game = deck.tab == Tab::Game;
-    let pos = ctx.input(|i| i.pointer.latest_pos());
-    let hooked = state
+struct PointerContext {
+    focused: bool,
+    typing: bool,
+    whiteboard_open: bool,
+    mouse_enabled: bool,
+    relative: bool,
+    pos: Option<egui::Pos2>,
+    video: egui::Rect,
+}
+
+struct InputFrame {
+    events: Vec<egui::Event>,
+    ptr: PointerContext,
+}
+
+struct KeyForwardEvent {
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+    modifiers: egui::Modifiers,
+}
+
+impl KeyForwardEvent {
+    fn from_event(event: &egui::Event) -> Option<Self> {
+        match event {
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                modifiers,
+                ..
+            } => Some(Self {
+                key: *key,
+                physical_key: *physical_key,
+                pressed: *pressed,
+                modifiers: *modifiers,
+            }),
+            _ => None,
+        }
+    }
+}
+
+struct RetroInputConfig {
+    numpad_arrow_keys: bool,
+    mouse_sensitivity: f32,
+}
+
+fn is_passthrough_hooked(state: &AppState) -> bool {
+    state
         .gamescope_hook
         .as_ref()
         .map(|h| h.passthrough_enabled)
@@ -360,17 +443,27 @@ pub fn forward_inputs(state: &mut AppState, ctx: &egui::Context, video: egui::Re
             state.pc88.passthrough_enabled
         } else {
             state.pc98.passthrough_enabled
-        });
-    let on_ocr = !hooked
-        && pos.is_some_and(|p| {
-            state.ocr.boxes.iter().any(|b| {
-                egui::Rect::from_center_size(
-                    video.min + egui::vec2(b.center_x * video.width(), b.center_y * video.height()),
-                    egui::vec2(b.width * video.width(), b.height * video.height()),
-                )
-                .contains(p)
-            })
-        });
+        })
+}
+
+fn pointer_over_ocr_box(state: &AppState, pos: egui::Pos2, video: egui::Rect) -> bool {
+    state.ocr.boxes.iter().any(|b| {
+        egui::Rect::from_center_size(
+            video.min + egui::vec2(b.center_x * video.width(), b.center_y * video.height()),
+            egui::vec2(b.width * video.width(), b.height * video.height()),
+        )
+        .contains(pos)
+    })
+}
+
+fn pointer_over_ui(
+    state: &AppState,
+    pos: Option<egui::Pos2>,
+    video: egui::Rect,
+    hooked: bool,
+) -> bool {
+    let in_game = state.steam_deck.as_ref().unwrap().tab == Tab::Game;
+    let on_ocr = !hooked && pos.is_some_and(|p| pointer_over_ocr_box(state, p, video));
     let in_popup = !hooked
         && pos.is_some_and(|p| {
             state
@@ -379,26 +472,27 @@ pub fn forward_inputs(state: &mut AppState, ctx: &egui::Context, video: egui::Re
                 .as_ref()
                 .is_some_and(|popup| popup.contains_pointer(p))
         });
-    let pointer_ui =
-        !in_game || state.whiteboard.open || in_popup || on_ocr || state.ui.show_quit_dialog;
-    let deck = state.steam_deck.as_mut().unwrap();
-    if ctx.input(|i| i.pointer.any_pressed()) {
-        deck.ui_touch = !hooked || pointer_ui || state.dict.popup.is_some();
-    }
-    let mouse_enabled = focused && !pointer_ui && !deck.ui_touch && hooked;
-    let touch = ctx.input(|i| {
+    !in_game || state.whiteboard.open || in_popup || on_ocr || state.ui.show_quit_dialog
+}
+
+fn is_touch_input(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
         i.any_touches()
             || i.events
                 .iter()
                 .any(|e| matches!(e, egui::Event::Touch { .. }))
-    });
-    let relative = !touch
-        && state
-            .gamescope_hook
-            .as_ref()
-            .is_some_and(|h| h.is_cursor_hidden());
-    let lock_cursor =
-        mouse_enabled && !touch && (relative || state.pc88.is_active || state.pc98.is_active);
+    })
+}
+
+fn update_cursor_grab(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    ptr: &PointerContext,
+    touch: bool,
+) {
+    let lock_cursor = ptr.mouse_enabled
+        && !touch
+        && (ptr.relative || state.pc88.is_active || state.pc98.is_active);
     let desired_grab = if lock_cursor {
         // Deck mode uses Xwayland, where Winit cannot lock the cursor. A
         // confined grab still supplies raw relative motion for hooked games.
@@ -407,226 +501,355 @@ pub fn forward_inputs(state: &mut AppState, ctx: &egui::Context, video: egui::Re
         egui::CursorGrab::None
     };
     state.ui.set_cursor_grab(ctx, desired_grab);
+}
 
+fn compute_pointer_context(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    video: egui::Rect,
+) -> PointerContext {
+    let focused = ctx.input(|i| i.focused);
+    let typing = ctx.wants_keyboard_input();
+    let pos = ctx.input(|i| i.pointer.latest_pos());
+    let hooked = is_passthrough_hooked(state);
+    let pointer_ui = pointer_over_ui(state, pos, video, hooked);
+    let has_popup = state.dict.popup.is_some();
     let deck = state.steam_deck.as_mut().unwrap();
-    if let Some(hook) = &mut state.gamescope_hook {
-        if let Some(client) = &mut hook.input_client {
-            if client.is_disconnected() {
-                deck.forwarded_modifiers_mask = 0;
-            }
-            client.dispatch();
-            if !focused {
-                for key in deck.forwarded_keys.drain() {
-                    if let Some(code) = crate::gamescope::input::egui_key_to_evdev(key) {
-                        client.send_key(code, false);
-                    }
-                }
-                release_forwarded_modifiers(client, &mut deck.forwarded_modifiers_mask);
-            }
-            for event in &events {
-                if let egui::Event::Key {
-                    key,
-                    pressed,
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if (*pressed && (!focused || typing))
-                        || (!pressed && !deck.forwarded_keys.contains(key))
-                    {
-                        continue;
-                    }
-                    if state.whiteboard.open
-                        && modifiers.ctrl
-                        && matches!(key, egui::Key::Z | egui::Key::Y)
-                    {
-                        continue;
-                    }
-                    if let Some(code) = crate::gamescope::input::egui_key_to_evdev(*key) {
-                        sync_forwarded_modifiers(
-                            client,
-                            &mut deck.forwarded_modifiers_mask,
-                            modifiers_to_eis_mask(*modifiers),
-                        );
-                        client.send_key(code, *pressed);
-                        if *pressed {
-                            deck.forwarded_keys.insert(*key);
-                        } else {
-                            deck.forwarded_keys.remove(key);
-                        }
-                    }
-                }
-            }
-            if deck.forwarded_keys.is_empty() {
-                release_forwarded_modifiers(client, &mut deck.forwarded_modifiers_mask);
-            }
-            if mouse_enabled {
-                if relative {
-                    let delta = ctx.input(|i| i.pointer.motion().unwrap_or(i.pointer.delta()));
-                    client.send_pointer_motion(delta.x as f64, delta.y as f64);
-                } else if let Some(pos) = pos.filter(|p| video.contains(*p)) {
-                    let resolution = hook
-                        .current_dmabuf_frame
-                        .as_ref()
-                        .map(|f| (f.width, f.height))
-                        .unwrap_or(hook.initial_resolution);
-                    client.send_pointer_motion_absolute(
-                        ((pos.x - video.left()) / video.width()) as f64 * resolution.0 as f64,
-                        ((pos.y - video.top()) / video.height()) as f64 * resolution.1 as f64,
-                    );
-                }
-            }
-            for (idx, code) in [
-                crate::gamescope::input::BTN_LEFT,
-                crate::gamescope::input::BTN_RIGHT,
-                crate::gamescope::input::BTN_MIDDLE,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let down = mouse_enabled
-                    && ctx.input(|i| {
-                        i.pointer.button_down(
-                            [
-                                egui::PointerButton::Primary,
-                                egui::PointerButton::Secondary,
-                                egui::PointerButton::Middle,
-                            ][idx],
-                        )
-                    });
-                if down != deck.mouse_buttons[idx] {
-                    client.send_button(code, down);
-                    deck.mouse_buttons[idx] = down;
-                }
-            }
-            if mouse_enabled {
-                for event in &events {
-                    if let egui::Event::MouseWheel { unit, delta, .. } = event {
-                        let scale = match unit {
-                            egui::MouseWheelUnit::Point => 1.0 / 50.0,
-                            egui::MouseWheelUnit::Line => 1.0,
-                            egui::MouseWheelUnit::Page => 5.0,
-                        };
-                        client.send_scroll(delta.x as f64 * scale, -delta.y as f64 * scale);
-                    }
-                }
-            }
-            client.dispatch();
-        } else {
-            deck.forwarded_modifiers_mask = 0;
-        }
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        deck.ui_touch = !hooked || pointer_ui || has_popup;
+    }
+    let mouse_enabled = focused && !pointer_ui && !deck.ui_touch && hooked;
+    let touch = is_touch_input(ctx);
+    let relative = !touch
+        && state
+            .gamescope_hook
+            .as_ref()
+            .is_some_and(|h| h.is_cursor_hidden());
+    let ptr = PointerContext {
+        focused,
+        typing,
+        whiteboard_open: state.whiteboard.open,
+        mouse_enabled,
+        relative,
+        pos,
+        video,
+    };
+    update_cursor_grab(state, ctx, &ptr, touch);
+    ptr
+}
+
+fn should_forward_key(
+    ptr: &PointerContext,
+    forwarded: &HashSet<egui::Key>,
+    event: &KeyForwardEvent,
+) -> bool {
+    if event.pressed && (!ptr.focused || ptr.typing) {
+        return false;
+    }
+    if !event.pressed && !forwarded.contains(&event.key) {
+        return false;
+    }
+    !(ptr.whiteboard_open
+        && event.modifiers.ctrl
+        && matches!(event.key, egui::Key::Z | egui::Key::Y))
+}
+
+fn release_gamescope_keys(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    deck: &mut SteamDeckState,
+) {
+    for code in deck
+        .forwarded_keys
+        .drain()
+        .filter_map(crate::gamescope::input::egui_key_to_evdev)
+    {
+        client.send_key(code, false);
+    }
+    release_forwarded_modifiers(client, &mut deck.forwarded_modifiers_mask);
+}
+
+fn forward_single_gamescope_key(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    deck: &mut SteamDeckState,
+    ptr: &PointerContext,
+    event: &KeyForwardEvent,
+) {
+    if !should_forward_key(ptr, &deck.forwarded_keys, event) {
+        return;
+    }
+    let Some(code) = crate::gamescope::input::egui_key_to_evdev(event.key) else {
+        return;
+    };
+    sync_forwarded_modifiers(
+        client,
+        &mut deck.forwarded_modifiers_mask,
+        modifiers_to_eis_mask(event.modifiers),
+    );
+    client.send_key(code, event.pressed);
+    if event.pressed {
+        deck.forwarded_keys.insert(event.key);
     } else {
-        if deck.gamepad.is_none() && deck.gamepad_error.is_none() {
-            match gamepad::Gamepad::new() {
-                Ok(pad) => deck.gamepad = Some(pad),
-                Err(error) => {
-                    tracing::warn!("{error:#}");
-                    deck.gamepad_error = Some(error.to_string());
-                }
+        deck.forwarded_keys.remove(&event.key);
+    }
+}
+
+fn forward_gamescope_keys(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    deck: &mut SteamDeckState,
+    frame: &InputFrame,
+) {
+    if !frame.ptr.focused {
+        release_gamescope_keys(client, deck);
+    }
+    for key_event in frame.events.iter().filter_map(KeyForwardEvent::from_event) {
+        forward_single_gamescope_key(client, deck, &frame.ptr, &key_event);
+    }
+    if deck.forwarded_keys.is_empty() {
+        release_forwarded_modifiers(client, &mut deck.forwarded_modifiers_mask);
+    }
+}
+
+fn forward_gamescope_pointer(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    resolution: (u32, u32),
+    ctx: &egui::Context,
+    ptr: &PointerContext,
+) {
+    if !ptr.mouse_enabled {
+        return;
+    }
+    if ptr.relative {
+        let delta = ctx.input(|i| i.pointer.motion().unwrap_or(i.pointer.delta()));
+        client.send_pointer_motion(delta.x as f64, delta.y as f64);
+    } else if let Some(pos) = ptr.pos.filter(|p| ptr.video.contains(*p)) {
+        let x = ((pos.x - ptr.video.left()) / ptr.video.width()) as f64 * resolution.0 as f64;
+        let y = ((pos.y - ptr.video.top()) / ptr.video.height()) as f64 * resolution.1 as f64;
+        client.send_pointer_motion_absolute(x, y);
+    }
+}
+
+fn forward_gamescope_buttons(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    deck: &mut SteamDeckState,
+    ctx: &egui::Context,
+    mouse_enabled: bool,
+) {
+    for (idx, (code, button)) in GAMESCOPE_MOUSE_BUTTONS.into_iter().enumerate() {
+        let down = mouse_enabled && ctx.input(|i| i.pointer.button_down(button));
+        if down != deck.mouse_buttons[idx] {
+            client.send_button(code, down);
+            deck.mouse_buttons[idx] = down;
+        }
+    }
+}
+
+fn mouse_wheel_scale(unit: egui::MouseWheelUnit) -> f64 {
+    match unit {
+        egui::MouseWheelUnit::Point => 1.0 / 50.0,
+        egui::MouseWheelUnit::Line => 1.0,
+        egui::MouseWheelUnit::Page => 5.0,
+    }
+}
+
+fn forward_gamescope_scroll(
+    client: &mut crate::gamescope::input::GamescopeInputClient,
+    events: &[egui::Event],
+    mouse_enabled: bool,
+) {
+    if !mouse_enabled {
+        return;
+    }
+    for (unit, delta) in events.iter().filter_map(|event| match event {
+        egui::Event::MouseWheel { unit, delta, .. } => Some((*unit, *delta)),
+        _ => None,
+    }) {
+        let scale = mouse_wheel_scale(unit);
+        client.send_scroll(delta.x as f64 * scale, -delta.y as f64 * scale);
+    }
+}
+
+fn forward_to_gamescope(
+    hook: &mut crate::gamescope::GamescopeHookState,
+    deck: &mut SteamDeckState,
+    ctx: &egui::Context,
+    frame: &InputFrame,
+) {
+    let resolution = hook
+        .current_dmabuf_frame
+        .as_ref()
+        .map(|f| (f.width, f.height))
+        .unwrap_or(hook.initial_resolution);
+    let Some(client) = &mut hook.input_client else {
+        deck.forwarded_modifiers_mask = 0;
+        return;
+    };
+    if client.is_disconnected() {
+        deck.forwarded_modifiers_mask = 0;
+    }
+    client.dispatch();
+    forward_gamescope_keys(client, deck, frame);
+    forward_gamescope_pointer(client, resolution, ctx, &frame.ptr);
+    forward_gamescope_buttons(client, deck, ctx, frame.ptr.mouse_enabled);
+    forward_gamescope_scroll(client, &frame.events, frame.ptr.mouse_enabled);
+    client.dispatch();
+}
+
+fn ensure_gamepad_snapshot(deck: &mut SteamDeckState, focused: bool) -> (u16, [[i16; 2]; 2]) {
+    if deck.gamepad.is_none() && deck.gamepad_error.is_none() {
+        match gamepad::Gamepad::new() {
+            Ok(pad) => deck.gamepad = Some(pad),
+            Err(error) => {
+                tracing::warn!("{error:#}");
+                deck.gamepad_error = Some(error.to_string());
             }
         }
-        let (buttons, axes) = if focused {
-            deck.gamepad
-                .as_mut()
-                .map(|p| p.snapshot())
-                .unwrap_or_default()
-        } else {
-            Default::default()
-        };
-        let (shared, numpad, sensitivity) = if state.pc88.is_active {
-            (
-                &state.pc88.input_state,
-                state.pc88.config.numpad_arrow_keys,
-                state.pc88.config.mouse_sensitivity,
-            )
-        } else {
-            (
-                &state.pc98.input_state,
-                state.pc98.config.numpad_arrow_keys,
-                state.pc98.config.mouse_sensitivity,
-            )
-        };
-        if let Ok(mut input) = shared.lock() {
-            if !focused {
-                input.release_all();
-                deck.forwarded_keys.clear();
-            }
-            input.joypad_buttons = buttons;
-            input.analog_axes = axes;
-            for event in &events {
-                if let egui::Event::Key {
-                    key,
-                    physical_key,
-                    pressed,
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if (*pressed && (!focused || typing))
-                        || (!pressed && !deck.forwarded_keys.contains(key))
-                    {
-                        continue;
-                    }
-                    if state.whiteboard.open
-                        && modifiers.ctrl
-                        && matches!(key, egui::Key::Z | egui::Key::Y)
-                    {
-                        continue;
-                    }
-                    retro::apply_pc98_key_event(
-                        &mut input.keys,
-                        *key,
-                        *physical_key,
-                        *pressed,
-                        *modifiers,
-                        numpad,
-                    );
-                    input.keys[retro::RETROK_LCTRL as usize] = modifiers.ctrl;
-                    input.keys[retro::RETROK_LSHIFT as usize] = modifiers.shift;
-                    input.keys[retro::RETROK_LALT as usize] = modifiers.alt;
-                    if *pressed {
-                        deck.forwarded_keys.insert(*key);
-                    } else {
-                        deck.forwarded_keys.remove(key);
-                    }
-                }
-            }
-            if deck.forwarded_keys.is_empty() {
-                for key in [
-                    retro::RETROK_LCTRL,
-                    retro::RETROK_LSHIFT,
-                    retro::RETROK_LALT,
-                ] {
-                    input.keys[key as usize] = false;
-                }
-            }
-            if mouse_enabled {
-                let delta = ctx.input(|i| i.pointer.motion().unwrap_or(i.pointer.delta()))
-                    * sensitivity.clamp(0.05, 5.0);
-                input.mouse_dx = input.mouse_dx.saturating_add(delta.x as i32);
-                input.mouse_dy = input.mouse_dy.saturating_add(delta.y as i32);
-            }
-            input.mouse_left = mouse_enabled && ctx.input(|i| i.pointer.primary_down());
-            input.mouse_right = mouse_enabled && ctx.input(|i| i.pointer.secondary_down());
-            input.mouse_middle =
-                mouse_enabled && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+    }
+    if !focused {
+        return Default::default();
+    }
+    deck.gamepad
+        .as_mut()
+        .map(|pad| pad.snapshot())
+        .unwrap_or_default()
+}
+
+fn apply_single_retro_key(
+    input: &mut crate::pc98::Pc98InputState,
+    deck: &mut SteamDeckState,
+    numpad: bool,
+    event: &KeyForwardEvent,
+) {
+    use crate::pc98::input as retro;
+    retro::apply_pc98_key_event(
+        &mut input.keys,
+        retro::Pc98KeyEvent {
+            key: event.key,
+            physical_key: event.physical_key,
+            pressed: event.pressed,
+            modifiers: event.modifiers,
+            numpad_arrow_keys: numpad,
+        },
+    );
+    input.keys[retro::RETROK_LCTRL as usize] = event.modifiers.ctrl;
+    input.keys[retro::RETROK_LSHIFT as usize] = event.modifiers.shift;
+    input.keys[retro::RETROK_LALT as usize] = event.modifiers.alt;
+    if event.pressed {
+        deck.forwarded_keys.insert(event.key);
+    } else {
+        deck.forwarded_keys.remove(&event.key);
+    }
+}
+
+fn forward_retro_keys(
+    input: &mut crate::pc98::Pc98InputState,
+    deck: &mut SteamDeckState,
+    frame: &InputFrame,
+    numpad: bool,
+) {
+    use crate::pc98::input as retro;
+    for event in frame.events.iter().filter_map(KeyForwardEvent::from_event) {
+        if should_forward_key(&frame.ptr, &deck.forwarded_keys, &event) {
+            apply_single_retro_key(input, deck, numpad, &event);
         }
+    }
+    if deck.forwarded_keys.is_empty() {
+        for key in [
+            retro::RETROK_LCTRL,
+            retro::RETROK_LSHIFT,
+            retro::RETROK_LALT,
+        ] {
+            input.keys[key as usize] = false;
+        }
+    }
+}
+
+fn forward_retro_mouse(
+    input: &mut crate::pc98::Pc98InputState,
+    ctx: &egui::Context,
+    mouse_enabled: bool,
+    sensitivity: f32,
+) {
+    if mouse_enabled {
+        let delta = ctx.input(|i| i.pointer.motion().unwrap_or(i.pointer.delta()))
+            * sensitivity.clamp(0.05, 5.0);
+        input.mouse_dx = input.mouse_dx.saturating_add(delta.x as i32);
+        input.mouse_dy = input.mouse_dy.saturating_add(delta.y as i32);
+    }
+    input.mouse_left = mouse_enabled && ctx.input(|i| i.pointer.primary_down());
+    input.mouse_right = mouse_enabled && ctx.input(|i| i.pointer.secondary_down());
+    input.mouse_middle =
+        mouse_enabled && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+}
+
+fn forward_to_retro_pc(state: &mut AppState, ctx: &egui::Context, frame: &InputFrame) {
+    let deck = state.steam_deck.as_mut().unwrap();
+    let (buttons, axes) = ensure_gamepad_snapshot(deck, frame.ptr.focused);
+    let (shared, cfg) = if state.pc88.is_active {
+        (
+            &state.pc88.input_state,
+            RetroInputConfig {
+                numpad_arrow_keys: state.pc88.config.numpad_arrow_keys,
+                mouse_sensitivity: state.pc88.config.mouse_sensitivity,
+            },
+        )
+    } else {
+        (
+            &state.pc98.input_state,
+            RetroInputConfig {
+                numpad_arrow_keys: state.pc98.config.numpad_arrow_keys,
+                mouse_sensitivity: state.pc98.config.mouse_sensitivity,
+            },
+        )
+    };
+    let Ok(mut input) = shared.lock() else {
+        return;
+    };
+    if !frame.ptr.focused {
+        input.release_all();
+        deck.forwarded_keys.clear();
+    }
+    input.joypad_buttons = buttons;
+    input.analog_axes = axes;
+    forward_retro_keys(&mut input, deck, frame, cfg.numpad_arrow_keys);
+    forward_retro_mouse(
+        &mut input,
+        ctx,
+        frame.ptr.mouse_enabled,
+        cfg.mouse_sensitivity,
+    );
+}
+
+fn consume_non_typing_events(ctx: &egui::Context, ptr: &PointerContext) {
+    // Keep editable fields usable. Otherwise mapped game controls cannot move widget focus.
+    if ptr.typing {
+        return;
+    }
+    let whiteboard_open = ptr.whiteboard_open;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| match event {
+            egui::Event::Key { key, modifiers, .. } => {
+                whiteboard_open && modifiers.ctrl && matches!(key, egui::Key::Z | egui::Key::Y)
+            }
+            egui::Event::Text(_) => false,
+            _ => true,
+        });
+    });
+}
+
+/// The Deck's gamepad remains owned by Steam/the game. This path forwards only
+/// keyboard mappings and the hooked mouse, without stealing game buttons for UI.
+pub fn forward_inputs(state: &mut AppState, ctx: &egui::Context, video: egui::Rect) {
+    let events = ctx.input(|i| i.events.clone());
+    let ptr = compute_pointer_context(state, ctx, video);
+    let frame = InputFrame { events, ptr };
+    if let Some(hook) = &mut state.gamescope_hook {
+        let deck = state.steam_deck.as_mut().unwrap();
+        forward_to_gamescope(hook, deck, ctx, &frame);
+    } else {
+        forward_to_retro_pc(state, ctx, &frame);
     }
     if !ctx.input(|i| i.pointer.any_down()) {
-        deck.ui_touch = false;
+        state.steam_deck.as_mut().unwrap().ui_touch = false;
     }
-    // Keep editable fields usable. Otherwise mapped game controls cannot move widget focus.
-    if !typing {
-        ctx.input_mut(|input| {
-            input.events.retain(|event| match event {
-                egui::Event::Key { key, modifiers, .. } => {
-                    state.whiteboard.open
-                        && modifiers.ctrl
-                        && matches!(key, egui::Key::Z | egui::Key::Y)
-                }
-                egui::Event::Text(_) => false,
-                _ => true,
-            })
-        });
-    }
+    consume_non_typing_events(ctx, &frame.ptr);
 }

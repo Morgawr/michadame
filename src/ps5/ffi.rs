@@ -263,11 +263,27 @@ pub fn c_char_buf_to_string(buf: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Converts a nullable NUL-terminated C string pointer into an owned Rust `String`.
+///
+/// # Safety
+///
+/// `ptr` must either be null or point to a valid NUL-terminated C string that remains
+/// valid and unmodified for the duration of this call.
 pub unsafe fn c_ptr_to_string(ptr: *const c_char) -> String {
     if ptr.is_null() {
         String::new()
     } else {
         CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(feature = "ps5-remote-play")]
+fn ffi_error_message(err_buf: &[c_char], fallback: String) -> anyhow::Error {
+    let msg = c_char_buf_to_string(err_buf);
+    if msg.is_empty() {
+        anyhow!(fallback)
+    } else {
+        anyhow!(msg)
     }
 }
 
@@ -313,11 +329,10 @@ pub fn generate_client_duid() -> Result<String> {
         use rand::RngCore;
         let mut random = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut random);
-        let mut out = String::from("0000000700410080");
-        for b in random {
-            out.push_str(&format!("{b:02x}"));
-        }
-        Ok(out)
+        Ok(format!(
+            "0000000700410080{}",
+            super::psn::hex_encode(&random)
+        ))
     }
 }
 
@@ -334,41 +349,47 @@ pub struct DiscoveredHostInfo {
     pub running_app_name: String,
 }
 
+#[cfg(feature = "ps5-remote-play")]
+fn discovered_host_from_raw(h: &RawDiscoveredHost) -> DiscoveredHostInfo {
+    let state = match h.state {
+        1 => super::Ps5HostPowerState::Ready,
+        2 => super::Ps5HostPowerState::Standby,
+        _ => super::Ps5HostPowerState::Unknown,
+    };
+    DiscoveredHostInfo {
+        state,
+        host_request_port: h.host_request_port,
+        host_addr: c_char_buf_to_string(&h.host_addr),
+        host_name: c_char_buf_to_string(&h.host_name),
+        host_id: c_char_buf_to_string(&h.host_id),
+        host_type: c_char_buf_to_string(&h.host_type),
+        system_version: c_char_buf_to_string(&h.system_version),
+        running_app_titleid: c_char_buf_to_string(&h.running_app_titleid),
+        running_app_name: c_char_buf_to_string(&h.running_app_name),
+    }
+}
+
+#[cfg(feature = "ps5-remote-play")]
+unsafe extern "C" fn collect_discovered_host(host: *const RawDiscoveredHost, user: *mut c_void) {
+    if host.is_null() || user.is_null() {
+        return;
+    }
+    let h = &*host;
+    if !h.is_ps5 {
+        return;
+    }
+    let list = &mut *(user as *mut Vec<DiscoveredHostInfo>);
+    list.push(discovered_host_from_raw(h));
+}
+
 pub fn discover_local_ps5s(timeout_ms: u32) -> Result<Vec<DiscoveredHostInfo>> {
     #[cfg(feature = "ps5-remote-play")]
     {
-        unsafe extern "C" fn collect(host: *const RawDiscoveredHost, user: *mut c_void) {
-            if host.is_null() || user.is_null() {
-                return;
-            }
-            let h = &*host;
-            if !h.is_ps5 {
-                return;
-            }
-            let list = &mut *(user as *mut Vec<DiscoveredHostInfo>);
-            let state = match h.state {
-                1 => super::Ps5HostPowerState::Ready,
-                2 => super::Ps5HostPowerState::Standby,
-                _ => super::Ps5HostPowerState::Unknown,
-            };
-            list.push(DiscoveredHostInfo {
-                state,
-                host_request_port: h.host_request_port,
-                host_addr: c_char_buf_to_string(&h.host_addr),
-                host_name: c_char_buf_to_string(&h.host_name),
-                host_id: c_char_buf_to_string(&h.host_id),
-                host_type: c_char_buf_to_string(&h.host_type),
-                system_version: c_char_buf_to_string(&h.system_version),
-                running_app_titleid: c_char_buf_to_string(&h.running_app_titleid),
-                running_app_name: c_char_buf_to_string(&h.running_app_name),
-            });
-        }
-
         let mut results: Vec<DiscoveredHostInfo> = Vec::new();
         let rc = unsafe {
             michadame_ps5_discover_once(
                 timeout_ms,
-                Some(collect),
+                Some(collect_discovered_host),
                 (&mut results as *mut Vec<DiscoveredHostInfo>).cast::<c_void>(),
             )
         };
@@ -411,44 +432,43 @@ pub struct PsnRemoteDeviceInfo {
     pub remoteplay_enabled: bool,
 }
 
+#[cfg(feature = "ps5-remote-play")]
+unsafe extern "C" fn collect_psn_device(dev: *const RawPsnDevice, user: *mut c_void) {
+    if dev.is_null() || user.is_null() {
+        return;
+    }
+    let d = &*dev;
+    if !d.is_ps5 {
+        return;
+    }
+    let list = &mut *(user as *mut Vec<PsnRemoteDeviceInfo>);
+    list.push(PsnRemoteDeviceInfo {
+        device_name: c_char_buf_to_string(&d.device_name),
+        device_uid_hex: c_char_buf_to_string(&d.device_uid_hex),
+        remoteplay_enabled: d.remoteplay_enabled,
+    });
+}
+
 pub fn list_psn_ps5_devices(oauth_token: &str) -> Result<Vec<PsnRemoteDeviceInfo>> {
     #[cfg(feature = "ps5-remote-play")]
     {
-        unsafe extern "C" fn collect(dev: *const RawPsnDevice, user: *mut c_void) {
-            if dev.is_null() || user.is_null() {
-                return;
-            }
-            let d = &*dev;
-            if !d.is_ps5 {
-                return;
-            }
-            let list = &mut *(user as *mut Vec<PsnRemoteDeviceInfo>);
-            list.push(PsnRemoteDeviceInfo {
-                device_name: c_char_buf_to_string(&d.device_name),
-                device_uid_hex: c_char_buf_to_string(&d.device_uid_hex),
-                remoteplay_enabled: d.remoteplay_enabled,
-            });
-        }
-
         let c_tok = CString::new(oauth_token).map_err(|_| anyhow!("Invalid PSN OAuth token"))?;
         let mut results: Vec<PsnRemoteDeviceInfo> = Vec::new();
         let mut err_buf = [0 as c_char; 256];
         let rc = unsafe {
             michadame_ps5_psn_list_devices(
                 c_tok.as_ptr(),
-                Some(collect),
+                Some(collect_psn_device),
                 (&mut results as *mut Vec<PsnRemoteDeviceInfo>).cast::<c_void>(),
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
         };
         if rc != 0 {
-            let msg = c_char_buf_to_string(&err_buf);
-            return Err(anyhow!(if msg.is_empty() {
-                format!("PSN device list failed (code {rc})")
-            } else {
-                msg
-            }));
+            return Err(ffi_error_message(
+                &err_buf,
+                format!("PSN device list failed (code {rc})"),
+            ));
         }
         Ok(results)
     }
@@ -482,43 +502,45 @@ impl From<&RawRegistResult> for RegisteredConsoleData {
     }
 }
 
-pub fn register_local_ps5(
-    host: &str,
-    broadcast: bool,
-    psn_account_id: &[u8; 8],
-    pin: u32,
-    console_pin: u32,
-) -> Result<RegisteredConsoleData> {
+#[derive(Clone, Debug)]
+pub struct LocalRegistrationRequest {
+    pub host: String,
+    pub broadcast: bool,
+    pub psn_account_id: [u8; 8],
+    pub regist_pin: u32,
+    pub console_pin: u32,
+}
+
+pub fn register_local_ps5(req: &LocalRegistrationRequest) -> Result<RegisteredConsoleData> {
     #[cfg(feature = "ps5-remote-play")]
     {
-        let c_host = CString::new(host).map_err(|_| anyhow!("Invalid PS5 host string"))?;
+        let c_host =
+            CString::new(req.host.as_str()).map_err(|_| anyhow!("Invalid PS5 host string"))?;
         let mut raw = RawRegistResult::default();
         let mut err_buf = [0 as c_char; 256];
         let rc = unsafe {
             michadame_ps5_register_local(
                 c_host.as_ptr(),
-                broadcast,
-                psn_account_id.as_ptr(),
-                pin,
-                console_pin,
+                req.broadcast,
+                req.psn_account_id.as_ptr(),
+                req.regist_pin,
+                req.console_pin,
                 &mut raw,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
         };
         if rc != 0 {
-            let msg = c_char_buf_to_string(&err_buf);
-            return Err(anyhow!(if msg.is_empty() {
-                format!("PS5 registration failed (code {rc})")
-            } else {
-                msg
-            }));
+            return Err(ffi_error_message(
+                &err_buf,
+                format!("PS5 registration failed (code {rc})"),
+            ));
         }
         Ok(RegisteredConsoleData::from(&raw))
     }
     #[cfg(not(feature = "ps5-remote-play"))]
     {
-        let _ = (host, broadcast, psn_account_id, pin, console_pin);
+        let _ = req;
         Err(anyhow!("PS5 Remote Play was disabled at compile time."))
     }
 }

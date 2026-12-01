@@ -207,48 +207,59 @@ fn save_manifest_atomic(base_dir: &Path, manifest: &VcManifest) -> Result<(), St
     })
 }
 
-pub fn query_vc_install_status(base_dir: &Path) -> VcInstallStatus {
-    if let Ok(guard) = install_cache().lock() {
-        if let Some((cached_dir, checked_at, status)) = &*guard {
-            if cached_dir == base_dir && checked_at.elapsed() < INSTALL_CACHE_TTL {
-                return *status;
-            }
-        }
+fn cached_install_status(base_dir: &Path) -> Option<VcInstallStatus> {
+    let guard = install_cache().lock().ok()?;
+    let (cached_dir, checked_at, status) = guard.as_ref()?;
+    if cached_dir == base_dir && checked_at.elapsed() < INSTALL_CACHE_TTL {
+        Some(*status)
+    } else {
+        None
     }
+}
 
-    let manifest = load_manifest(base_dir);
+fn is_runtime_ready(base_dir: &Path, manifest: &VcManifest) -> bool {
     let rt_file = runtime_dylib_path(base_dir);
-    let runtime_ready = rt_file.is_file()
+    rt_file.is_file()
         && std::fs::metadata(&rt_file).is_ok_and(|m| m.len() > 5_000_000)
         && (manifest.runtime_wheel_sha256.is_empty()
-            || manifest.runtime_wheel_sha256 == ORT_WEBGPU_WHEEL_SHA256);
+            || manifest.runtime_wheel_sha256 == ORT_WEBGPU_WHEEL_SHA256)
+}
 
+fn are_base_models_ready(base_dir: &Path, manifest: &VcManifest) -> bool {
     let cv_file = contentvec_model_path(base_dir);
     let rm_file = rmvpe_model_path(base_dir);
-    let base_models_ready = cv_file.is_file()
+    cv_file.is_file()
         && rm_file.is_file()
         && std::fs::metadata(&cv_file).is_ok_and(|m| m.len() > 100_000_000)
         && std::fs::metadata(&rm_file).is_ok_and(|m| m.len() > 100_000_000)
         && (manifest.contentvec_sha256.is_empty()
             || manifest.contentvec_sha256 == CONTENTVEC_SHA256)
-        && (manifest.rmvpe_sha256.is_empty() || manifest.rmvpe_sha256 == RMVPE_SHA256);
+        && (manifest.rmvpe_sha256.is_empty() || manifest.rmvpe_sha256 == RMVPE_SHA256)
+}
 
-    let mut voices_ready = [false; 5];
-    for (idx, &id) in VoiceModelId::ALL.iter().enumerate() {
+fn query_voices_ready(base_dir: &Path, manifest: &VcManifest) -> [bool; 5] {
+    std::array::from_fn(|idx| {
+        let id = VoiceModelId::ALL[idx];
         let spec = builtin_voice_spec(id);
-        let p = builtin_voice_model_path(base_dir, id);
+        let path = builtin_voice_model_path(base_dir, id);
         let sha_ok = manifest
             .voices
             .get(id.filename())
             .is_none_or(|recorded| recorded == spec.sha256);
-        voices_ready[idx] =
-            p.is_file() && std::fs::metadata(&p).is_ok_and(|m| m.len() > 10_000_000) && sha_ok;
+        path.is_file() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 10_000_000) && sha_ok
+    })
+}
+
+pub fn query_vc_install_status(base_dir: &Path) -> VcInstallStatus {
+    if let Some(status) = cached_install_status(base_dir) {
+        return status;
     }
 
+    let manifest = load_manifest(base_dir);
     let status = VcInstallStatus {
-        runtime_ready,
-        base_models_ready,
-        voices_ready,
+        runtime_ready: is_runtime_ready(base_dir, &manifest),
+        base_models_ready: are_base_models_ready(base_dir, &manifest),
+        voices_ready: query_voices_ready(base_dir, &manifest),
     };
 
     if let Ok(mut guard) = install_cache().lock() {
@@ -327,11 +338,10 @@ impl Sha256Hasher {
             }
         }
 
-        let mut chunks = data.chunks_exact(64);
-        for block in &mut chunks {
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
             self.compress_block(block);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();
@@ -362,29 +372,17 @@ impl Sha256Hasher {
         out
     }
 
-    fn compress_block(&mut self, chunk: &[u8]) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
+    fn compress_block(&mut self, chunk: &[u8; 64]) {
+        let w = expand_message_schedule(chunk);
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (&k, &word) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k)
+                .wrapping_add(word);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -398,16 +396,27 @@ impl Sha256Hasher {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
     }
+}
+
+fn expand_message_schedule(chunk: &[u8; 64]) -> [u32; 64] {
+    let mut w = [0u32; 64];
+    let (words, _) = chunk.as_chunks::<4>();
+    for (slot, word) in w.iter_mut().zip(words.iter()) {
+        *slot = u32::from_be_bytes(*word);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    w
 }
 
 #[cfg(test)]
@@ -417,109 +426,240 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     h.finalize_hex()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_verified_file<F>(
-    agent: &ureq::Agent,
-    url: &str,
-    expected_sha256: &str,
+#[derive(Clone, Copy, Debug)]
+struct ProgressRange {
+    base: f32,
+    span: f32,
+}
+
+impl ProgressRange {
+    fn at(self, frac: f32) -> f32 {
+        self.base + self.span * frac.clamp(0.0, 1.0)
+    }
+
+    fn sub(self, rel: ProgressRange) -> Self {
+        Self {
+            base: self.base + self.span * rel.base,
+            span: self.span * rel.span,
+        }
+    }
+}
+
+struct VerifiedDownloadSpec {
+    url: &'static str,
+    expected_sha256: &'static str,
     fallback_size: u64,
-    dest_path: &Path,
-    label: &str,
-    progress_base: f32,
-    progress_span: f32,
-    progress_cb: &mut F,
-) -> Result<(), String>
-where
-    F: FnMut(String, f32),
-{
-    let parent = dest_path
-        .parent()
-        .ok_or_else(|| "Invalid destination path".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    dest_path: PathBuf,
+    label: String,
+    progress: ProgressRange,
+}
 
-    progress_cb(format!("Connecting for {label}..."), progress_base);
+struct DownloadTransfer {
+    total_bytes: u64,
+    tmp_path: PathBuf,
+}
 
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("Failed to download {label}: {e}"))?;
-
-    let total_bytes = resp
-        .header("Content-Length")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(fallback_size);
-
+fn staging_download_path(parent: &Path, label: &str) -> PathBuf {
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let safe_tag: String = label
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    let tmp_path = parent.join(format!(
+    parent.join(format!(
         ".vc_dl_{}_{}_{}.tmp",
         safe_tag,
         std::process::id(),
         seq
-    ));
+    ))
+}
 
-    let dl_res = (|| -> Result<String, String> {
-        let mut file = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temp file for {label}: {e}"))?;
-        let mut reader = resp.into_reader();
-        let mut hasher = Sha256Hasher::new();
-        let mut buf = [0u8; 65_536];
-        let mut downloaded: u64 = 0;
-        let mut last_report: u64 = 0;
+struct DownloadProgressTracker {
+    downloaded: u64,
+    last_report: u64,
+    total: u64,
+}
 
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("Network read error while downloading {label}: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("Disk write error for {label}: {e}"))?;
-            hasher.update(&buf[..n]);
-            downloaded += n as u64;
-
-            if downloaded.saturating_sub(last_report) >= 256 * 1024 || downloaded >= total_bytes {
-                last_report = downloaded;
-                let frac = (downloaded as f32 / total_bytes.max(1) as f32).clamp(0.0, 1.0);
-                progress_cb(
-                    format!(
-                        "Downloading {label}... {:.1} / {:.1} MB",
-                        downloaded as f32 / (1024.0 * 1024.0),
-                        total_bytes as f32 / (1024.0 * 1024.0)
-                    ),
-                    progress_base + progress_span * frac,
-                );
-            }
+impl DownloadProgressTracker {
+    fn new(total: u64) -> Self {
+        Self {
+            downloaded: 0,
+            last_report: 0,
+            total,
         }
-        file.flush()
-            .map_err(|e| format!("Failed to flush {label} to disk: {e}"))?;
-        Ok(hasher.finalize_hex())
-    })();
+    }
 
-    let actual_sha = match dl_res {
+    fn advance<F>(&mut self, delta: u64, spec: &VerifiedDownloadSpec, progress_cb: &mut F)
+    where
+        F: FnMut(String, f32),
+    {
+        self.downloaded += delta;
+        if self.downloaded.saturating_sub(self.last_report) < 256 * 1024
+            && self.downloaded < self.total
+        {
+            return;
+        }
+        self.last_report = self.downloaded;
+        let frac = self.downloaded as f32 / self.total.max(1) as f32;
+        progress_cb(
+            format!(
+                "Downloading {}... {:.1} / {:.1} MB",
+                spec.label,
+                self.downloaded as f32 / (1024.0 * 1024.0),
+                self.total as f32 / (1024.0 * 1024.0)
+            ),
+            spec.progress.at(frac),
+        );
+    }
+}
+
+fn download_and_hash_to_file<R, F>(
+    mut reader: R,
+    spec: &VerifiedDownloadSpec,
+    transfer: &DownloadTransfer,
+    progress_cb: &mut F,
+) -> Result<String, String>
+where
+    R: Read,
+    F: FnMut(String, f32),
+{
+    let mut file = std::fs::File::create(&transfer.tmp_path)
+        .map_err(|e| format!("Failed to create temp file for {}: {e}", spec.label))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 65_536];
+    let mut tracker = DownloadProgressTracker::new(transfer.total_bytes);
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Network read error while downloading {}: {e}", spec.label))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Disk write error for {}: {e}", spec.label))?;
+        hasher.update(&buf[..n]);
+        tracker.advance(n as u64, spec, progress_cb);
+    }
+
+    file.flush()
+        .map_err(|e| format!("Failed to flush {} to disk: {e}", spec.label))?;
+    Ok(hasher.finalize_hex())
+}
+
+fn verify_and_finalize_download(
+    tmp_path: &Path,
+    spec: &VerifiedDownloadSpec,
+    actual_sha: &str,
+) -> Result<(), String> {
+    if actual_sha != spec.expected_sha256 {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(format!(
+            "SHA-256 verification failed for {}: expected {}, got {actual_sha}",
+            spec.label, spec.expected_sha256
+        ));
+    }
+    std::fs::rename(tmp_path, &spec.dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp_path);
+        format!("Failed to finalize {} on disk: {e}", spec.label)
+    })
+}
+
+fn open_download_transfer(
+    agent: &ureq::Agent,
+    spec: &VerifiedDownloadSpec,
+    parent: &Path,
+) -> Result<(Box<dyn Read + Send + Sync>, DownloadTransfer), String> {
+    let resp = agent
+        .get(spec.url)
+        .call()
+        .map_err(|e| format!("Failed to download {}: {e}", spec.label))?;
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(spec.fallback_size);
+    let transfer = DownloadTransfer {
+        total_bytes,
+        tmp_path: staging_download_path(parent, &spec.label),
+    };
+    Ok((resp.into_reader(), transfer))
+}
+
+fn stream_verified_file<F>(
+    agent: &ureq::Agent,
+    spec: &VerifiedDownloadSpec,
+    progress_cb: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(String, f32),
+{
+    let parent = spec
+        .dest_path
+        .parent()
+        .ok_or_else(|| "Invalid destination path".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+
+    progress_cb(
+        format!("Connecting for {}...", spec.label),
+        spec.progress.base,
+    );
+    let (reader, transfer) = open_download_transfer(agent, spec, parent)?;
+    let actual_sha = match download_and_hash_to_file(reader, spec, &transfer, progress_cb) {
         Ok(sha) => sha,
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(&transfer.tmp_path);
             return Err(e);
         }
     };
+    verify_and_finalize_download(&transfer.tmp_path, spec, &actual_sha)
+}
 
-    if actual_sha != expected_sha256 {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "SHA-256 verification failed for {label}: expected {expected_sha256}, got {actual_sha}"
-        ));
+fn match_ort_wheel_entry(name: &str) -> Option<&'static str> {
+    if name.ends_with(ORT_LIB_SONAME) {
+        Some(ORT_LIB_SONAME)
+    } else if name.ends_with(ORT_SHARED_PROVIDER_NAME) {
+        Some(ORT_SHARED_PROVIDER_NAME)
+    } else {
+        None
     }
+}
 
-    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("Failed to finalize {label} on disk: {e}")
+fn extract_zip_entry_atomic<R: Read>(
+    entry: &mut R,
+    rt_dir: &Path,
+    fname: &str,
+) -> Result<(), String> {
+    let dest = rt_dir.join(fname);
+    let tmp = rt_dir.join(format!(".{fname}.{}.tmp", std::process::id()));
+    let mut out =
+        std::fs::File::create(&tmp).map_err(|e| format!("Failed to stage {fname}: {e}"))?;
+    std::io::copy(entry, &mut out).map_err(|e| format!("Failed to extract {fname}: {e}"))?;
+    out.flush()
+        .map_err(|e| format!("Failed to flush {fname}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Failed to install {fname}: {e}")
     })
+}
+
+fn ensure_ort_soname_link(rt_dir: &Path) {
+    let link_path = rt_dir.join(ORT_LIB_LINKNAME);
+    let _ = std::fs::remove_file(&link_path);
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(ORT_LIB_SONAME, &link_path).is_err() {
+            let _ = std::fs::copy(rt_dir.join(ORT_LIB_SONAME), &link_path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::copy(rt_dir.join(ORT_LIB_SONAME), &link_path);
+    }
 }
 
 /// Extracts `libonnxruntime.so.1.27.0` and `libonnxruntime_providers_shared.so` from a verified
@@ -538,35 +678,13 @@ pub fn extract_ort_runtime_wheel(wheel_path: &Path, rt_dir: &Path) -> Result<(),
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| format!("ZIP entry error: {e}"))?;
-        let name = entry.name().to_string();
-        let target_filename = if name.ends_with(ORT_LIB_SONAME) {
-            found_main_so = true;
-            Some(ORT_LIB_SONAME)
-        } else if name.ends_with(ORT_SHARED_PROVIDER_NAME) {
-            Some(ORT_SHARED_PROVIDER_NAME)
-        } else {
-            None
+        let Some(fname) = match_ort_wheel_entry(entry.name()) else {
+            continue;
         };
-
-        if let Some(fname) = target_filename {
-            let dest = rt_dir.join(fname);
-            let tmp = rt_dir.join(format!(".{fname}.{}.tmp", std::process::id()));
-            let mut out =
-                std::fs::File::create(&tmp).map_err(|e| format!("Failed to stage {fname}: {e}"))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("Failed to extract {fname}: {e}"))?;
-            out.flush()
-                .map_err(|e| format!("Failed to flush {fname}: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-            }
-            std::fs::rename(&tmp, &dest).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("Failed to install {fname}: {e}")
-            })?;
+        if fname == ORT_LIB_SONAME {
+            found_main_so = true;
         }
+        extract_zip_entry_atomic(&mut entry, rt_dir, fname)?;
     }
 
     if !found_main_so {
@@ -575,20 +693,7 @@ pub fn extract_ort_runtime_wheel(wheel_path: &Path, rt_dir: &Path) -> Result<(),
         ));
     }
 
-    // Ensure `libonnxruntime.so` symlink (or copy fallback) points to `libonnxruntime.so.1.27.0`
-    let link_path = rt_dir.join(ORT_LIB_LINKNAME);
-    let _ = std::fs::remove_file(&link_path);
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::symlink(ORT_LIB_SONAME, &link_path).is_err() {
-            let _ = std::fs::copy(rt_dir.join(ORT_LIB_SONAME), &link_path);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::copy(rt_dir.join(ORT_LIB_SONAME), &link_path);
-    }
-
+    ensure_ort_soname_link(rt_dir);
     Ok(())
 }
 
@@ -607,15 +712,96 @@ pub fn download_and_install_base_engine<F>(
 where
     F: FnMut(String, f32),
 {
-    download_base_engine_inner(base_dir, 0.0, 1.0, &mut progress_cb)?;
+    download_base_engine_inner(
+        base_dir,
+        ProgressRange {
+            base: 0.0,
+            span: 1.0,
+        },
+        &mut progress_cb,
+    )?;
     invalidate_vc_install_cache();
     Ok(())
 }
 
+fn install_ort_runtime<F>(
+    agent: &ureq::Agent,
+    base_dir: &Path,
+    range: ProgressRange,
+    progress_cb: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(String, f32),
+{
+    let wheel_tmp = runtime_dir(base_dir).join(format!(".ort_wheel_{}.whl", std::process::id()));
+    let spec = VerifiedDownloadSpec {
+        url: ORT_WEBGPU_WHEEL_URL,
+        expected_sha256: ORT_WEBGPU_WHEEL_SHA256,
+        fallback_size: ORT_WEBGPU_WHEEL_BYTES,
+        dest_path: wheel_tmp.clone(),
+        label: "ONNX Runtime (Vulkan GPU + CPU)".to_string(),
+        progress: range.sub(ProgressRange {
+            base: 0.0,
+            span: 0.06,
+        }),
+    };
+    stream_verified_file(agent, &spec, progress_cb)?;
+    progress_cb(
+        "Extracting ONNX Runtime GPU libraries...".to_string(),
+        range.at(0.07),
+    );
+    let extract_res = extract_ort_runtime_wheel(&wheel_tmp, &runtime_dir(base_dir));
+    let _ = std::fs::remove_file(&wheel_tmp);
+    extract_res
+}
+
+fn install_base_model_if_missing<F>(
+    agent: &ureq::Agent,
+    spec: &VerifiedDownloadSpec,
+    progress_cb: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(String, f32),
+{
+    let installed = spec.dest_path.is_file()
+        && std::fs::metadata(&spec.dest_path).is_ok_and(|m| m.len() == spec.fallback_size);
+    if !installed {
+        stream_verified_file(agent, spec, progress_cb)?;
+    }
+    Ok(())
+}
+
+fn contentvec_download_spec(base_dir: &Path, range: ProgressRange) -> VerifiedDownloadSpec {
+    VerifiedDownloadSpec {
+        url: CONTENTVEC_URL,
+        expected_sha256: CONTENTVEC_SHA256,
+        fallback_size: CONTENTVEC_EXPECTED_BYTES,
+        dest_path: contentvec_model_path(base_dir),
+        label: "ContentVec 768d Encoder".to_string(),
+        progress: range.sub(ProgressRange {
+            base: 0.08,
+            span: 0.46,
+        }),
+    }
+}
+
+fn rmvpe_download_spec(base_dir: &Path, range: ProgressRange) -> VerifiedDownloadSpec {
+    VerifiedDownloadSpec {
+        url: RMVPE_URL,
+        expected_sha256: RMVPE_SHA256,
+        fallback_size: RMVPE_EXPECTED_BYTES,
+        dest_path: rmvpe_model_path(base_dir),
+        label: "RMVPE Neural Pitch Tracker".to_string(),
+        progress: range.sub(ProgressRange {
+            base: 0.54,
+            span: 0.45,
+        }),
+    }
+}
+
 fn download_base_engine_inner<F>(
     base_dir: &Path,
-    base_prog: f32,
-    span_prog: f32,
+    range: ProgressRange,
     progress_cb: &mut F,
 ) -> Result<(), String>
 where
@@ -629,71 +815,53 @@ where
     manifest.version = VC_MANIFEST_VERSION.to_string();
 
     if !status.runtime_ready {
-        let wheel_tmp =
-            runtime_dir(base_dir).join(format!(".ort_wheel_{}.whl", std::process::id()));
-        stream_verified_file(
-            &agent,
-            ORT_WEBGPU_WHEEL_URL,
-            ORT_WEBGPU_WHEEL_SHA256,
-            ORT_WEBGPU_WHEEL_BYTES,
-            &wheel_tmp,
-            "ONNX Runtime (Vulkan GPU + CPU)",
-            base_prog,
-            span_prog * 0.06,
-            progress_cb,
-        )?;
-        progress_cb(
-            "Extracting ONNX Runtime GPU libraries...".to_string(),
-            base_prog + span_prog * 0.07,
-        );
-        let extract_res = extract_ort_runtime_wheel(&wheel_tmp, &runtime_dir(base_dir));
-        let _ = std::fs::remove_file(&wheel_tmp);
-        extract_res?;
+        install_ort_runtime(&agent, base_dir, range, progress_cb)?;
         manifest.runtime_wheel_sha256 = ORT_WEBGPU_WHEEL_SHA256.to_string();
         save_manifest_atomic(base_dir, &manifest)?;
     } else if manifest.runtime_wheel_sha256.is_empty() {
         manifest.runtime_wheel_sha256 = ORT_WEBGPU_WHEEL_SHA256.to_string();
     }
 
-    let cv_path = contentvec_model_path(base_dir);
-    let cv_installed = cv_path.is_file()
-        && std::fs::metadata(&cv_path).is_ok_and(|m| m.len() == CONTENTVEC_EXPECTED_BYTES);
-    if !cv_installed {
-        stream_verified_file(
-            &agent,
-            CONTENTVEC_URL,
-            CONTENTVEC_SHA256,
-            CONTENTVEC_EXPECTED_BYTES,
-            &cv_path,
-            "ContentVec 768d Encoder",
-            base_prog + span_prog * 0.08,
-            span_prog * 0.46,
-            progress_cb,
-        )?;
-    }
+    let cv_spec = contentvec_download_spec(base_dir, range);
+    install_base_model_if_missing(&agent, &cv_spec, progress_cb)?;
     manifest.contentvec_sha256 = CONTENTVEC_SHA256.to_string();
     save_manifest_atomic(base_dir, &manifest)?;
 
-    let rm_path = rmvpe_model_path(base_dir);
-    let rm_installed = rm_path.is_file()
-        && std::fs::metadata(&rm_path).is_ok_and(|m| m.len() == RMVPE_EXPECTED_BYTES);
-    if !rm_installed {
-        stream_verified_file(
-            &agent,
-            RMVPE_URL,
-            RMVPE_SHA256,
-            RMVPE_EXPECTED_BYTES,
-            &rm_path,
-            "RMVPE Neural Pitch Tracker",
-            base_prog + span_prog * 0.54,
-            span_prog * 0.45,
-            progress_cb,
-        )?;
-    }
+    let rm_spec = rmvpe_download_spec(base_dir, range);
+    install_base_model_if_missing(&agent, &rm_spec, progress_cb)?;
     manifest.rmvpe_sha256 = RMVPE_SHA256.to_string();
-    save_manifest_atomic(base_dir, &manifest)?;
+    save_manifest_atomic(base_dir, &manifest)
+}
 
-    Ok(())
+fn record_installed_voice(
+    base_dir: &Path,
+    model_id: VoiceModelId,
+    sha256: &str,
+) -> Result<(), String> {
+    let mut manifest = load_manifest(base_dir);
+    if manifest.version.is_empty() {
+        manifest.version = VC_MANIFEST_VERSION.to_string();
+    }
+    manifest
+        .voices
+        .insert(model_id.filename().to_string(), sha256.to_string());
+    save_manifest_atomic(base_dir, &manifest)
+}
+
+fn voice_model_download_spec(
+    base_dir: &Path,
+    model_id: VoiceModelId,
+    progress: ProgressRange,
+) -> VerifiedDownloadSpec {
+    let asset = builtin_voice_spec(model_id);
+    VerifiedDownloadSpec {
+        url: asset.url,
+        expected_sha256: asset.sha256,
+        fallback_size: asset.expected_bytes,
+        dest_path: builtin_voice_model_path(base_dir, model_id),
+        label: model_id.short_label().to_string(),
+        progress,
+    }
 }
 
 /// Downloads a built-in voice model (and automatically installs the base engine first if missing).
@@ -705,38 +873,27 @@ pub fn download_and_install_voice_model<F>(
 where
     F: FnMut(String, f32),
 {
-    let status = query_vc_install_status(base_dir);
-    let (voice_base, voice_span) = if !status.is_engine_ready() {
-        download_base_engine_inner(base_dir, 0.0, 0.84, &mut progress_cb)?;
-        (0.84, 0.15)
+    let voice_progress = if !query_vc_install_status(base_dir).is_engine_ready() {
+        let base_range = ProgressRange {
+            base: 0.0,
+            span: 0.84,
+        };
+        download_base_engine_inner(base_dir, base_range, &mut progress_cb)?;
+        ProgressRange {
+            base: 0.84,
+            span: 0.15,
+        }
     } else {
-        (0.02, 0.96)
+        ProgressRange {
+            base: 0.02,
+            span: 0.96,
+        }
     };
 
     let agent = build_http_agent();
-    let spec = builtin_voice_spec(model_id);
-    let dest = builtin_voice_model_path(base_dir, model_id);
-
-    stream_verified_file(
-        &agent,
-        spec.url,
-        spec.sha256,
-        spec.expected_bytes,
-        &dest,
-        model_id.short_label(),
-        voice_base,
-        voice_span,
-        &mut progress_cb,
-    )?;
-
-    let mut manifest = load_manifest(base_dir);
-    if manifest.version.is_empty() {
-        manifest.version = VC_MANIFEST_VERSION.to_string();
-    }
-    manifest
-        .voices
-        .insert(model_id.filename().to_string(), spec.sha256.to_string());
-    save_manifest_atomic(base_dir, &manifest)?;
+    let spec = voice_model_download_spec(base_dir, model_id, voice_progress);
+    stream_verified_file(&agent, &spec, &mut progress_cb)?;
+    record_installed_voice(base_dir, model_id, spec.expected_sha256)?;
     invalidate_vc_install_cache();
     progress_cb(format!("{} ready!", model_id.short_label()), 1.0);
     Ok(())

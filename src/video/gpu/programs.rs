@@ -35,27 +35,32 @@ pub const FS_LINEARIZE: &str = include_str!("../shaders/fs_linearize.glsl");
 pub const FS_CRT_BEAM: &str = include_str!("../shaders/fs_crt_beam.glsl");
 pub const FS_CRT_BEAM_MASK: &str = include_str!("../shaders/fs_crt_beam_mask.glsl");
 
-pub unsafe fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> glow::Program {
-    let program = gl.create_program().expect("Cannot create program");
+/// Paired GLSL vertex and fragment shader sources for program compilation.
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderSourcePair {
+    pub vertex: &'static str,
+    pub fragment: &'static str,
+}
 
-    let shader_sources = [
-        (glow::VERTEX_SHADER, vs_src),
-        (glow::FRAGMENT_SHADER, fs_src),
+unsafe fn compile_shader(gl: &glow::Context, shader_type: u32, source: &str) -> glow::Shader {
+    let shader = gl.create_shader(shader_type).expect("Cannot create shader");
+    gl.shader_source(shader, source);
+    gl.compile_shader(shader);
+    if !gl.get_shader_compile_status(shader) {
+        panic!("{}", gl.get_shader_info_log(shader));
+    }
+    shader
+}
+
+pub unsafe fn compile_program(gl: &glow::Context, sources: ShaderSourcePair) -> glow::Program {
+    let program = gl.create_program().expect("Cannot create program");
+    let shaders = [
+        compile_shader(gl, glow::VERTEX_SHADER, sources.vertex),
+        compile_shader(gl, glow::FRAGMENT_SHADER, sources.fragment),
     ];
 
-    let mut shaders = Vec::with_capacity(shader_sources.len());
-
-    for (shader_type, shader_source) in shader_sources.iter() {
-        let shader = gl
-            .create_shader(*shader_type)
-            .expect("Cannot create shader");
-        gl.shader_source(shader, shader_source);
-        gl.compile_shader(shader);
-        if !gl.get_shader_compile_status(shader) {
-            panic!("{}", gl.get_shader_info_log(shader));
-        }
+    for shader in shaders {
         gl.attach_shader(program, shader);
-        shaders.push(shader);
     }
 
     gl.link_program(program);
@@ -69,4 +74,60 @@ pub unsafe fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) ->
     }
 
     program
+}
+
+/// Allocates a full-screen NDC quad VAO + VBO with interleaved `(pos.xy, uv.xy)` attributes.
+pub(crate) unsafe fn create_fullscreen_quad(
+    gl: &glow::Context,
+) -> (glow::VertexArray, glow::Buffer) {
+    let vao = gl
+        .create_vertex_array()
+        .expect("Cannot create vertex array");
+    let vbo = gl.create_buffer().expect("Cannot create vertex buffer");
+    let vertices: [f32; 16] = [
+        -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let stride = 4 * std::mem::size_of::<f32>() as i32;
+    let uv_offset = 2 * std::mem::size_of::<f32>() as i32;
+
+    gl.bind_vertex_array(Some(vao));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+    gl.buffer_data_u8_slice(
+        glow::ARRAY_BUFFER,
+        bytemuck::cast_slice(&vertices),
+        glow::STATIC_DRAW,
+    );
+    gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, uv_offset);
+    gl.enable_vertex_attrib_array(1);
+    gl.bind_buffer(glow::ARRAY_BUFFER, None);
+    gl.bind_vertex_array(None);
+    (vao, vbo)
+}
+
+/// Configures 2D texture min/mag filter and edge clamping on the currently bound `TEXTURE_2D`.
+pub(crate) unsafe fn configure_tex_2d_sampling(gl: &glow::Context, filter: u32) {
+    let filter_i32 = filter as i32;
+    let clamp = glow::CLAMP_TO_EDGE as i32;
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter_i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter_i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, clamp);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, clamp);
+}
+
+/// Attaches `tex` as `COLOR_ATTACHMENT0` of `fbo`.
+pub(crate) unsafe fn bind_fbo_color_texture(
+    gl: &glow::Context,
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+) {
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    gl.framebuffer_texture_2d(
+        glow::FRAMEBUFFER,
+        glow::COLOR_ATTACHMENT0,
+        glow::TEXTURE_2D,
+        Some(tex),
+        0,
+    );
 }

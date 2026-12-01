@@ -1,5 +1,7 @@
-use super::models::DictPopupState;
-use super::render::render_term_entry;
+use super::models::{DictPopupState, TermEntry};
+use super::render::{
+    render_term_entry, EntryAction, EntryRenderOptions, PlacedPopupChar, PopupTextHit,
+};
 use super::theme;
 use eframe::egui::{self, Stroke};
 
@@ -172,562 +174,855 @@ pub enum PopupAction {
     DeleteCustomName(i64),
 }
 
-/// Renders the word highlight and interactive popup window on top of the video feed.
-///
-/// `mine_status` returns the mining-bank state of an entry (shown as a `+` button).
-/// `is_mined` returns true if the entry is already in the mined word bank (marked with an icon).
-/// `can_clip` enables drawing the `++` button for Twitch clip creation when the stream is live.
-/// Returns the action clicked by the user, if any.
-pub fn draw_dict_popup(
-    ui: &mut egui::Ui,
-    popup_state: &mut Option<DictPopupState>,
-    video_rect: egui::Rect,
-    show_highlight: bool,
-    popup_under_crt: bool,
-    scale: f32,
-    mine_status: impl Fn(&super::models::TermEntry) -> crate::bank::MineStatus,
-    is_mined: impl Fn(&super::models::TermEntry) -> bool,
-    can_clip: bool,
-) -> (Option<PopupAction>, Vec<egui::ClippedPrimitive>) {
-    draw_dict_popup_with_lookup(
-        ui,
-        popup_state,
-        video_rect,
-        show_highlight,
-        popup_under_crt,
-        scale,
-        mine_status,
-        is_mined,
-        can_clip,
-        None::<fn(&str, usize) -> Option<(usize, usize, Vec<super::models::TermEntry>)>>,
-    )
+/// Static display configuration for rendering the dictionary popup stack over the video feed.
+#[derive(Clone, Copy, Debug)]
+pub struct PopupDrawConfig {
+    pub video_rect: egui::Rect,
+    pub show_highlight: bool,
+    pub popup_under_crt: bool,
+    pub scale: f32,
+    pub can_clip: bool,
 }
 
-/// Renders the word highlight and interactive popup window stack on top of the video feed,
-/// supporting Yomitan-style recursive dictionary lookups when `lookup_fn` is provided.
-///
-/// Mining buttons (`+` and `++`) are only rendered on the root popup layer (`depth == 0`).
-/// Deeper recursive popup layers (`depth > 0`) never display mining buttons.
-pub fn draw_dict_popup_with_lookup<F>(
+/// Placeholder lookup callback type when recursive lookup is disabled.
+pub type NoLookupFn = fn(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>;
+
+/// Callbacks connecting the popup renderer to the mining bank and optional recursive lookup.
+pub struct PopupCallbacks<M, I, L> {
+    pub mine_status: M,
+    pub is_mined: I,
+    pub lookup_fn: Option<L>,
+}
+
+/// CRT geometry and bezel/curvature parameters for [`calculate_crt_popup_safe_area`].
+#[derive(Clone, Copy, Debug)]
+pub struct CrtSafeAreaParams {
+    pub border_crop: [f32; 4],
+    pub underscan: [f32; 2],
+    pub overscan: [f32; 2],
+    pub retro_pc_frame: bool,
+    pub curvature_active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LayerRenderContext {
+    depth: usize,
+    config: PopupDrawConfig,
+    hover_pos: Option<egui::Pos2>,
+    any_popup_contains_pointer: bool,
+    root_recently_hovered: bool,
+    occluded_by_descendant: bool,
+    is_leaf_layer: bool,
+    transform: egui::emath::TSTransform,
+    local_width: f32,
+    local_height: f32,
+}
+
+struct ScrollSetup {
+    scroll_id: egui::Id,
+    prev_offset: f32,
+    is_new_session: bool,
+    external_scroll: f32,
+}
+
+struct RecursiveDwellInput {
+    dwell_key: egui::Id,
+    target_hash: u64,
+    ptr: egui::Pos2,
+    now: std::time::Instant,
+    now_egui: f64,
+}
+
+struct PopupFooterState {
+    current: usize,
+    total: usize,
+    more_below: bool,
+}
+
+struct TessellationConfig {
+    ppp: f32,
+    video_rect: egui::Rect,
+    scale: f32,
+    show_highlight: bool,
+    can_clip: bool,
+    layer_count: usize,
+}
+
+fn clear_popup_sessions(ctx: &egui::Context, from_depth: usize) {
+    ctx.data_mut(|d| {
+        for depth in from_depth..MAX_POPUP_DEPTH {
+            d.remove::<(u64, u64)>(popup_session_key(depth));
+            d.remove::<(u64, std::time::Instant, f64)>(popup_hover_dwell_key(depth));
+        }
+        if from_depth == 0 {
+            d.remove::<CachedPopupTessellation>(popup_tess_cache_key());
+        }
+    });
+}
+
+/// Renders the word highlight and interactive popup window on top of the video feed.
+pub fn draw_dict_popup<M, I>(
     ui: &mut egui::Ui,
     popup_state: &mut Option<DictPopupState>,
-    video_rect: egui::Rect,
-    show_highlight: bool,
-    popup_under_crt: bool,
-    scale: f32,
-    mine_status: impl Fn(&super::models::TermEntry) -> crate::bank::MineStatus,
-    is_mined: impl Fn(&super::models::TermEntry) -> bool,
-    can_clip: bool,
-    mut lookup_fn: Option<F>,
+    config: &PopupDrawConfig,
+    callbacks: &mut PopupCallbacks<M, I, NoLookupFn>,
 ) -> (Option<PopupAction>, Vec<egui::ClippedPrimitive>)
 where
-    F: FnMut(&str, usize) -> Option<(usize, usize, Vec<super::models::TermEntry>)>,
+    M: Fn(&TermEntry) -> crate::bank::MineStatus,
+    I: Fn(&TermEntry) -> bool,
 {
-    let clear_sessions = |ctx: &egui::Context, from_depth: usize| {
-        ctx.data_mut(|d| {
-            for depth in from_depth..MAX_POPUP_DEPTH {
-                d.remove::<(u64, u64)>(popup_session_key(depth));
-                d.remove::<(u64, std::time::Instant, f64)>(popup_hover_dwell_key(depth));
-            }
-            if from_depth == 0 {
-                d.remove::<CachedPopupTessellation>(popup_tess_cache_key());
-            }
-        });
-    };
+    draw_dict_popup_with_lookup(ui, popup_state, config, callbacks)
+}
 
-    if popup_state.as_ref().is_none_or(|p| p.entries.is_empty()) {
-        clear_sessions(ui.ctx(), 0);
-        return (None, Vec::new());
-    }
+type RenderedLayer = (egui::LayerId, egui::emath::TSTransform);
 
-    let hover_pos = ui.input(|i| i.pointer.hover_pos());
-    let any_popup_contains_pointer = hover_pos.is_some_and(|ptr| {
-        popup_state
-            .as_ref()
-            .is_some_and(|p| p.contains_pointer(ptr))
-    });
-    let root_recently_hovered = popup_state
-        .as_ref()
-        .is_some_and(|p| p.last_hover_time.elapsed().as_millis() < 50);
-
-    let mut popup_action: Option<PopupAction> = None;
-    let mut rendered_layers: Vec<(egui::LayerId, egui::emath::TSTransform)> = Vec::new();
+fn render_all_popup_layers<M, I, L>(
+    ui: &mut egui::Ui,
+    popup_state: &mut Option<DictPopupState>,
+    frame_info: (PopupDrawConfig, Option<egui::Pos2>, bool, bool),
+    callbacks: &mut PopupCallbacks<M, I, L>,
+) -> (Option<PopupAction>, Vec<RenderedLayer>)
+where
+    M: Fn(&TermEntry) -> crate::bank::MineStatus,
+    I: Fn(&TermEntry) -> bool,
+    L: FnMut(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>,
+{
+    let (config, hover_pos, any_popup_contains_pointer, root_recently_hovered) = frame_info;
+    let mut popup_action = None;
+    let mut rendered_layers = Vec::new();
     let mut depth = 0usize;
     let mut current_opt = popup_state.as_mut();
-
     while let Some(popup) = current_opt {
         if depth >= MAX_POPUP_DEPTH || popup.entries.is_empty() {
             break;
         }
-
-        // 1. Draw glowing highlight over the root recognized word boundary on the video canvas
-        if depth == 0 && show_highlight {
-            let rects =
-                std::iter::once(popup.word_rect).chain(popup.extra_word_rects.iter().copied());
-            paint_word_highlight(ui.painter(), rects, 1.0);
-        }
-
-        // 2. Compute popup window dimensions & smart placement (scaled ~1.7x)
-        let desired_popup_width = 980.0f32 * scale;
-        let desired_popup_height = 760.0f32 * scale;
-
-        let placement = calculate_popup_placement(
-            popup.word_rect,
-            desired_popup_width,
-            desired_popup_height,
-            video_rect,
-        );
-
-        let mut is_pointer_in_popup = false;
-        let occluded_by_descendant = hover_pos.is_some_and(|ptr| {
-            popup
-                .child
-                .as_ref()
-                .is_some_and(|c| c.contains_pointer(ptr))
-        });
-        let is_leaf_layer = popup.child.is_none();
-
-        // 3. Render floating popup for this depth
-        let layer_id = popup_layer_id(popup_under_crt, depth);
-
-        // Scale the complete popup, including fonts, action buttons, spacing and
-        // hit testing. The highlighted OCR word remains in video coordinates.
-        let transform = if scale == 1.0 {
-            egui::emath::TSTransform::IDENTITY
-        } else {
-            egui::emath::TSTransform::new(placement.pos.to_vec2(), scale)
+        let params = LayerFrameParams {
+            depth,
+            config,
+            hover_pos,
+            any_popup_contains_pointer,
+            root_recently_hovered,
         };
-        ui.ctx().set_transform_layer(layer_id, transform);
-        let local_width = placement.width / scale;
-        let local_height = placement.height / scale;
-
-        let session_key = popup_session_key(depth);
-        let offset_key = popup_offset_key(depth);
-        let scroll_id_source = popup_scroll_id_source(depth);
-
-        let area_response = egui::Area::new(layer_id.id)
-            .fixed_pos(if scale == 1.0 {
-                placement.pos
-            } else {
-                egui::Pos2::ZERO
-            })
-            .order(layer_id.order)
-            .show(ui.ctx(), |ui| {
-                // Disable text selection inside the popup so clicking and dragging anywhere on
-                // definitions/headwords always scrolls the ScrollArea (including catching kinetic
-                // momentum) rather than starting a multi-label text selection.
-                ui.style_mut().interaction.selectable_labels = false;
-                if scale != 1.0 {
-                    // Area's initial bounds are in screen coordinates; this layer
-                    // lays out the full-size content in its own local coordinates.
-                    ui.set_max_size(egui::vec2(local_width + 48.0, local_height + 36.0));
-                    ui.set_clip_rect(transform.inverse() * video_rect);
-                }
-                theme::apply_widget_visuals(ui);
-                // Retro window chrome (dithered fill, frame, gems) is painted behind the content
-                // once its final size is known.
-                let chrome_idx = ui.painter().add(egui::Shape::Noop);
-                let frame = egui::Frame::none().inner_margin(egui::Margin::symmetric(24.0, 18.0));
-
-                let response = frame.show(ui, |ui| {
-                    ui.set_width(local_width);
-                    ui.set_max_height(local_height);
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
-
-                    let scroll_max_h = (local_height - 36.0 - POPUP_FOOTER_HEIGHT).max(40.0);
-
-                    // While the popup is open, mouse-wheel scrolling anywhere goes to the popup.
-                    // When the pointer is over a popup, that layer's ScrollArea handles it natively;
-                    // otherwise take the scroll delta on the deepest layer and apply it to its
-                    // scroll offset ourselves. egui clamps the offset.
-                    let external_scroll =
-                        if is_leaf_layer && !any_popup_contains_pointer && root_recently_hovered {
-                            ui.ctx()
-                                .input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
-                        } else {
-                            0.0
-                        };
-
-                    // Start at the top (with zero kinetic momentum) whenever the popup shows a
-                    // different lookup, or it was not drawn on the previous frame (i.e. it was
-                    // closed and has been re-opened).
-                    let identity = popup_identity(popup);
-                    let frame_nr = ui.ctx().frame_nr();
-                    let last: Option<(u64, u64)> = ui.ctx().data(|d| d.get_temp(session_key));
-                    let is_new_session = match last {
-                        Some((last_identity, last_frame)) => {
-                            last_identity != identity || last_frame + 1 < frame_nr
-                        }
-                        None => true,
-                    };
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(session_key, (identity, frame_nr)));
-
-                    let prev_offset: f32 = ui.ctx().data(|d| d.get_temp(offset_key)).unwrap_or(0.0);
-                    let scroll_id = ui.make_persistent_id(egui::Id::new(scroll_id_source));
-                    let mut scroll_area = egui::ScrollArea::vertical()
-                        .id_source(scroll_id_source)
-                        .auto_shrink([false, false])
-                        .max_height(scroll_max_h);
-                    if is_new_session {
-                        egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
-                        scroll_area = scroll_area.vertical_scroll_offset(0.0);
-                    } else if external_scroll != 0.0 {
-                        scroll_area = scroll_area.vertical_scroll_offset(
-                            (prev_offset - external_scroll / scale).max(0.0),
-                        );
-                    }
-                    let mut entry_tops = Vec::with_capacity(popup.entries.len());
-                    let pointer_down = ui.input(|i| i.pointer.any_down());
-                    let probe_local_pos = if lookup_fn.is_some()
-                        && depth + 1 < MAX_POPUP_DEPTH
-                        && popup.popup_rect.is_some()
-                        && !occluded_by_descendant
-                        && !pointer_down
-                    {
-                        hover_pos
-                            .filter(|&ptr| popup.popup_rect.is_some_and(|r| r.contains(ptr)))
-                            .map(|ptr| transform.inverse() * ptr)
-                    } else {
-                        None
-                    };
-
-                    let mut button_clicked_this_layer = false;
-                    let scroll_output = scroll_area.show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
-                        let scroll_clip = ui.clip_rect();
-                        let (_, text_hit) = super::render::with_popup_hover_probe(
-                            probe_local_pos,
-                            scroll_clip,
-                            || {
-                                for (idx, entry) in popup.entries.iter().enumerate() {
-                                    entry_tops.push(ui.cursor().top());
-                                    // Mining buttons (+ and ++) ONLY show on the first/bottomest
-                                    // layer (depth == 0). Recursive popups cannot be mined.
-                                    let entry_mine_status = if depth == 0 {
-                                        Some(mine_status(entry))
-                                    } else {
-                                        None
-                                    };
-                                    let entry_can_clip = depth == 0 && can_clip;
-                                    let action = render_term_entry(
-                                        ui,
-                                        entry,
-                                        idx,
-                                        entry_mine_status,
-                                        is_mined(entry),
-                                        entry_can_clip,
-                                    );
-                                    if !occluded_by_descendant {
-                                        match action {
-                                            crate::dict::render::EntryAction::Mine
-                                                if depth == 0 =>
-                                            {
-                                                popup_action = Some(PopupAction::Mine(idx));
-                                                button_clicked_this_layer = true;
-                                            }
-                                            crate::dict::render::EntryAction::MineAndClip
-                                                if depth == 0 =>
-                                            {
-                                                popup_action = Some(PopupAction::MineAndClip(idx));
-                                                button_clicked_this_layer = true;
-                                            }
-                                            crate::dict::render::EntryAction::DeleteCustomName(
-                                                id,
-                                            ) => {
-                                                popup_action =
-                                                    Some(PopupAction::DeleteCustomName(id));
-                                                button_clicked_this_layer = true;
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            },
-                        );
-
-                        let dwell_key = popup_hover_dwell_key(depth);
-                        let mut matched_any_word = false;
-                        if let (Some(hit), Some(lookup), Some(ptr)) =
-                            (text_hit, lookup_fn.as_mut(), hover_pos)
-                        {
-                            let text: String = hit.chars.iter().map(|pc| pc.ch).collect();
-                            if let Some((start_char, end_char, entries)) =
-                                lookup(&text, hit.hovered_char_idx)
-                            {
-                                let end_char = end_char.min(hit.chars.len());
-                                if start_char < end_char && !entries.is_empty() {
-                                    let matched_slice = &hit.chars[start_char..end_char];
-                                    let hovered_row = hit.chars[hit.hovered_char_idx].row_idx;
-                                    let mut primary_rect = egui::Rect::NOTHING;
-                                    let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
-                                    for pc in matched_slice {
-                                        if !pc.rect.is_positive() {
-                                            continue;
-                                        }
-                                        if pc.row_idx == hovered_row {
-                                            primary_rect = primary_rect.union(pc.rect);
-                                        } else if let Some((_, r)) =
-                                            row_rects.iter_mut().find(|(row, _)| *row == pc.row_idx)
-                                        {
-                                            *r = r.union(pc.rect);
-                                        } else {
-                                            row_rects.push((pc.row_idx, pc.rect));
-                                        }
-                                    }
-                                    if !primary_rect.is_positive() {
-                                        for (_, r) in &row_rects {
-                                            primary_rect = primary_rect.union(*r);
-                                        }
-                                        row_rects.clear();
-                                    }
-                                    if primary_rect.is_positive() {
-                                        matched_any_word = true;
-                                        let word_rect = transform * primary_rect;
-                                        let extra_word_rects: Vec<egui::Rect> = row_rects
-                                            .into_iter()
-                                            .map(|(_, r)| transform * r)
-                                            .collect();
-                                        let now = std::time::Instant::now();
-                                        let now_egui = ui.input(|i| i.time);
-                                        let candidate = DictPopupState {
-                                            matched_term: entries[0].term.clone(),
-                                            source_text: text,
-                                            char_range: (start_char, end_char),
-                                            word_rect,
-                                            extra_word_rects,
-                                            box_rect: word_rect,
-                                            entries,
-                                            is_popup_hovered: false,
-                                            popup_rect: None,
-                                            last_hover_time: now,
-                                            last_word_hover_time: now,
-                                            child: None,
-                                        };
-                                        let target_hash = {
-                                            use std::hash::{Hash, Hasher};
-                                            let mut h =
-                                                std::collections::hash_map::DefaultHasher::new();
-                                            candidate.source_text.hash(&mut h);
-                                            candidate.char_range.hash(&mut h);
-                                            (primary_rect.min.x.round() as i32).hash(&mut h);
-                                            (primary_rect.min.y.round() as i32).hash(&mut h);
-                                            h.finish()
-                                        };
-                                        let same_as_open_child =
-                                            popup.child.as_ref().is_some_and(|existing| {
-                                                existing.source_text == candidate.source_text
-                                                    && existing.char_range == candidate.char_range
-                                                    && (existing.word_rect.center()
-                                                        - candidate.word_rect.center())
-                                                    .length()
-                                                        < 8.0
-                                            });
-                                        if same_as_open_child {
-                                            if let Some(existing) = popup.child.as_mut() {
-                                                existing.word_rect = candidate.word_rect;
-                                                existing.extra_word_rects =
-                                                    candidate.extra_word_rects;
-                                                existing.box_rect = candidate.box_rect;
-                                                existing.last_hover_time = now;
-                                                existing.last_word_hover_time = now;
-                                            }
-                                            ui.ctx().data_mut(|d| {
-                                                d.insert_temp(
-                                                    dwell_key,
-                                                    (target_hash, now, now_egui),
-                                                );
-                                            });
-                                        } else {
-                                            let prev_dwell: Option<(u64, std::time::Instant, f64)> =
-                                                ui.ctx().data(|d| d.get_temp(dwell_key));
-                                            match prev_dwell {
-                                                Some((prev_hash, start_instant, start_egui))
-                                                    if prev_hash == target_hash =>
-                                                {
-                                                    let wall_elapsed = now
-                                                        .saturating_duration_since(start_instant);
-                                                    let egui_elapsed =
-                                                        std::time::Duration::from_secs_f64(
-                                                            (now_egui - start_egui).max(0.0),
-                                                        );
-                                                    let elapsed = wall_elapsed.max(egui_elapsed);
-                                                    if elapsed >= RECURSIVE_POPUP_HOVER_DELAY {
-                                                        if let Some(existing) = popup.child.as_ref()
-                                                        {
-                                                            if let Some(wait) = popup_switch_wait(
-                                                                existing,
-                                                                &candidate,
-                                                                ptr,
-                                                                POPUP_SWITCH_DELAY,
-                                                            ) {
-                                                                ui.ctx()
-                                                                    .request_repaint_after(wait);
-                                                            } else {
-                                                                popup.child =
-                                                                    Some(Box::new(candidate));
-                                                            }
-                                                        } else {
-                                                            popup.child = Some(Box::new(candidate));
-                                                        }
-                                                    } else {
-                                                        ui.ctx().request_repaint_after(
-                                                            RECURSIVE_POPUP_HOVER_DELAY - elapsed,
-                                                        );
-                                                    }
-                                                }
-                                                _ => {
-                                                    ui.ctx().data_mut(|d| {
-                                                        d.insert_temp(
-                                                            dwell_key,
-                                                            (target_hash, now, now_egui),
-                                                        );
-                                                    });
-                                                    ui.ctx().request_repaint_after(
-                                                        RECURSIVE_POPUP_HOVER_DELAY,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if !matched_any_word && !occluded_by_descendant {
-                            ui.ctx().data_mut(|d| {
-                                d.remove::<(u64, std::time::Instant, f64)>(dwell_key);
-                            });
-                        }
-
-                        // Paint highlight over the word in this popup that opened `popup.child`.
-                        if show_highlight {
-                            if let Some(child) = popup.child.as_ref() {
-                                let inv_t = transform.inverse();
-                                let rects = std::iter::once(inv_t * child.word_rect)
-                                    .chain(child.extra_word_rects.iter().map(|&r| inv_t * r));
-                                paint_word_highlight(ui.painter(), rects, 1.0 / scale.max(0.01));
-                            }
-                        }
-                    });
-                    debug_assert_eq!(scroll_output.id, scroll_id);
-                    let offset = scroll_output.state.offset.y;
-                    ui.ctx().data_mut(|d| d.insert_temp(offset_key, offset));
-
-                    // Dismiss child popups if this parent popup is scrolled or clicked directly.
-                    if !is_new_session && (offset - prev_offset).abs() > 0.5 {
-                        popup.child = None;
-                    }
-
-                    // Footer: which entry is at the top of the view, plus the blinking page cursor.
-                    let viewport_top = scroll_output.inner_rect.top();
-                    let current = entry_tops
-                        .iter()
-                        .rposition(|&top| top <= viewport_top + 24.0)
-                        .unwrap_or(0)
-                        + 1;
-                    let more_below = offset + scroll_output.inner_rect.height()
-                        < scroll_output.content_size.y - 1.0;
-                    draw_popup_footer(ui, current, popup.entries.len(), more_below);
-                    if external_scroll != 0.0 {
-                        // Keep animating smooth scrolling even if the pointer is idle.
-                        ui.ctx().request_repaint();
-                    }
-                    button_clicked_this_layer
-                });
-
-                let time = ui.input(|i| i.time);
-                ui.painter().set(
-                    chrome_idx,
-                    egui::Shape::Vec(theme::window_shapes(
-                        ui.ctx(),
-                        response.response.rect,
-                        POPUP_CHROME_UNIT,
-                        1.0 / scale.max(0.01),
-                        Some(time),
-                    )),
-                );
-                theme::request_animation_repaint(ui.ctx(), time);
-
-                let screen_popup_rect = transform * response.response.rect;
-                if let Some(ptr) = hover_pos {
-                    if screen_popup_rect.contains(ptr) {
-                        is_pointer_in_popup = true;
-                        if !occluded_by_descendant
-                            && !response.inner
-                            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
-                        {
-                            popup.child = None;
-                        }
-                    }
-                }
-            });
-
-        popup.popup_rect = Some(transform * area_response.response.rect);
-        popup.is_popup_hovered = is_pointer_in_popup && !occluded_by_descendant;
-        rendered_layers.push((layer_id, transform));
-
+        let (layer_action, rendered) = render_popup_layer(ui, popup, &params, callbacks);
+        popup_action = layer_action.or(popup_action);
+        rendered_layers.push(rendered);
         current_opt = popup.child.as_deref_mut();
         depth += 1;
     }
+    (popup_action, rendered_layers)
+}
 
-    clear_sessions(ui.ctx(), depth);
-
-    let primitives = if popup_under_crt {
-        // Steal the painted shapes from all popup layers in depth order (0, 1, 2, ...) for CRT
-        // tessellation and replace them in-place with `Shape::Noop` (rather than `std::mem::take`ing
-        // the `PaintList` to length 0) so egui does not paint them in the foreground AND any
-        // `on_end_frame` plugin (such as `LabelSelectionState::end_frame`) holding a `ShapeIdx`
-        // into `layer_id` cannot panic with an out-of-bounds index.
-        let mut all_clipped_shapes = Vec::new();
-        for &(layer_id, transform) in &rendered_layers {
-            let mut clipped_shapes = ui
-                .ctx()
-                .graphics_mut(|g| {
-                    g.get_mut(layer_id).map(|list| {
-                        let shapes = list.all_entries().cloned().collect::<Vec<_>>();
-                        for idx in 0..shapes.len() {
-                            list.reset_shape(egui::layers::ShapeIdx(idx));
-                        }
-                        shapes
-                    })
-                })
-                .unwrap_or_default();
-            for clipped in &mut clipped_shapes {
-                clipped.clip_rect = transform * clipped.clip_rect;
-                clipped.shape.transform(transform);
-            }
-            all_clipped_shapes.extend(clipped_shapes);
-        }
-        if all_clipped_shapes.is_empty() {
-            Vec::new()
-        } else {
-            tessellate_popup_shapes_cached(
-                ui.ctx(),
-                all_clipped_shapes,
-                ui.ctx().pixels_per_point(),
-                video_rect,
-                scale,
-                show_highlight,
-                can_clip,
-                rendered_layers.len(),
-            )
-        }
+fn finalize_popup_layers(
+    ctx: &egui::Context,
+    popup_state: &mut Option<DictPopupState>,
+    rendered_layers: &[(egui::LayerId, egui::emath::TSTransform)],
+    config_and_hover: (&PopupDrawConfig, Option<egui::Pos2>),
+) -> Vec<egui::ClippedPrimitive> {
+    let (config, hover_pos) = config_and_hover;
+    clear_popup_sessions(ctx, rendered_layers.len());
+    let primitives = if config.popup_under_crt {
+        steal_and_tessellate_crt_layers(ctx, rendered_layers, config)
     } else {
         Vec::new()
     };
-
-    // Keep the dictionary popups above CentralPanel within Order::Background in depth order
-    // (0, 1, 2, ... so deeper layers sit above shallower layers), while staying beneath
-    // Order::PanelResizeLine (whiteboard) and Order::Middle (dialogs).
-    for &(layer_id, _) in &rendered_layers {
-        ui.ctx().move_to_top(layer_id);
+    for &(layer_id, _) in rendered_layers {
+        ctx.move_to_top(layer_id);
     }
-
     if let Some(root) = popup_state.as_mut() {
         update_hover_and_expire_children(root, hover_pos, std::time::Instant::now(), 0);
     }
+    primitives
+}
 
+/// Renders the word highlight and interactive popup window stack on top of the video feed,
+/// supporting Yomitan-style recursive dictionary lookups when `callbacks.lookup_fn` is provided.
+///
+/// Mining buttons (`+` and `++`) are only rendered on the root popup layer (`depth == 0`).
+/// Deeper recursive popup layers (`depth > 0`) never display mining buttons.
+pub fn draw_dict_popup_with_lookup<M, I, L>(
+    ui: &mut egui::Ui,
+    popup_state: &mut Option<DictPopupState>,
+    config: &PopupDrawConfig,
+    callbacks: &mut PopupCallbacks<M, I, L>,
+) -> (Option<PopupAction>, Vec<egui::ClippedPrimitive>)
+where
+    M: Fn(&TermEntry) -> crate::bank::MineStatus,
+    I: Fn(&TermEntry) -> bool,
+    L: FnMut(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>,
+{
+    if popup_state.as_ref().is_none_or(|p| p.entries.is_empty()) {
+        clear_popup_sessions(ui.ctx(), 0);
+        return (None, Vec::new());
+    }
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let any_contains = hover_pos.is_some_and(|ptr| {
+        popup_state
+            .as_ref()
+            .is_some_and(|p| p.contains_pointer(ptr))
+    });
+    let root_recent = popup_state
+        .as_ref()
+        .is_some_and(|p| p.last_hover_time.elapsed().as_millis() < 50);
+
+    let (popup_action, rendered_layers) = render_all_popup_layers(
+        ui,
+        popup_state,
+        (*config, hover_pos, any_contains, root_recent),
+        callbacks,
+    );
+    let primitives =
+        finalize_popup_layers(ui.ctx(), popup_state, &rendered_layers, (config, hover_pos));
     (popup_action, primitives)
+}
+
+#[derive(Clone, Copy)]
+struct LayerFrameParams {
+    depth: usize,
+    config: PopupDrawConfig,
+    hover_pos: Option<egui::Pos2>,
+    any_popup_contains_pointer: bool,
+    root_recently_hovered: bool,
+}
+
+fn build_layer_render_context(
+    popup: &DictPopupState,
+    params: &LayerFrameParams,
+    placement: PopupPlacement,
+    transform: egui::emath::TSTransform,
+) -> LayerRenderContext {
+    let occluded = params.hover_pos.is_some_and(|ptr| {
+        popup
+            .child
+            .as_ref()
+            .is_some_and(|c| c.contains_pointer(ptr))
+    });
+    LayerRenderContext {
+        depth: params.depth,
+        config: params.config,
+        hover_pos: params.hover_pos,
+        any_popup_contains_pointer: params.any_popup_contains_pointer,
+        root_recently_hovered: params.root_recently_hovered,
+        occluded_by_descendant: occluded,
+        is_leaf_layer: popup.child.is_none(),
+        transform,
+        local_width: placement.width / params.config.scale,
+        local_height: placement.height / params.config.scale,
+    }
+}
+
+fn configure_layer_transform(
+    ctx: &egui::Context,
+    popup: &DictPopupState,
+    params: &LayerFrameParams,
+) -> (egui::LayerId, egui::Pos2, LayerRenderContext) {
+    let cfg = params.config;
+    let placement = calculate_popup_placement(
+        popup.word_rect,
+        980.0 * cfg.scale,
+        760.0 * cfg.scale,
+        cfg.video_rect,
+    );
+    let layer_id = popup_layer_id(cfg.popup_under_crt, params.depth);
+    let transform = if cfg.scale == 1.0 {
+        egui::emath::TSTransform::IDENTITY
+    } else {
+        egui::emath::TSTransform::new(placement.pos.to_vec2(), cfg.scale)
+    };
+    ctx.set_transform_layer(layer_id, transform);
+    let layer_ctx = build_layer_render_context(popup, params, placement, transform);
+    let area_pos = if cfg.scale == 1.0 {
+        placement.pos
+    } else {
+        egui::Pos2::ZERO
+    };
+    (layer_id, area_pos, layer_ctx)
+}
+
+fn render_popup_layer<M, I, L>(
+    ui: &mut egui::Ui,
+    popup: &mut DictPopupState,
+    params: &LayerFrameParams,
+    callbacks: &mut PopupCallbacks<M, I, L>,
+) -> (
+    Option<PopupAction>,
+    (egui::LayerId, egui::emath::TSTransform),
+)
+where
+    M: Fn(&TermEntry) -> crate::bank::MineStatus,
+    I: Fn(&TermEntry) -> bool,
+    L: FnMut(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>,
+{
+    if params.depth == 0 && params.config.show_highlight {
+        let rects = std::iter::once(popup.word_rect).chain(popup.extra_word_rects.iter().copied());
+        paint_word_highlight(ui.painter(), rects, 1.0);
+    }
+    let (layer_id, area_pos, layer_ctx) = configure_layer_transform(ui.ctx(), popup, params);
+    let mut is_pointer_in_popup = false;
+    let mut layer_action = None;
+    let area_response = egui::Area::new(layer_id.id)
+        .fixed_pos(area_pos)
+        .order(layer_id.order)
+        .show(ui.ctx(), |ui| {
+            let (act, in_popup) = draw_popup_area_contents(ui, popup, &layer_ctx, callbacks);
+            layer_action = act;
+            is_pointer_in_popup = in_popup;
+        });
+
+    popup.popup_rect = Some(layer_ctx.transform * area_response.response.rect);
+    popup.is_popup_hovered = is_pointer_in_popup && !layer_ctx.occluded_by_descendant;
+    (layer_action, (layer_id, layer_ctx.transform))
+}
+
+fn paint_layer_window_chrome(
+    ui: &egui::Ui,
+    chrome_idx: egui::layers::ShapeIdx,
+    rect: egui::Rect,
+    scale: f32,
+) {
+    let time = ui.input(|i| i.time);
+    ui.painter().set(
+        chrome_idx,
+        egui::Shape::Vec(theme::window_shapes(
+            ui.ctx(),
+            rect,
+            theme::WindowStyle {
+                unit: POPUP_CHROME_UNIT,
+                texel: 1.0 / scale.max(0.01),
+                time: Some(time),
+            },
+        )),
+    );
+    theme::request_animation_repaint(ui.ctx(), time);
+}
+
+fn configure_popup_area_ui(ui: &mut egui::Ui, layer_ctx: &LayerRenderContext) {
+    ui.style_mut().interaction.selectable_labels = false;
+    if layer_ctx.config.scale != 1.0 {
+        ui.set_max_size(egui::vec2(
+            layer_ctx.local_width + 48.0,
+            layer_ctx.local_height + 36.0,
+        ));
+        ui.set_clip_rect(layer_ctx.transform.inverse() * layer_ctx.config.video_rect);
+    }
+    theme::apply_widget_visuals(ui);
+}
+
+fn draw_popup_area_contents<M, I, L>(
+    ui: &mut egui::Ui,
+    popup: &mut DictPopupState,
+    layer_ctx: &LayerRenderContext,
+    callbacks: &mut PopupCallbacks<M, I, L>,
+) -> (Option<PopupAction>, bool)
+where
+    M: Fn(&TermEntry) -> crate::bank::MineStatus,
+    I: Fn(&TermEntry) -> bool,
+    L: FnMut(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>,
+{
+    configure_popup_area_ui(ui, layer_ctx);
+    let chrome_idx = ui.painter().add(egui::Shape::Noop);
+    let frame = egui::Frame::none().inner_margin(egui::Margin::symmetric(24.0, 18.0));
+    let response = frame.show(ui, |ui| {
+        draw_popup_frame_body(ui, popup, layer_ctx, callbacks)
+    });
+    let (layer_action, button_clicked) = response.inner;
+    let rect = response.response.rect;
+    paint_layer_window_chrome(ui, chrome_idx, rect, layer_ctx.config.scale);
+    let screen_rect = layer_ctx.transform * rect;
+    let in_popup = handle_layer_pointer_click(ui, popup, layer_ctx, (screen_rect, button_clicked));
+    (layer_action, in_popup)
+}
+
+fn handle_layer_pointer_click(
+    ui: &egui::Ui,
+    popup: &mut DictPopupState,
+    layer_ctx: &LayerRenderContext,
+    rect_and_clicked: (egui::Rect, bool),
+) -> bool {
+    let (screen_popup_rect, button_clicked) = rect_and_clicked;
+    let Some(ptr) = layer_ctx.hover_pos else {
+        return false;
+    };
+    if !screen_popup_rect.contains(ptr) {
+        return false;
+    }
+    if !layer_ctx.occluded_by_descendant
+        && !button_clicked
+        && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
+    {
+        popup.child = None;
+    }
+    true
+}
+
+fn detect_new_popup_session(ctx: &egui::Context, popup: &DictPopupState, depth: usize) -> bool {
+    let session_key = popup_session_key(depth);
+    let identity = popup_identity(popup);
+    let frame_nr = ctx.frame_nr();
+    let last: Option<(u64, u64)> = ctx.data(|d| d.get_temp(session_key));
+    let is_new =
+        last.is_none_or(|(last_id, last_frame)| last_id != identity || last_frame + 1 < frame_nr);
+    ctx.data_mut(|d| d.insert_temp(session_key, (identity, frame_nr)));
+    is_new
+}
+
+fn take_external_scroll_delta(ctx: &egui::Context, layer_ctx: &LayerRenderContext) -> f32 {
+    if layer_ctx.is_leaf_layer
+        && !layer_ctx.any_popup_contains_pointer
+        && layer_ctx.root_recently_hovered
+    {
+        ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+    } else {
+        0.0
+    }
+}
+
+fn prepare_layer_scroll(
+    ui: &egui::Ui,
+    popup: &DictPopupState,
+    layer_ctx: &LayerRenderContext,
+    scroll_max_h: f32,
+) -> (egui::ScrollArea, ScrollSetup) {
+    let external_scroll = take_external_scroll_delta(ui.ctx(), layer_ctx);
+    let is_new_session = detect_new_popup_session(ui.ctx(), popup, layer_ctx.depth);
+    let prev_offset: f32 = ui
+        .ctx()
+        .data(|d| d.get_temp(popup_offset_key(layer_ctx.depth)))
+        .unwrap_or(0.0);
+    let scroll_id_source = popup_scroll_id_source(layer_ctx.depth);
+    let scroll_id = ui.make_persistent_id(egui::Id::new(scroll_id_source));
+    let mut scroll_area = egui::ScrollArea::vertical()
+        .id_source(scroll_id_source)
+        .auto_shrink([false, false])
+        .max_height(scroll_max_h);
+    if is_new_session {
+        egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
+        scroll_area = scroll_area.vertical_scroll_offset(0.0);
+    } else if external_scroll != 0.0 {
+        scroll_area = scroll_area.vertical_scroll_offset(
+            (prev_offset - external_scroll / layer_ctx.config.scale).max(0.0),
+        );
+    }
+    let setup = ScrollSetup {
+        scroll_id,
+        prev_offset,
+        is_new_session,
+        external_scroll,
+    };
+    (scroll_area, setup)
+}
+
+fn compute_probe_local_pos(
+    ui: &egui::Ui,
+    popup: &DictPopupState,
+    layer_ctx: &LayerRenderContext,
+    has_lookup: bool,
+) -> Option<egui::Pos2> {
+    let can_probe = has_lookup
+        && layer_ctx.depth + 1 < MAX_POPUP_DEPTH
+        && popup.popup_rect.is_some()
+        && !layer_ctx.occluded_by_descendant
+        && !ui.input(|i| i.pointer.any_down());
+    if !can_probe {
+        return None;
+    }
+    layer_ctx
+        .hover_pos
+        .filter(|&ptr| popup.popup_rect.is_some_and(|r| r.contains(ptr)))
+        .map(|ptr| layer_ctx.transform.inverse() * ptr)
+}
+
+fn finalize_layer_scroll_and_footer(
+    ui: &mut egui::Ui,
+    popup: &mut DictPopupState,
+    scroll: &ScrollSetup,
+    metrics: (&egui::scroll_area::ScrollAreaOutput<()>, &[f32], usize),
+) {
+    let (scroll_output, entry_tops, depth) = metrics;
+    debug_assert_eq!(scroll_output.id, scroll.scroll_id);
+    let offset = scroll_output.state.offset.y;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(popup_offset_key(depth), offset));
+    if !scroll.is_new_session && (offset - scroll.prev_offset).abs() > 0.5 {
+        popup.child = None;
+    }
+
+    let viewport_top = scroll_output.inner_rect.top();
+    let current = entry_tops
+        .iter()
+        .rposition(|&top| top <= viewport_top + 24.0)
+        .unwrap_or(0)
+        + 1;
+    let more_below =
+        offset + scroll_output.inner_rect.height() < scroll_output.content_size.y - 1.0;
+    draw_popup_footer(
+        ui,
+        PopupFooterState {
+            current,
+            total: popup.entries.len(),
+            more_below,
+        },
+    );
+    if scroll.external_scroll != 0.0 {
+        ui.ctx().request_repaint();
+    }
+}
+
+fn draw_popup_frame_body<M, I, L>(
+    ui: &mut egui::Ui,
+    popup: &mut DictPopupState,
+    layer_ctx: &LayerRenderContext,
+    callbacks: &mut PopupCallbacks<M, I, L>,
+) -> (Option<PopupAction>, bool)
+where
+    M: Fn(&TermEntry) -> crate::bank::MineStatus,
+    I: Fn(&TermEntry) -> bool,
+    L: FnMut(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>,
+{
+    ui.set_width(layer_ctx.local_width);
+    ui.set_max_height(layer_ctx.local_height);
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+    let scroll_max_h = (layer_ctx.local_height - 36.0 - POPUP_FOOTER_HEIGHT).max(40.0);
+    let (scroll_area, scroll) = prepare_layer_scroll(ui, popup, layer_ctx, scroll_max_h);
+    let probe_pos = compute_probe_local_pos(ui, popup, layer_ctx, callbacks.lookup_fn.is_some());
+    let mut entry_tops = Vec::with_capacity(popup.entries.len());
+    let mut result = (None, false);
+    let scroll_output = scroll_area.show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+        let probe_in = (probe_pos, &mut entry_tops, &*callbacks);
+        let (act, clicked, hit) = render_layer_entries_with_probe(ui, popup, layer_ctx, probe_in);
+        result = (act, clicked);
+        update_recursive_child_from_hit(ui, popup, layer_ctx, (hit, callbacks.lookup_fn.as_mut()));
+        paint_child_highlight(ui, popup, layer_ctx);
+    });
+    let metrics = (&scroll_output, entry_tops.as_slice(), layer_ctx.depth);
+    finalize_layer_scroll_and_footer(ui, popup, &scroll, metrics);
+    result
+}
+
+fn map_entry_action(
+    action: EntryAction,
+    entry_idx: usize,
+    layer_ctx: &LayerRenderContext,
+) -> Option<PopupAction> {
+    match action {
+        EntryAction::Mine if layer_ctx.depth == 0 => Some(PopupAction::Mine(entry_idx)),
+        EntryAction::MineAndClip if layer_ctx.depth == 0 => {
+            Some(PopupAction::MineAndClip(entry_idx))
+        }
+        EntryAction::DeleteCustomName(id) => Some(PopupAction::DeleteCustomName(id)),
+        _ => None,
+    }
+}
+
+fn render_layer_entries_with_probe<M, I, L>(
+    ui: &mut egui::Ui,
+    popup: &DictPopupState,
+    layer_ctx: &LayerRenderContext,
+    probe_and_cb: (Option<egui::Pos2>, &mut Vec<f32>, &PopupCallbacks<M, I, L>),
+) -> (Option<PopupAction>, bool, Option<PopupTextHit>)
+where
+    M: Fn(&TermEntry) -> crate::bank::MineStatus,
+    I: Fn(&TermEntry) -> bool,
+{
+    let (probe_local_pos, entry_tops, callbacks) = probe_and_cb;
+    let mut layer_action = None;
+    let mut button_clicked = false;
+    let scroll_clip = ui.clip_rect();
+    let (_, text_hit) = super::render::with_popup_hover_probe(probe_local_pos, scroll_clip, || {
+        for (idx, entry) in popup.entries.iter().enumerate() {
+            entry_tops.push(ui.cursor().top());
+            let opts = EntryRenderOptions {
+                index: idx,
+                mine_status: (layer_ctx.depth == 0).then(|| (callbacks.mine_status)(entry)),
+                is_mined: (callbacks.is_mined)(entry),
+                can_clip: layer_ctx.depth == 0 && layer_ctx.config.can_clip,
+            };
+            let action = render_term_entry(ui, entry, &opts);
+            if !layer_ctx.occluded_by_descendant {
+                if let Some(mapped) = map_entry_action(action, idx, layer_ctx) {
+                    layer_action = Some(mapped);
+                    button_clicked = true;
+                }
+            }
+        }
+    });
+    (layer_action, button_clicked, text_hit)
+}
+
+fn collect_hit_row_rects(
+    matched_slice: &[PlacedPopupChar],
+    hovered_row: usize,
+) -> (egui::Rect, Vec<(usize, egui::Rect)>) {
+    let mut primary_rect = egui::Rect::NOTHING;
+    let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
+    for pc in matched_slice {
+        if !pc.rect.is_positive() {
+            continue;
+        }
+        if pc.row_idx == hovered_row {
+            primary_rect = primary_rect.union(pc.rect);
+        } else if let Some((_, r)) = row_rects.iter_mut().find(|(row, _)| *row == pc.row_idx) {
+            *r = r.union(pc.rect);
+        } else {
+            row_rects.push((pc.row_idx, pc.rect));
+        }
+    }
+    if !primary_rect.is_positive() {
+        for (_, r) in &row_rects {
+            primary_rect = primary_rect.union(*r);
+        }
+        row_rects.clear();
+    }
+    (primary_rect, row_rects)
+}
+
+fn hash_recursive_target(text: &str, char_range: (usize, usize), primary_rect: egui::Rect) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    char_range.hash(&mut h);
+    (primary_rect.min.x.round() as i32).hash(&mut h);
+    (primary_rect.min.y.round() as i32).hash(&mut h);
+    h.finish()
+}
+
+fn make_child_popup_state(
+    source_text: String,
+    char_range: (usize, usize),
+    rects: (egui::Rect, Vec<egui::Rect>),
+    entries_and_now: (Vec<TermEntry>, std::time::Instant),
+) -> DictPopupState {
+    let (word_rect, extra_word_rects) = rects;
+    let (entries, now) = entries_and_now;
+    DictPopupState {
+        matched_term: entries[0].term.clone(),
+        source_text,
+        char_range,
+        word_rect,
+        extra_word_rects,
+        box_rect: word_rect,
+        entries,
+        is_popup_hovered: false,
+        popup_rect: None,
+        last_hover_time: now,
+        last_word_hover_time: now,
+        child: None,
+    }
+}
+
+fn build_recursive_candidate<L>(
+    hit: &PopupTextHit,
+    lookup: &mut L,
+    transform: egui::emath::TSTransform,
+    now: std::time::Instant,
+) -> Option<(DictPopupState, u64)>
+where
+    L: FnMut(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>,
+{
+    let text: String = hit.chars.iter().map(|pc| pc.ch).collect();
+    let (start_char, end_char, entries) = lookup(&text, hit.hovered_char_idx)?;
+    let end_char = end_char.min(hit.chars.len());
+    if start_char >= end_char || entries.is_empty() {
+        return None;
+    }
+    let hovered_row = hit.chars[hit.hovered_char_idx].row_idx;
+    let (primary_rect, row_rects) =
+        collect_hit_row_rects(&hit.chars[start_char..end_char], hovered_row);
+    if !primary_rect.is_positive() {
+        return None;
+    }
+
+    let word_rect = transform * primary_rect;
+    let extra_word_rects = row_rects.into_iter().map(|(_, r)| transform * r).collect();
+    let target_hash = hash_recursive_target(&text, (start_char, end_char), primary_rect);
+    let state = make_child_popup_state(
+        text,
+        (start_char, end_char),
+        (word_rect, extra_word_rects),
+        (entries, now),
+    );
+    Some((state, target_hash))
+}
+
+fn is_same_open_child(existing: &DictPopupState, candidate: &DictPopupState) -> bool {
+    existing.source_text == candidate.source_text
+        && existing.char_range == candidate.char_range
+        && (existing.word_rect.center() - candidate.word_rect.center()).length() < 8.0
+}
+
+fn refresh_open_child_geometry(
+    existing: &mut DictPopupState,
+    candidate: DictPopupState,
+    now: std::time::Instant,
+) {
+    existing.word_rect = candidate.word_rect;
+    existing.extra_word_rects = candidate.extra_word_rects;
+    existing.box_rect = candidate.box_rect;
+    existing.last_hover_time = now;
+    existing.last_word_hover_time = now;
+}
+
+fn store_child_dwell(ctx: &egui::Context, dwell: &RecursiveDwellInput) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            dwell.dwell_key,
+            (dwell.target_hash, dwell.now, dwell.now_egui),
+        )
+    });
+}
+
+fn child_dwell_elapsed(
+    dwell: &RecursiveDwellInput,
+    start_instant: std::time::Instant,
+    start_egui: f64,
+) -> std::time::Duration {
+    let egui_elapsed = std::time::Duration::from_secs_f64((dwell.now_egui - start_egui).max(0.0));
+    dwell
+        .now
+        .saturating_duration_since(start_instant)
+        .max(egui_elapsed)
+}
+
+fn open_or_delay_child_popup(
+    ctx: &egui::Context,
+    popup: &mut DictPopupState,
+    candidate: DictPopupState,
+    dwell: &RecursiveDwellInput,
+) {
+    let switch_wait = popup
+        .child
+        .as_deref()
+        .and_then(|e| popup_switch_wait(e, &candidate, dwell.ptr, POPUP_SWITCH_DELAY));
+    if let Some(wait) = switch_wait {
+        ctx.request_repaint_after(wait);
+    } else {
+        popup.child = Some(Box::new(candidate));
+    }
+}
+
+fn apply_child_hover_dwell(
+    ctx: &egui::Context,
+    popup: &mut DictPopupState,
+    candidate: DictPopupState,
+    dwell: &RecursiveDwellInput,
+) {
+    if let Some(existing) = popup
+        .child
+        .as_deref_mut()
+        .filter(|e| is_same_open_child(e, &candidate))
+    {
+        refresh_open_child_geometry(existing, candidate, dwell.now);
+        store_child_dwell(ctx, dwell);
+        return;
+    }
+
+    let prev_dwell: Option<(u64, std::time::Instant, f64)> =
+        ctx.data(|d| d.get_temp(dwell.dwell_key));
+    let Some((_, start_instant, start_egui)) =
+        prev_dwell.filter(|&(prev_hash, _, _)| prev_hash == dwell.target_hash)
+    else {
+        store_child_dwell(ctx, dwell);
+        ctx.request_repaint_after(RECURSIVE_POPUP_HOVER_DELAY);
+        return;
+    };
+
+    let elapsed = child_dwell_elapsed(dwell, start_instant, start_egui);
+    if elapsed < RECURSIVE_POPUP_HOVER_DELAY {
+        ctx.request_repaint_after(RECURSIVE_POPUP_HOVER_DELAY - elapsed);
+    } else {
+        open_or_delay_child_popup(ctx, popup, candidate, dwell);
+    }
+}
+
+fn update_recursive_child_from_hit<L>(
+    ui: &egui::Ui,
+    popup: &mut DictPopupState,
+    layer_ctx: &LayerRenderContext,
+    hit_and_lookup: (Option<PopupTextHit>, Option<&mut L>),
+) where
+    L: FnMut(&str, usize) -> Option<(usize, usize, Vec<TermEntry>)>,
+{
+    let dwell_key = popup_hover_dwell_key(layer_ctx.depth);
+    let now = std::time::Instant::now();
+    let candidate_hit = match (hit_and_lookup.0, hit_and_lookup.1, layer_ctx.hover_pos) {
+        (Some(hit), Some(lookup), Some(ptr)) => {
+            build_recursive_candidate(&hit, lookup, layer_ctx.transform, now)
+                .map(|(cand, hash)| (cand, hash, ptr))
+        }
+        _ => None,
+    };
+    if let Some((candidate, target_hash, ptr)) = candidate_hit {
+        let dwell = RecursiveDwellInput {
+            dwell_key,
+            target_hash,
+            ptr,
+            now,
+            now_egui: ui.input(|i| i.time),
+        };
+        apply_child_hover_dwell(ui.ctx(), popup, candidate, &dwell);
+    } else if !layer_ctx.occluded_by_descendant {
+        ui.ctx()
+            .data_mut(|d| d.remove::<(u64, std::time::Instant, f64)>(dwell_key));
+    }
+}
+
+fn paint_child_highlight(ui: &egui::Ui, popup: &DictPopupState, layer_ctx: &LayerRenderContext) {
+    if !layer_ctx.config.show_highlight {
+        return;
+    }
+    let Some(child) = popup.child.as_ref() else {
+        return;
+    };
+    let inv_t = layer_ctx.transform.inverse();
+    let rects = std::iter::once(inv_t * child.word_rect)
+        .chain(child.extra_word_rects.iter().map(|&r| inv_t * r));
+    paint_word_highlight(ui.painter(), rects, 1.0 / layer_ctx.config.scale.max(0.01));
+}
+
+fn steal_layer_shapes(
+    ctx: &egui::Context,
+    layer_id: egui::LayerId,
+    transform: egui::emath::TSTransform,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut clipped_shapes = ctx
+        .graphics_mut(|g| {
+            g.get_mut(layer_id).map(|list| {
+                let shapes = list.all_entries().cloned().collect::<Vec<_>>();
+                for idx in 0..shapes.len() {
+                    list.reset_shape(egui::layers::ShapeIdx(idx));
+                }
+                shapes
+            })
+        })
+        .unwrap_or_default();
+    for clipped in &mut clipped_shapes {
+        clipped.clip_rect = transform * clipped.clip_rect;
+        clipped.shape.transform(transform);
+    }
+    clipped_shapes
+}
+
+fn steal_and_tessellate_crt_layers(
+    ctx: &egui::Context,
+    rendered_layers: &[(egui::LayerId, egui::emath::TSTransform)],
+    config: &PopupDrawConfig,
+) -> Vec<egui::ClippedPrimitive> {
+    let all_clipped_shapes: Vec<_> = rendered_layers
+        .iter()
+        .flat_map(|&(layer_id, transform)| steal_layer_shapes(ctx, layer_id, transform))
+        .collect();
+    if all_clipped_shapes.is_empty() {
+        return Vec::new();
+    }
+    let tess_cfg = TessellationConfig {
+        ppp: ctx.pixels_per_point(),
+        video_rect: config.video_rect,
+        scale: config.scale,
+        show_highlight: config.show_highlight,
+        can_clip: config.can_clip,
+        layer_count: rendered_layers.len(),
+    };
+    tessellate_popup_shapes_cached(ctx, all_clipped_shapes, &tess_cfg)
 }
 
 #[derive(Clone)]
@@ -754,6 +1049,97 @@ fn hash_rect_bits(rect: egui::Rect, hasher: &mut impl std::hash::Hasher) {
     rect.max.y.to_bits().hash(hasher);
 }
 
+fn hash_vertex(v: &egui::epaint::Vertex, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    v.pos.x.to_bits().hash(hasher);
+    v.pos.y.to_bits().hash(hasher);
+    v.uv.x.to_bits().hash(hasher);
+    v.uv.y.to_bits().hash(hasher);
+    v.color.to_array().hash(hasher);
+}
+
+fn hash_vertex_endpoints(verts: &[egui::epaint::Vertex], hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    verts.len().hash(hasher);
+    if let Some(first) = verts.first() {
+        hash_vertex(first, hasher);
+    }
+    if let Some(last) = verts.last() {
+        hash_vertex(last, hasher);
+    }
+}
+
+fn hash_rect_shape(r: &egui::epaint::RectShape, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    5u8.hash(hasher);
+    hash_rect_bits(r.rect, hasher);
+    r.rounding.nw.to_bits().hash(hasher);
+    r.rounding.ne.to_bits().hash(hasher);
+    r.rounding.sw.to_bits().hash(hasher);
+    r.rounding.se.to_bits().hash(hasher);
+    r.fill.to_array().hash(hasher);
+    r.stroke.width.to_bits().hash(hasher);
+    r.stroke.color.to_array().hash(hasher);
+    r.fill_texture_id.hash(hasher);
+}
+
+fn hash_text_shape(t: &egui::epaint::TextShape, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    6u8.hash(hasher);
+    t.pos.x.to_bits().hash(hasher);
+    t.pos.y.to_bits().hash(hasher);
+    t.fallback_color.to_array().hash(hasher);
+    t.override_text_color.map(|c| c.to_array()).hash(hasher);
+    t.underline.width.to_bits().hash(hasher);
+    t.underline.color.to_array().hash(hasher);
+    t.angle.to_bits().hash(hasher);
+    t.galley.job.text.hash(hasher);
+    hash_rect_bits(t.galley.mesh_bounds, hasher);
+    t.galley.rows.len().hash(hasher);
+    for row in &t.galley.rows {
+        hash_vertex_endpoints(&row.visuals.mesh.vertices, hasher);
+    }
+}
+
+fn hash_path_shape(p: &egui::epaint::PathShape, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    4u8.hash(hasher);
+    p.points.len().hash(hasher);
+    for pt in &p.points {
+        pt.x.to_bits().hash(hasher);
+        pt.y.to_bits().hash(hasher);
+    }
+    p.closed.hash(hasher);
+    p.fill.to_array().hash(hasher);
+    p.stroke.width.to_bits().hash(hasher);
+}
+
+fn hash_circle_shape(c: &egui::epaint::CircleShape, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    2u8.hash(hasher);
+    c.center.x.to_bits().hash(hasher);
+    c.center.y.to_bits().hash(hasher);
+    c.radius.to_bits().hash(hasher);
+    c.fill.to_array().hash(hasher);
+    c.stroke.width.to_bits().hash(hasher);
+    c.stroke.color.to_array().hash(hasher);
+}
+
+fn hash_line_segment(
+    points: &[egui::Pos2; 2],
+    stroke: &Stroke,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    3u8.hash(hasher);
+    points[0].x.to_bits().hash(hasher);
+    points[0].y.to_bits().hash(hasher);
+    points[1].x.to_bits().hash(hasher);
+    points[1].y.to_bits().hash(hasher);
+    stroke.width.to_bits().hash(hasher);
+    stroke.color.to_array().hash(hasher);
+}
+
 fn hash_shape_for_tessellation(
     shape: &egui::Shape,
     hasher: &mut impl std::hash::Hasher,
@@ -761,9 +1147,7 @@ fn hash_shape_for_tessellation(
 ) {
     use std::hash::Hash;
     match shape {
-        egui::Shape::Noop => {
-            0u8.hash(hasher);
-        }
+        egui::Shape::Noop => 0u8.hash(hasher),
         egui::Shape::Vec(shapes) => {
             1u8.hash(hasher);
             shapes.len().hash(hasher);
@@ -774,176 +1158,105 @@ fn hash_shape_for_tessellation(
                 }
             }
         }
-        egui::Shape::Circle(c) => {
-            2u8.hash(hasher);
-            c.center.x.to_bits().hash(hasher);
-            c.center.y.to_bits().hash(hasher);
-            c.radius.to_bits().hash(hasher);
-            c.fill.to_array().hash(hasher);
-            c.stroke.width.to_bits().hash(hasher);
-            c.stroke.color.to_array().hash(hasher);
-        }
-        egui::Shape::LineSegment { points, stroke } => {
-            3u8.hash(hasher);
-            points[0].x.to_bits().hash(hasher);
-            points[0].y.to_bits().hash(hasher);
-            points[1].x.to_bits().hash(hasher);
-            points[1].y.to_bits().hash(hasher);
-            stroke.width.to_bits().hash(hasher);
-            stroke.color.to_array().hash(hasher);
-        }
-        egui::Shape::Path(p) => {
-            4u8.hash(hasher);
-            p.points.len().hash(hasher);
-            for pt in &p.points {
-                pt.x.to_bits().hash(hasher);
-                pt.y.to_bits().hash(hasher);
-            }
-            p.closed.hash(hasher);
-            p.fill.to_array().hash(hasher);
-            p.stroke.width.to_bits().hash(hasher);
-        }
-        egui::Shape::Rect(r) => {
-            5u8.hash(hasher);
-            hash_rect_bits(r.rect, hasher);
-            r.rounding.nw.to_bits().hash(hasher);
-            r.rounding.ne.to_bits().hash(hasher);
-            r.rounding.sw.to_bits().hash(hasher);
-            r.rounding.se.to_bits().hash(hasher);
-            r.fill.to_array().hash(hasher);
-            r.stroke.width.to_bits().hash(hasher);
-            r.stroke.color.to_array().hash(hasher);
-            r.fill_texture_id.hash(hasher);
-        }
-        egui::Shape::Text(t) => {
-            6u8.hash(hasher);
-            t.pos.x.to_bits().hash(hasher);
-            t.pos.y.to_bits().hash(hasher);
-            t.fallback_color.to_array().hash(hasher);
-            t.override_text_color.map(|c| c.to_array()).hash(hasher);
-            t.underline.width.to_bits().hash(hasher);
-            t.underline.color.to_array().hash(hasher);
-            t.angle.to_bits().hash(hasher);
-            t.galley.job.text.hash(hasher);
-            hash_rect_bits(t.galley.mesh_bounds, hasher);
-            t.galley.rows.len().hash(hasher);
-            for row in &t.galley.rows {
-                let verts = &row.visuals.mesh.vertices;
-                verts.len().hash(hasher);
-                if let Some(first) = verts.first() {
-                    first.pos.x.to_bits().hash(hasher);
-                    first.pos.y.to_bits().hash(hasher);
-                    first.uv.x.to_bits().hash(hasher);
-                    first.uv.y.to_bits().hash(hasher);
-                    first.color.to_array().hash(hasher);
-                }
-                if let Some(last) = verts.last() {
-                    last.pos.x.to_bits().hash(hasher);
-                    last.pos.y.to_bits().hash(hasher);
-                    last.uv.x.to_bits().hash(hasher);
-                    last.uv.y.to_bits().hash(hasher);
-                    last.color.to_array().hash(hasher);
-                }
-            }
-        }
+        egui::Shape::Circle(c) => hash_circle_shape(c, hasher),
+        egui::Shape::LineSegment { points, stroke } => hash_line_segment(points, stroke, hasher),
+        egui::Shape::Path(p) => hash_path_shape(p, hasher),
+        egui::Shape::Rect(r) => hash_rect_shape(r, hasher),
+        egui::Shape::Text(t) => hash_text_shape(t, hasher),
         egui::Shape::Mesh(m) => {
             7u8.hash(hasher);
             m.texture_id.hash(hasher);
             m.indices.len().hash(hasher);
-            m.vertices.len().hash(hasher);
-            if let Some(first) = m.vertices.first() {
-                first.pos.x.to_bits().hash(hasher);
-                first.pos.y.to_bits().hash(hasher);
-                first.uv.x.to_bits().hash(hasher);
-                first.uv.y.to_bits().hash(hasher);
-                first.color.to_array().hash(hasher);
-            }
-            if let Some(last) = m.vertices.last() {
-                last.pos.x.to_bits().hash(hasher);
-                last.pos.y.to_bits().hash(hasher);
-                last.uv.x.to_bits().hash(hasher);
-                last.uv.y.to_bits().hash(hasher);
-                last.color.to_array().hash(hasher);
-            }
+            hash_vertex_endpoints(&m.vertices, hasher);
         }
-        _ => {
-            *cacheable = false;
-        }
+        _ => *cacheable = false,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn tessellate_popup_shapes_cached(
-    ctx: &egui::Context,
-    clipped_shapes: Vec<egui::epaint::ClippedShape>,
-    ppp: f32,
-    video_rect: egui::Rect,
-    scale: f32,
-    show_highlight: bool,
-    can_clip: bool,
-    layer_count: usize,
-) -> Vec<egui::ClippedPrimitive> {
+fn compute_tessellation_signature(
+    clipped_shapes: &[egui::epaint::ClippedShape],
+    cfg: &TessellationConfig,
+) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ppp.to_bits().hash(&mut hasher);
-    hash_rect_bits(video_rect, &mut hasher);
-    scale.to_bits().hash(&mut hasher);
-    show_highlight.hash(&mut hasher);
-    can_clip.hash(&mut hasher);
-    layer_count.hash(&mut hasher);
+    cfg.ppp.to_bits().hash(&mut hasher);
+    hash_rect_bits(cfg.video_rect, &mut hasher);
+    cfg.scale.to_bits().hash(&mut hasher);
+    cfg.show_highlight.hash(&mut hasher);
+    cfg.can_clip.hash(&mut hasher);
+    cfg.layer_count.hash(&mut hasher);
     clipped_shapes.len().hash(&mut hasher);
 
     let mut cacheable = true;
-    for cs in &clipped_shapes {
+    for cs in clipped_shapes {
         hash_rect_bits(cs.clip_rect, &mut hasher);
         hash_shape_for_tessellation(&cs.shape, &mut hasher, &mut cacheable);
         if !cacheable {
-            break;
+            return None;
         }
     }
+    Some(hasher.finish())
+}
 
-    if cacheable {
-        let signature = hasher.finish();
-        let cache_id = popup_tess_cache_key();
-        if let Some(hit) = ctx.data(|d| {
-            d.get_temp::<CachedPopupTessellation>(cache_id)
-                .filter(|entry| entry.signature == signature)
-        }) {
-            return hit.primitives.to_vec();
-        }
-
+fn tessellate_popup_shapes_cached(
+    ctx: &egui::Context,
+    clipped_shapes: Vec<egui::epaint::ClippedShape>,
+    cfg: &TessellationConfig,
+) -> Vec<egui::ClippedPrimitive> {
+    let Some(signature) = compute_tessellation_signature(&clipped_shapes, cfg) else {
         #[cfg(test)]
         POPUP_TESS_MISS_COUNT.with(|c| c.set(c.get() + 1));
+        return ctx.tessellate(clipped_shapes, cfg.ppp);
+    };
 
-        let primitives = ctx.tessellate(clipped_shapes, ppp);
-        let shared: std::sync::Arc<[egui::ClippedPrimitive]> = primitives.clone().into();
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                cache_id,
-                CachedPopupTessellation {
-                    signature,
-                    primitives: shared,
-                },
-            );
-        });
-        primitives
-    } else {
-        #[cfg(test)]
-        POPUP_TESS_MISS_COUNT.with(|c| c.set(c.get() + 1));
-        ctx.tessellate(clipped_shapes, ppp)
+    let cache_id = popup_tess_cache_key();
+    if let Some(hit) = ctx.data(|d| {
+        d.get_temp::<CachedPopupTessellation>(cache_id)
+            .filter(|entry| entry.signature == signature)
+    }) {
+        return hit.primitives.to_vec();
     }
+
+    #[cfg(test)]
+    POPUP_TESS_MISS_COUNT.with(|c| c.set(c.get() + 1));
+
+    let primitives = ctx.tessellate(clipped_shapes, cfg.ppp);
+    let shared: std::sync::Arc<[egui::ClippedPrimitive]> = primitives.clone().into();
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedPopupTessellation {
+                signature,
+                primitives: shared,
+            },
+        );
+    });
+    primitives
+}
+
+fn paint_footer_blink_cursor(ui: &egui::Ui, pos: egui::Pos2, more_below: bool) {
+    if !theme::blink_on(ui.input(|i| i.time)) {
+        return;
+    }
+    let style = theme::ShadowTextStyle {
+        anchor: egui::Align2::CENTER_CENTER,
+        font: super::render::dict_font(24.0),
+        color: if more_below { theme::GOLD } else { theme::RULE },
+        shadow: 2.0,
+    };
+    theme::paint_shadow_text(ui.painter(), pos, "▼", &style);
 }
 
 /// Footer row of the popup: `━━━ 1 / 3 ━━━ ▼`. The page cursor blinks (gold while more
 /// content is below, dim violet once the end is reached).
-fn draw_popup_footer(ui: &mut egui::Ui, current: usize, total: usize, more_below: bool) {
+fn draw_popup_footer(ui: &mut egui::Ui, state: PopupFooterState) {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), POPUP_FOOTER_HEIGHT),
         egui::Sense::hover(),
     );
     let painter = ui.painter();
     let center = rect.center();
-    let label = format!("{current} / {total}");
+    let label = format!("{} / {}", state.current, state.total);
     let galley = painter.layout_no_wrap(label, super::render::dict_font(22.0), theme::MUTED);
     let half = galley.size().x * 0.5 + 14.0;
     let rule_len = 150.0f32.min(rect.width() * 0.3);
@@ -959,18 +1272,11 @@ fn draw_popup_footer(ui: &mut egui::Ui, current: usize, total: usize, more_below
         stroke,
     );
     painter.galley(center - galley.size() * 0.5, galley, theme::MUTED);
-
-    if theme::blink_on(ui.input(|i| i.time)) {
-        theme::paint_shadow_text(
-            painter,
-            egui::pos2(center.x + half + rule_len + 22.0, center.y),
-            egui::Align2::CENTER_CENTER,
-            "▼",
-            super::render::dict_font(24.0),
-            if more_below { theme::GOLD } else { theme::RULE },
-            2.0,
-        );
-    }
+    paint_footer_blink_cursor(
+        ui,
+        egui::pos2(center.x + half + rule_len + 22.0, center.y),
+        state.more_below,
+    );
 }
 
 /// Placement result containing the top-left position and dimensions for the popup.
@@ -981,27 +1287,14 @@ pub struct PopupPlacement {
     pub height: f32,
 }
 
-/// Calculates smart placement for the popup window, keeping it strictly inside video_rect
-/// and anchoring directly to the specific line (word_rect) the user is hovering on.
-/// Prioritizes rendering at the top of the hovered line unless there is no space.
-/// In multiline text, anchors directly to the hovered line rather than the entire OCR box
-/// to prevent gaps.
-pub fn calculate_popup_placement(
+fn choose_vertical_placement(
     word_rect: egui::Rect,
-    desired_w: f32,
     desired_h: f32,
     video_rect: egui::Rect,
-) -> PopupPlacement {
-    let margin = 10.0;
-
-    // Available vertical headroom above and below word_rect (the specific hovered line)
+    margin: f32,
+) -> (f32, f32) {
     let space_above = (word_rect.min.y - margin - (video_rect.min.y + margin)).max(0.0);
     let space_below = ((video_rect.max.y - margin) - (word_rect.max.y + margin)).max(0.0);
-
-    // Rule:
-    // 1. Prioritize rendering at the top if full desired_h fits above.
-    // 2. Otherwise, if full desired_h fits below, render at the bottom.
-    // 3. Otherwise (neither fits full desired_h), render where there is more space.
     let (place_above, max_avail_h) = if space_above >= desired_h {
         (true, space_above)
     } else if space_below >= desired_h {
@@ -1011,29 +1304,32 @@ pub fn calculate_popup_placement(
     } else {
         (false, space_below)
     };
-
     let actual_h = desired_h.min(max_avail_h).max(60.0);
-
     let y = if place_above {
-        // Place strictly above word_rect (the hovered line)
         (word_rect.min.y - margin - actual_h).max(video_rect.min.y + margin)
     } else {
-        // Place strictly below word_rect (the hovered line)
         (word_rect.max.y + margin)
             .min((video_rect.max.y - margin - actual_h).max(video_rect.min.y + margin))
     };
+    (y, actual_h)
+}
 
-    // Horizontal placement: anchor on the matched word string with an inset
-    // so the popup's inner content aligns naturally with the word
+/// Calculates smart placement for the popup window, keeping it strictly inside video_rect
+/// and anchoring directly to the specific line (word_rect) the user is hovering on.
+pub fn calculate_popup_placement(
+    word_rect: egui::Rect,
+    desired_w: f32,
+    desired_h: f32,
+    video_rect: egui::Rect,
+) -> PopupPlacement {
+    let margin = 10.0;
+    let (y, actual_h) = choose_vertical_placement(word_rect, desired_h, video_rect, margin);
     let max_avail_w = (video_rect.width() - 2.0 * margin).max(200.0);
     let actual_w = desired_w.min(max_avail_w);
-
-    let mut x = word_rect.min.x - 16.0;
-    x = x.clamp(
+    let x = (word_rect.min.x - 16.0).clamp(
         video_rect.min.x + margin,
         (video_rect.max.x - actual_w - margin).max(video_rect.min.x + margin),
     );
-
     PopupPlacement {
         pos: egui::pos2(x, y),
         width: actual_w,
@@ -1052,118 +1348,86 @@ pub fn calculate_clamped_popup_pos(
     calculate_popup_placement(word_rect, popup_w, popup_h, video_rect).pos
 }
 
+fn clamp_non_inverted_rect(
+    mut min: egui::Pos2,
+    mut max: egui::Pos2,
+    fallback_rect: egui::Rect,
+) -> egui::Rect {
+    if min.x >= max.x {
+        let mid = (fallback_rect.min.x + fallback_rect.max.x) * 0.5;
+        min.x = mid - 50.0;
+        max.x = mid + 50.0;
+    }
+    if min.y >= max.y {
+        let mid = (fallback_rect.min.y + fallback_rect.max.y) * 0.5;
+        min.y = mid - 50.0;
+        max.y = mid + 50.0;
+    }
+    egui::Rect::from_min_max(min, max)
+}
+
 /// Calculates the exact visible CRT raster surface bounds in egui screen coordinates.
 /// Accounts for aspect-fitted video rect, border crops, and underscan/overscan.
-/// This represents the physical CRT screen surface (raster) without safe text margin insets.
 pub fn calculate_crt_raster_surface(
     video_rect: egui::Rect,
-    border_crop: [f32; 4], // [left, right, top, bottom]
-    underscan: [f32; 2],   // [underscan_x, underscan_y]
-    overscan: [f32; 2],    // [overscan_x, overscan_y]
+    border_crop: [f32; 4],
+    underscan: [f32; 2],
+    overscan: [f32; 2],
 ) -> egui::Rect {
     let w = video_rect.width();
     let h = video_rect.height();
-
-    // 1. Account for underscan stretch & overscan offsets inside the raster
     let sx = (1.0 + underscan[0]).max(0.01);
     let sy = (1.0 + underscan[1]).max(0.01);
-    let ox = overscan[0];
-    let oy = overscan[1];
+    let vis_u_min = (0.5 + (overscan[0] - 0.5) * sx).clamp(0.0, 1.0);
+    let vis_u_max = (0.5 + (overscan[0] + 0.5) * sx).clamp(0.0, 1.0);
+    let vis_v_min = (0.5 + (overscan[1] - 0.5) * sy).clamp(0.0, 1.0);
+    let vis_v_max = (0.5 + (overscan[1] + 0.5) * sy).clamp(0.0, 1.0);
 
-    let vis_u_min = (0.5 + (ox - 0.5) * sx).clamp(0.0, 1.0);
-    let vis_u_max = (0.5 + (ox + 0.5) * sx).clamp(0.0, 1.0);
-    let vis_v_min = (0.5 + (oy - 0.5) * sy).clamp(0.0, 1.0);
-    let vis_v_max = (0.5 + (oy + 0.5) * sy).clamp(0.0, 1.0);
-
-    // 2. Account for user border cropping ([left, right, top, bottom])
     let crop_u_min = border_crop[0].clamp(0.0, 0.45);
     let crop_u_max = (1.0 - border_crop[1].clamp(0.0, 0.45)).clamp(0.0, 1.0);
     let crop_v_min = border_crop[2].clamp(0.0, 0.45);
     let crop_v_max = (1.0 - border_crop[3].clamp(0.0, 0.45)).clamp(0.0, 1.0);
 
-    // Combined active video content boundaries in normalized coordinates [0, 1]
-    let u_start = vis_u_min.max(crop_u_min);
-    let u_end = vis_u_max.min(crop_u_max);
-    let v_start = vis_v_min.max(crop_v_min);
-    let v_end = vis_v_max.min(crop_v_max);
-
-    let mut min = egui::pos2(
-        video_rect.min.x + w * u_start,
-        video_rect.min.y + h * v_start,
+    let min = egui::pos2(
+        video_rect.min.x + w * vis_u_min.max(crop_u_min),
+        video_rect.min.y + h * vis_v_min.max(crop_v_min),
     );
-    let mut max = egui::pos2(video_rect.min.x + w * u_end, video_rect.min.y + h * v_end);
-
-    // Ensure rect is valid and non-inverted
-    if min.x >= max.x {
-        let mid = (video_rect.min.x + video_rect.max.x) * 0.5;
-        min.x = mid - 50.0;
-        max.x = mid + 50.0;
-    }
-    if min.y >= max.y {
-        let mid = (video_rect.min.y + video_rect.max.y) * 0.5;
-        min.y = mid - 50.0;
-        max.y = mid + 50.0;
-    }
-
-    egui::Rect::from_min_max(min, max)
+    let max = egui::pos2(
+        video_rect.min.x + w * vis_u_max.min(crop_u_max),
+        video_rect.min.y + h * vis_v_max.min(crop_v_max),
+    );
+    clamp_non_inverted_rect(min, max, video_rect)
 }
 
 /// Calculates the safe area boundary EXCLUSIVELY for positioning the floating dictionary popup window.
-///
-/// **IMPORTANT NOTICE**:
-/// - This function is **ONLY** for dictionary popup window layout (ensuring definition popups
-///   don't get clipped by retro PC bezel frames or glass curvature corners).
-/// - **DO NOT USE THIS** for video viewports, full-screen canvas layers, or scrolling text
-///   overlays (such as Niconico comments)!
-/// - For the active video picture bounds, use `video_rect` directly (or `calculate_crt_raster_surface`
-///   for raster edges without popup safety insets).
 pub fn calculate_crt_popup_safe_area(
     video_rect: egui::Rect,
-    border_crop: [f32; 4], // [left, right, top, bottom]
-    underscan: [f32; 2],   // [underscan_x, underscan_y]
-    overscan: [f32; 2],    // [overscan_x, overscan_y]
-    retro_pc_frame: bool,
-    curvature_active: bool,
-    _ppp: f32,
+    params: &CrtSafeAreaParams,
 ) -> egui::Rect {
-    let raster = calculate_crt_raster_surface(video_rect, border_crop, underscan, overscan);
+    let raster = calculate_crt_raster_surface(
+        video_rect,
+        params.border_crop,
+        params.underscan,
+        params.overscan,
+    );
     let mut min = raster.min;
     let mut max = raster.max;
     let w = video_rect.width();
     let h = video_rect.height();
 
-    // 3. Account for retro PC bezel frame if active (CRT is recessed inside plastic chassis)
-    if retro_pc_frame {
-        // In retro PC frame mode, the bezel frame occupies roughly:
-        // Top ~ 6.5%, Bottom ~ 10.0%, Left/Right ~ 5.5% of the video canvas
+    if params.retro_pc_frame {
         min.y += h * 0.065;
         max.y -= h * 0.100;
         min.x += w * 0.055;
         max.x -= w * 0.055;
     }
-
-    // 4. Account for CRT glass curvature safe margins (barrel distortion curves inwards)
-    if curvature_active {
-        // Edge curvature pulls corners and outer edges inward; inset safe margins ~2.5%
+    if params.curvature_active {
         min.x += w * 0.025;
         max.x -= w * 0.025;
         min.y += h * 0.025;
         max.y -= h * 0.025;
     }
-
-    // Ensure rect is valid and non-inverted
-    if min.x >= max.x {
-        let mid = (video_rect.min.x + video_rect.max.x) * 0.5;
-        min.x = mid - 50.0;
-        max.x = mid + 50.0;
-    }
-    if min.y >= max.y {
-        let mid = (video_rect.min.y + video_rect.max.y) * 0.5;
-        min.y = mid - 50.0;
-        max.y = mid + 50.0;
-    }
-
-    egui::Rect::from_min_max(min, max)
+    clamp_non_inverted_rect(min, max, video_rect)
 }
 
 #[cfg(test)]
@@ -1223,17 +1487,19 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            result = draw_dict_popup(
-                                ui,
-                                &mut popup,
-                                video,
-                                true,
-                                under_crt,
-                                0.2,
-                                |_| crate::bank::MineStatus::Available,
-                                |_| false,
-                                false,
-                            );
+                            let cfg = PopupDrawConfig {
+                                video_rect: video,
+                                show_highlight: true,
+                                popup_under_crt: under_crt,
+                                scale: 0.2,
+                                can_clip: false,
+                            };
+                            let mut cb = PopupCallbacks {
+                                mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                                is_mined: |_: &TermEntry| false,
+                                lookup_fn: None,
+                            };
+                            result = draw_dict_popup(ui, &mut popup, &cfg, &mut cb);
                         });
                     },
                 );
@@ -1280,12 +1546,13 @@ mod tests {
         let crop = [0.05, 0.05, 0.10, 0.10]; // 5% L/R (50px), 10% T/B (80px)
         let vp = calculate_crt_popup_safe_area(
             video_rect,
-            crop,
-            [0.0, 0.0],
-            [0.0, 0.0],
-            false,
-            false,
-            1.0,
+            &CrtSafeAreaParams {
+                border_crop: crop,
+                underscan: [0.0, 0.0],
+                overscan: [0.0, 0.0],
+                retro_pc_frame: false,
+                curvature_active: false,
+            },
         );
         assert_eq!(vp.min.x, 150.0);
         assert_eq!(vp.max.x, 1050.0);
@@ -1295,12 +1562,13 @@ mod tests {
         // With retro frame and curvature
         let vp_retro = calculate_crt_popup_safe_area(
             video_rect,
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0],
-            [0.0, 0.0],
-            true,
-            true,
-            1.0,
+            &CrtSafeAreaParams {
+                border_crop: [0.0, 0.0, 0.0, 0.0],
+                underscan: [0.0, 0.0],
+                overscan: [0.0, 0.0],
+                retro_pc_frame: true,
+                curvature_active: true,
+            },
         );
         assert!(vp_retro.min.x > video_rect.min.x);
         assert!(vp_retro.max.x < video_rect.max.x);
@@ -1332,12 +1600,13 @@ mod tests {
         // Viewport with retro frame must be strictly smaller than raster surface
         let vp_retro = calculate_crt_popup_safe_area(
             video_rect,
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0],
-            [0.0, 0.0],
-            true,
-            true,
-            1.0,
+            &CrtSafeAreaParams {
+                border_crop: [0.0, 0.0, 0.0, 0.0],
+                underscan: [0.0, 0.0],
+                overscan: [0.0, 0.0],
+                retro_pc_frame: true,
+                curvature_active: true,
+            },
         );
         assert!(vp_retro.min.x > surface.min.x);
         assert!(vp_retro.max.x < surface.max.x);
@@ -1352,12 +1621,13 @@ mod tests {
         // Underscan -0.1 (shrunk by 10% -> 5% inset on left and right)
         let vp_under = calculate_crt_popup_safe_area(
             video_rect,
-            [0.0, 0.0, 0.0, 0.0],
-            [-0.1, -0.2],
-            [0.0, 0.0],
-            false,
-            false,
-            1.0,
+            &CrtSafeAreaParams {
+                border_crop: [0.0, 0.0, 0.0, 0.0],
+                underscan: [-0.1, -0.2],
+                overscan: [0.0, 0.0],
+                retro_pc_frame: false,
+                curvature_active: false,
+            },
         );
         assert!((vp_under.min.x - 50.0).abs() < 0.01);
         assert!((vp_under.max.x - 950.0).abs() < 0.01);
@@ -1367,12 +1637,13 @@ mod tests {
         // Overscan +0.05 X (shifted right by 50px)
         let vp_over = calculate_crt_popup_safe_area(
             video_rect,
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0],
-            [0.05, 0.0],
-            false,
-            false,
-            1.0,
+            &CrtSafeAreaParams {
+                border_crop: [0.0, 0.0, 0.0, 0.0],
+                underscan: [0.0, 0.0],
+                overscan: [0.05, 0.0],
+                retro_pc_frame: false,
+                curvature_active: false,
+            },
         );
         assert!((vp_over.min.x - 50.0).abs() < 0.01);
         assert!((vp_over.max.x - 1000.0).abs() < 0.01);
@@ -1524,30 +1795,26 @@ mod tests {
 
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let (action, _) = draw_dict_popup(
-                    ui,
-                    &mut popup_state,
+                let mut cb = PopupCallbacks {
+                    mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                    is_mined: |_: &TermEntry| false,
+                    lookup_fn: None,
+                };
+                let cfg = PopupDrawConfig {
                     video_rect,
-                    true,
-                    false,
-                    1.0,
-                    |_| crate::bank::MineStatus::Available,
-                    |_| false,
-                    false,
-                );
+                    show_highlight: true,
+                    popup_under_crt: false,
+                    scale: 1.0,
+                    can_clip: false,
+                };
+                let (action, _) = draw_dict_popup(ui, &mut popup_state, &cfg, &mut cb);
                 assert_eq!(action, None);
 
-                let (action_clip, _) = draw_dict_popup(
-                    ui,
-                    &mut popup_state,
-                    video_rect,
-                    true,
-                    false,
-                    1.0,
-                    |_| crate::bank::MineStatus::Available,
-                    |_| false,
-                    true,
-                );
+                let cfg_clip = PopupDrawConfig {
+                    can_clip: true,
+                    ..cfg
+                };
+                let (action_clip, _) = draw_dict_popup(ui, &mut popup_state, &cfg_clip, &mut cb);
                 assert_eq!(action_clip, None);
             });
         });
@@ -1633,17 +1900,19 @@ mod tests {
             for _ in 0..2 {
                 let _ = ctx.run(raw.clone(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = draw_dict_popup(
-                            ui,
-                            &mut state.dict.popup,
-                            screen_rect,
-                            true,
+                        let cfg = PopupDrawConfig {
+                            video_rect: screen_rect,
+                            show_highlight: true,
                             popup_under_crt,
-                            1.0,
-                            |_| crate::bank::MineStatus::Available,
-                            |_| false,
-                            false,
-                        );
+                            scale: 1.0,
+                            can_clip: false,
+                        };
+                        let mut cb = PopupCallbacks {
+                            mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                            is_mined: |_: &TermEntry| false,
+                            lookup_fn: None,
+                        };
+                        let _ = draw_dict_popup(ui, &mut state.dict.popup, &cfg, &mut cb);
                         crate::ui::dialogs::show_quit_dialog(&mut state, ctx, ui);
                     });
                 });
@@ -1688,17 +1957,19 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            let _ = draw_dict_popup(
-                                ui,
-                                &mut state.dict.popup,
-                                screen_rect,
-                                true,
+                            let cfg = PopupDrawConfig {
+                                video_rect: screen_rect,
+                                show_highlight: true,
                                 popup_under_crt,
-                                1.0,
-                                |_| crate::bank::MineStatus::Available,
-                                |_| false,
-                                false,
-                            );
+                                scale: 1.0,
+                                can_clip: false,
+                            };
+                            let mut cb = PopupCallbacks {
+                                mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                                is_mined: |_: &TermEntry| false,
+                                lookup_fn: None,
+                            };
+                            let _ = draw_dict_popup(ui, &mut state.dict.popup, &cfg, &mut cb);
                             crate::ui::dialogs::show_quit_dialog(&mut state, ctx, ui);
                         });
                     },
@@ -1719,17 +1990,19 @@ mod tests {
             for _ in 0..2 {
                 let _ = ctx.run(raw.clone(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = draw_dict_popup(
-                            ui,
-                            &mut state.dict.popup,
-                            screen_rect,
-                            true,
+                        let cfg = PopupDrawConfig {
+                            video_rect: screen_rect,
+                            show_highlight: true,
                             popup_under_crt,
-                            1.0,
-                            |_| crate::bank::MineStatus::Available,
-                            |_| false,
-                            false,
-                        );
+                            scale: 1.0,
+                            can_clip: false,
+                        };
+                        let mut cb = PopupCallbacks {
+                            mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                            is_mined: |_: &TermEntry| false,
+                            lookup_fn: None,
+                        };
+                        let _ = draw_dict_popup(ui, &mut state.dict.popup, &cfg, &mut cb);
                         crate::ui::dialogs::show_stop_stream_dialog(&mut state, ctx, ui, ctx);
                     });
                 });
@@ -1760,17 +2033,19 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            let _ = draw_dict_popup(
-                                ui,
-                                &mut state.dict.popup,
-                                screen_rect,
-                                true,
+                            let cfg = PopupDrawConfig {
+                                video_rect: screen_rect,
+                                show_highlight: true,
                                 popup_under_crt,
-                                1.0,
-                                |_| crate::bank::MineStatus::Available,
-                                |_| false,
-                                false,
-                            );
+                                scale: 1.0,
+                                can_clip: false,
+                            };
+                            let mut cb = PopupCallbacks {
+                                mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                                is_mined: |_: &TermEntry| false,
+                                lookup_fn: None,
+                            };
+                            let _ = draw_dict_popup(ui, &mut state.dict.popup, &cfg, &mut cb);
                             crate::ui::dialogs::show_stop_stream_dialog(&mut state, ctx, ui, ctx);
                         });
                     },
@@ -1857,17 +2132,19 @@ mod tests {
                 };
                 let _ = ctx.run(raw, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = draw_dict_popup(
-                            ui,
-                            &mut popup_state,
+                        let cfg = PopupDrawConfig {
                             video_rect,
-                            true,
+                            show_highlight: true,
                             popup_under_crt,
-                            1.0,
-                            |_| crate::bank::MineStatus::Available,
-                            |_| false,
-                            false,
-                        );
+                            scale: 1.0,
+                            can_clip: false,
+                        };
+                        let mut cb = PopupCallbacks {
+                            mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                            is_mined: |_: &TermEntry| false,
+                            lookup_fn: None,
+                        };
+                        let _ = draw_dict_popup(ui, &mut popup_state, &cfg, &mut cb);
                     });
                 });
                 (
@@ -2019,17 +2296,19 @@ mod tests {
                 };
                 let _ = ctx.run(raw, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = draw_dict_popup(
-                            ui,
-                            popup_state,
+                        let cfg = PopupDrawConfig {
                             video_rect,
-                            true,
-                            true,
-                            1.0,
-                            |_| crate::bank::MineStatus::Available,
-                            |_| false,
-                            false,
-                        );
+                            show_highlight: true,
+                            popup_under_crt: true,
+                            scale: 1.0,
+                            can_clip: false,
+                        };
+                        let mut cb = PopupCallbacks {
+                            mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                            is_mined: |_: &TermEntry| false,
+                            lookup_fn: None,
+                        };
+                        let _ = draw_dict_popup(ui, popup_state, &cfg, &mut cb);
                     });
                 });
                 ctx.data(|d| d.get_temp::<f32>(offset_key)).unwrap_or(0.0)
@@ -2210,18 +2489,19 @@ mod tests {
                         },
                         |ctx| {
                             egui::CentralPanel::default().show(ctx, |ui| {
-                                out = draw_dict_popup_with_lookup(
-                                    ui,
-                                    popup_state,
-                                    safe_rect,
-                                    true,
+                                let cfg = PopupDrawConfig {
+                                    video_rect: safe_rect,
+                                    show_highlight: true,
                                     popup_under_crt,
-                                    1.0,
-                                    |_| crate::bank::MineStatus::Available,
-                                    |_| false,
-                                    true,
-                                    Some(lookup),
-                                );
+                                    scale: 1.0,
+                                    can_clip: true,
+                                };
+                                let mut cb = PopupCallbacks {
+                                    mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                                    is_mined: |_: &TermEntry| false,
+                                    lookup_fn: Some(lookup),
+                                };
+                                out = draw_dict_popup_with_lookup(ui, popup_state, &cfg, &mut cb);
                             });
                         },
                     );
@@ -2512,18 +2792,19 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            let _ = draw_dict_popup_with_lookup(
-                                ui,
-                                popup_state,
-                                safe_rect,
-                                true,
-                                false,
-                                1.0,
-                                |_| crate::bank::MineStatus::Available,
-                                |_| false,
-                                false,
-                                Some(lookup),
-                            );
+                            let cfg = PopupDrawConfig {
+                                video_rect: safe_rect,
+                                show_highlight: true,
+                                popup_under_crt: false,
+                                scale: 1.0,
+                                can_clip: false,
+                            };
+                            let mut cb = PopupCallbacks {
+                                mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                                is_mined: |_: &TermEntry| false,
+                                lookup_fn: Some(lookup),
+                            };
+                            let _ = draw_dict_popup_with_lookup(ui, popup_state, &cfg, &mut cb);
                         });
                     },
                 );
@@ -2659,18 +2940,19 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            action = draw_dict_popup(
-                                ui,
-                                popup_state,
-                                screen_rect,
-                                true,
+                            let cfg = PopupDrawConfig {
+                                video_rect: screen_rect,
+                                show_highlight: true,
                                 popup_under_crt,
-                                1.0,
-                                |_| crate::bank::MineStatus::Available,
-                                |_| false,
-                                true, // can_clip = true so both + and ++ exist on layer 0
-                            )
-                            .0;
+                                scale: 1.0,
+                                can_clip: true, // so both + and ++ exist on layer 0
+                            };
+                            let mut cb = PopupCallbacks {
+                                mine_status: |_: &TermEntry| crate::bank::MineStatus::Available,
+                                is_mined: |_: &TermEntry| false,
+                                lookup_fn: None,
+                            };
+                            action = draw_dict_popup(ui, popup_state, &cfg, &mut cb).0;
                         });
                     },
                 );
@@ -2900,24 +3182,21 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let (_, p) = draw_dict_popup_with_lookup::<
-                            fn(
-                                &str,
-                                usize,
-                            )
-                                -> Option<(usize, usize, Vec<super::super::models::TermEntry>)>,
-                        >(
-                            ui,
-                            popup_state,
+                        let cfg = PopupDrawConfig {
                             video_rect,
-                            true,
-                            true,
-                            1.0,
-                            |_| mine_status,
-                            |_| mine_status != crate::bank::MineStatus::Available,
-                            true,
-                            None,
-                        );
+                            show_highlight: true,
+                            popup_under_crt: true,
+                            scale: 1.0,
+                            can_clip: true,
+                        };
+                        let mut cb = PopupCallbacks {
+                            mine_status: |_: &TermEntry| mine_status,
+                            is_mined: |_: &TermEntry| {
+                                mine_status != crate::bank::MineStatus::Available
+                            },
+                            lookup_fn: None::<NoLookupFn>,
+                        };
+                        let (_, p) = draw_dict_popup_with_lookup(ui, popup_state, &cfg, &mut cb);
                         prims = p;
                     });
                     ctx.graphics_mut(|g| {

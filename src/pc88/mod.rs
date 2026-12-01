@@ -156,7 +156,7 @@ pub enum Pc88Command {
     /// Swap or eject a floppy disk image live (`drive`: 0 for FDD1, 1 for FDD2).
     MountFdd { drive: u8, path: Option<PathBuf> },
     /// Push updated core options to Quasi88.
-    UpdateOptions(Pc88Config),
+    UpdateOptions(Box<Pc88Config>),
     /// Save the current emulator state + visual thumbnail into slot (`1..=8`).
     SaveState { slot: u8 },
     /// Load a previously saved emulator state from slot (`1..=8`).
@@ -286,36 +286,127 @@ fn resolve_entry_floppies(entry: &Pc88GameEntry) -> (Vec<PathBuf>, Vec<String>) 
     })
 }
 
+struct BackgroundScanRequest {
+    generation: u64,
+    games_dir: String,
+    selected_game: String,
+    tx: Sender<Pc88LibraryScanResult>,
+    notify_ctx: Option<egui::Context>,
+}
+
+fn run_background_library_scan(req: BackgroundScanRequest) {
+    let scan_res = library::scan_games_directory(std::path::Path::new(&req.games_dir))
+        .map_err(|e| format!("{e:#}"));
+    let selected_game_floppies = scan_res
+        .as_ref()
+        .ok()
+        .filter(|_| !req.selected_game.is_empty())
+        .and_then(|entries| entries.iter().find(|g| g.id == req.selected_game))
+        .map(|entry| {
+            let (floppies, labels) = resolve_entry_floppies(entry);
+            (req.selected_game, floppies, labels)
+        });
+    let _ = req.tx.send(Pc88LibraryScanResult {
+        generation: req.generation,
+        games_dir: req.games_dir,
+        selected_game_floppies,
+        games: scan_res,
+    });
+    if let Some(ctx) = req.notify_ctx {
+        ctx.request_repaint();
+    }
+}
+
+fn cached_game_key_matches(inputs: &[String; 5], config: &Pc88Config) -> bool {
+    inputs[0] == config.games_dir
+        && inputs[1] == config.selected_game
+        && inputs[2] == config.fdd1_path
+        && inputs[3] == config.tape_path
+        && inputs[4] == config.fdd2_path
+}
+
+fn game_key_inputs(config: &Pc88Config) -> [String; 5] {
+    [
+        config.games_dir.clone(),
+        config.selected_game.clone(),
+        config.fdd1_path.clone(),
+        config.tape_path.clone(),
+        config.fdd2_path.clone(),
+    ]
+}
+
 impl Pc88State {
+    fn clear_library_state(&mut self) {
+        self.games_list.clear();
+        self.active_game_floppies.clear();
+        self.active_game_disk_labels.clear();
+        self.library_revision = self.library_revision.wrapping_add(1);
+        self.is_scanning_library = false;
+        self.library_scan_rx = None;
+    }
+
+    fn apply_selected_game_floppies(
+        &mut self,
+        precomputed: Option<(String, Vec<PathBuf>, Vec<String>)>,
+    ) {
+        if self.config.selected_game.is_empty() {
+            return;
+        }
+        if let Some((sel_id, floppies, labels)) = precomputed {
+            if sel_id == self.config.selected_game {
+                self.active_game_floppies = floppies;
+                self.active_game_disk_labels = labels;
+                return;
+            }
+        }
+        let Some(entry) = self
+            .games_list
+            .iter()
+            .find(|g| g.id == self.config.selected_game)
+            .cloned()
+        else {
+            return;
+        };
+        let (floppies, labels) = resolve_entry_floppies(&entry);
+        self.active_game_floppies = floppies;
+        self.active_game_disk_labels = labels;
+    }
+
+    fn apply_library_scan_result(
+        &mut self,
+        result: Pc88LibraryScanResult,
+    ) -> Option<Result<usize, String>> {
+        if result.generation != self.scan_generation
+            || self.config.games_dir.trim() != result.games_dir
+        {
+            return None;
+        }
+        self.is_scanning_library = false;
+        let entries = match result.games {
+            Ok(entries) => entries,
+            Err(err) => return Some(Err(err)),
+        };
+        let count = entries.len();
+        self.games_list = entries;
+        self.library_revision = self.library_revision.wrapping_add(1);
+        self.apply_selected_game_floppies(result.selected_game_floppies);
+        Some(Ok(count))
+    }
+
     /// Rescans `config.games_dir` and populates `games_list`.
     pub fn refresh_games_list(&mut self) -> anyhow::Result<usize> {
         self.is_scanning_library = false;
         self.library_scan_rx = None;
-        let dir = self.config.games_dir.trim();
+        let dir = self.config.games_dir.trim().to_string();
         if dir.is_empty() {
-            self.games_list.clear();
-            self.active_game_floppies.clear();
-            self.active_game_disk_labels.clear();
-            self.library_revision = self.library_revision.wrapping_add(1);
+            self.clear_library_state();
             return Ok(0);
         }
-        let entries = library::scan_games_directory(std::path::Path::new(dir))?;
+        let entries = library::scan_games_directory(std::path::Path::new(&dir))?;
         let count = entries.len();
         self.games_list = entries;
         self.library_revision = self.library_revision.wrapping_add(1);
-
-        if !self.config.selected_game.is_empty() {
-            if let Some(entry) = self
-                .games_list
-                .iter()
-                .find(|g| g.id == self.config.selected_game)
-                .cloned()
-            {
-                let (floppies, labels) = resolve_entry_floppies(&entry);
-                self.active_game_floppies = floppies;
-                self.active_game_disk_labels = labels;
-            }
-        }
+        self.apply_selected_game_floppies(None);
         Ok(count)
     }
 
@@ -327,48 +418,25 @@ impl Pc88State {
     ) -> Result<(), String> {
         let dir_str = self.config.games_dir.trim().to_string();
         if dir_str.is_empty() {
-            self.games_list.clear();
-            self.active_game_floppies.clear();
-            self.active_game_disk_labels.clear();
-            self.library_revision = self.library_revision.wrapping_add(1);
-            self.is_scanning_library = false;
-            self.library_scan_rx = None;
+            self.clear_library_state();
             return Err("Please specify a PC-88 root games directory first.".to_string());
         }
 
         self.scan_generation = self.scan_generation.wrapping_add(1);
-        let generation = self.scan_generation;
-        let selected_game = self.config.selected_game.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.library_scan_rx = Some(rx);
         self.is_scanning_library = true;
 
-        let games_dir_clone = dir_str.clone();
+        let req = BackgroundScanRequest {
+            generation: self.scan_generation,
+            games_dir: dir_str,
+            selected_game: self.config.selected_game.clone(),
+            tx,
+            notify_ctx,
+        };
         let spawn_res = std::thread::Builder::new()
             .name("pc88-library-scan".to_string())
-            .spawn(move || {
-                let scan_res =
-                    library::scan_games_directory(std::path::Path::new(&games_dir_clone))
-                        .map_err(|e| format!("{e:#}"));
-                let selected_game_floppies = match &scan_res {
-                    Ok(entries) if !selected_game.is_empty() => {
-                        entries.iter().find(|g| g.id == selected_game).map(|entry| {
-                            let (floppies, labels) = resolve_entry_floppies(entry);
-                            (selected_game, floppies, labels)
-                        })
-                    }
-                    _ => None,
-                };
-                let _ = tx.send(Pc88LibraryScanResult {
-                    generation,
-                    games_dir: games_dir_clone,
-                    selected_game_floppies,
-                    games: scan_res,
-                });
-                if let Some(ctx) = notify_ctx {
-                    ctx.request_repaint();
-                }
-            });
+            .spawn(move || run_background_library_scan(req));
 
         if let Err(e) = spawn_res {
             self.is_scanning_library = false;
@@ -384,48 +452,7 @@ impl Pc88State {
         match rx.try_recv() {
             Ok(result) => {
                 self.library_scan_rx = None;
-                if result.generation != self.scan_generation
-                    || self.config.games_dir.trim() != result.games_dir
-                {
-                    return None;
-                }
-                self.is_scanning_library = false;
-                match result.games {
-                    Ok(entries) => {
-                        let count = entries.len();
-                        self.games_list = entries;
-                        self.library_revision = self.library_revision.wrapping_add(1);
-                        if !self.config.selected_game.is_empty() {
-                            if let Some((sel_id, floppies, labels)) = result.selected_game_floppies
-                            {
-                                if sel_id == self.config.selected_game {
-                                    self.active_game_floppies = floppies;
-                                    self.active_game_disk_labels = labels;
-                                } else if let Some(entry) = self
-                                    .games_list
-                                    .iter()
-                                    .find(|g| g.id == self.config.selected_game)
-                                    .cloned()
-                                {
-                                    let (floppies, labels) = resolve_entry_floppies(&entry);
-                                    self.active_game_floppies = floppies;
-                                    self.active_game_disk_labels = labels;
-                                }
-                            } else if let Some(entry) = self
-                                .games_list
-                                .iter()
-                                .find(|g| g.id == self.config.selected_game)
-                                .cloned()
-                            {
-                                let (floppies, labels) = resolve_entry_floppies(&entry);
-                                self.active_game_floppies = floppies;
-                                self.active_game_disk_labels = labels;
-                            }
-                        }
-                        Some(Ok(count))
-                    }
-                    Err(e) => Some(Err(e)),
-                }
+                self.apply_library_scan_result(result)
             }
             Err(crossbeam_channel::TryRecvError::Empty) => None,
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -533,31 +560,19 @@ impl Pc88State {
     }
 
     pub fn current_game_key(&self) -> (String, String) {
-        if let Ok(mut guard) = self.cached_game_key.lock() {
-            if let Some((ref inputs, ref cached)) = *guard {
-                if inputs[0] == self.config.games_dir
-                    && inputs[1] == self.config.selected_game
-                    && inputs[2] == self.config.fdd1_path
-                    && inputs[3] == self.config.tape_path
-                    && inputs[4] == self.config.fdd2_path
-                {
-                    return cached.clone();
-                }
-            }
-            let computed = savestate::derive_pc88_game_key(&self.config);
-            *guard = Some((
-                [
-                    self.config.games_dir.clone(),
-                    self.config.selected_game.clone(),
-                    self.config.fdd1_path.clone(),
-                    self.config.tape_path.clone(),
-                    self.config.fdd2_path.clone(),
-                ],
-                computed.clone(),
-            ));
-            return computed;
+        let Ok(mut guard) = self.cached_game_key.lock() else {
+            return savestate::derive_pc88_game_key(&self.config);
+        };
+        if let Some(cached) = guard
+            .as_ref()
+            .filter(|(inputs, _)| cached_game_key_matches(inputs, &self.config))
+            .map(|(_, cached)| cached.clone())
+        {
+            return cached;
         }
-        savestate::derive_pc88_game_key(&self.config)
+        let computed = savestate::derive_pc88_game_key(&self.config);
+        *guard = Some((game_key_inputs(&self.config), computed.clone()));
+        computed
     }
 
     pub fn ensure_slots_cache(&mut self) -> (String, String) {

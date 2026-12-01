@@ -168,6 +168,13 @@ pub struct AvatarFramingMetrics {
     pub bust_bottom_y: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BustCameraParams {
+    pub aspect: f32,
+    pub zoom: f32,
+    pub offset_y: f32,
+}
+
 pub struct LoadedVrmAsset {
     pub title: String,
     pub is_vrm0: bool,
@@ -223,10 +230,37 @@ pub fn load_vrm_from_path(path: &Path) -> Result<LoadedVrmAsset> {
     load_vrm_from_bytes(&bytes)
 }
 
-pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
-    let (document, buffers, images) =
-        gltf::import_slice(bytes).context("Failed to parse VRM / glTF 2.0 binary container")?;
+struct SceneHierarchy {
+    nodes: Vec<VrmNodeDef>,
+    topological_order: Vec<usize>,
+    node_to_mesh: Vec<Option<usize>>,
+}
 
+struct VrmExtensionData {
+    title: String,
+    humanoid: HumanoidBoneTable,
+    preset_expressions: [ExpressionBinding; VRM_PRESET_COUNT],
+    arkit_expressions: [ExpressionBinding; ARKIT_BLENDSHAPE_COUNT],
+    materials: Vec<MtoonMaterialDef>,
+    spring_colliders: Vec<SpringColliderDef>,
+    spring_links: Vec<SpringJointLink>,
+}
+
+impl VrmExtensionData {
+    fn new(materials: Vec<MtoonMaterialDef>) -> Self {
+        Self {
+            title: "VRM Avatar".to_string(),
+            humanoid: HumanoidBoneTable::default(),
+            preset_expressions: std::array::from_fn(|_| ExpressionBinding::default()),
+            arkit_expressions: std::array::from_fn(|_| ExpressionBinding::default()),
+            materials,
+            spring_colliders: Vec::new(),
+            spring_links: Vec::new(),
+        }
+    }
+}
+
+fn detect_vrm_header(document: &gltf::Document) -> AssetMetadataHeader {
     let is_vrm1 = document.extension_value("VRMC_vrm").is_some();
     let is_vrm0 = !is_vrm1 && document.extension_value("VRM").is_some();
     let root_transform = if is_vrm0 {
@@ -234,16 +268,96 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
     } else {
         Mat4::IDENTITY
     };
+    AssetMetadataHeader {
+        is_vrm0,
+        root_transform,
+    }
+}
 
-    // 1. Scene node hierarchy & topological traversal
+pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
+    let (document, buffers, images) =
+        gltf::import_slice(bytes).context("Failed to parse VRM / glTF 2.0 binary container")?;
+    let header = detect_vrm_header(&document);
+    let hierarchy = parse_scene_hierarchy(&document, header.root_transform)?;
+    let textures = decode_gltf_textures(&document, images);
+    let mut ext = VrmExtensionData::new(parse_gltf_materials(&document));
+    parse_vrm_extensions(&document, &hierarchy, &mut ext);
+
+    let (primitives, max_vertex_world_y) =
+        build_all_primitives(&document, &buffers, &hierarchy.nodes, ext.materials.len())?;
+    if ext.materials.is_empty() {
+        ext.materials.push(MtoonMaterialDef::default());
+    }
+    let draw_order = compute_primitive_draw_order(&primitives, &ext.materials);
+    let framing = compute_avatar_framing(&hierarchy.nodes, &ext.humanoid, max_vertex_world_y);
+    Ok(assemble_loaded_asset(
+        header,
+        hierarchy,
+        ext,
+        LoadedMeshData {
+            textures,
+            primitives,
+            draw_order,
+            framing,
+        },
+    ))
+}
+
+struct LoadedMeshData {
+    textures: Vec<DecodedRgbaTexture>,
+    primitives: Vec<VrmPrimitiveCpu>,
+    draw_order: Vec<usize>,
+    framing: AvatarFramingMetrics,
+}
+
+struct AssetMetadataHeader {
+    is_vrm0: bool,
+    root_transform: Mat4,
+}
+
+fn assemble_loaded_asset(
+    header: AssetMetadataHeader,
+    hierarchy: SceneHierarchy,
+    ext: VrmExtensionData,
+    mesh_data: LoadedMeshData,
+) -> LoadedVrmAsset {
+    let has_any_arkit_binds = ext.arkit_expressions.iter().any(|e| !e.binds.is_empty());
+    LoadedVrmAsset {
+        title: ext.title,
+        is_vrm0: header.is_vrm0,
+        root_transform: header.root_transform,
+        nodes: hierarchy.nodes,
+        topological_order: hierarchy.topological_order,
+        humanoid: ext.humanoid,
+        preset_expressions: ext.preset_expressions,
+        arkit_expressions: ext.arkit_expressions,
+        has_any_arkit_binds,
+        textures: mesh_data.textures,
+        materials: ext.materials,
+        primitives: mesh_data.primitives,
+        draw_order: mesh_data.draw_order,
+        spring_colliders: ext.spring_colliders,
+        spring_links: ext.spring_links,
+        framing: mesh_data.framing,
+    }
+}
+
+struct RawNodeGraph {
+    parents: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+    local_trs: Vec<(Vec3, Quat, Vec3)>,
+    node_to_mesh: Vec<Option<usize>>,
+}
+
+fn collect_node_graph(document: &gltf::Document) -> Result<RawNodeGraph> {
     let node_count = document.nodes().len();
     if node_count == 0 {
         return Err(anyhow!("VRM file contains zero scene nodes"));
     }
-
     let mut parents = vec![None; node_count];
-    let mut children_vec = vec![Vec::new(); node_count];
+    let mut children = vec![Vec::new(); node_count];
     let mut local_trs = Vec::with_capacity(node_count);
+    let mut node_to_mesh = vec![None; node_count];
 
     for node in document.nodes() {
         let idx = node.index();
@@ -253,37 +367,89 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
             Quat::from_array(r).normalize(),
             Vec3::from_array(s),
         ));
+        node_to_mesh[idx] = node.mesh().map(|m| m.index());
         for child in node.children() {
             parents[child.index()] = Some(idx);
-            children_vec[idx].push(child.index());
+            children[idx].push(child.index());
         }
     }
+    Ok(RawNodeGraph {
+        parents,
+        children,
+        local_trs,
+        node_to_mesh,
+    })
+}
 
-    let mut topological_order = Vec::with_capacity(node_count);
+fn parse_scene_hierarchy(
+    document: &gltf::Document,
+    root_transform: Mat4,
+) -> Result<SceneHierarchy> {
+    let graph = collect_node_graph(document)?;
+    let topological_order = build_topological_order(&graph.parents, &graph.children);
+    let rest_world = compute_rest_world_matrices(
+        &topological_order,
+        &graph.parents,
+        &graph.local_trs,
+        root_transform,
+    );
+    let nodes = (0..graph.parents.len())
+        .map(|idx| {
+            let (t, r, s) = graph.local_trs[idx];
+            let (_, wr, _) = rest_world[idx].to_scale_rotation_translation();
+            VrmNodeDef {
+                parent: graph.parents[idx],
+                children: graph.children[idx].clone(),
+                rest_translation: t,
+                rest_rotation: r,
+                rest_scale: s,
+                rest_world_matrix: rest_world[idx],
+                rest_world_rotation: wr.normalize(),
+            }
+        })
+        .collect();
+
+    Ok(SceneHierarchy {
+        nodes,
+        topological_order,
+        node_to_mesh: graph.node_to_mesh,
+    })
+}
+
+fn build_topological_order(parents: &[Option<usize>], children: &[Vec<usize>]) -> Vec<usize> {
+    let node_count = parents.len();
+    let mut order = Vec::with_capacity(node_count);
     let mut visited = vec![false; node_count];
-    fn visit_dfs(u: usize, children: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
-        if visited[u] {
-            return;
-        }
-        visited[u] = true;
-        order.push(u);
-        for &c in &children[u] {
-            visit_dfs(c, children, visited, order);
+    for (i, parent) in parents.iter().enumerate() {
+        if parent.is_none() {
+            visit_node_dfs(i, children, &mut visited, &mut order);
         }
     }
     for i in 0..node_count {
-        if parents[i].is_none() {
-            visit_dfs(i, &children_vec, &mut visited, &mut topological_order);
-        }
+        visit_node_dfs(i, children, &mut visited, &mut order);
     }
-    for i in 0..node_count {
-        if !visited[i] {
-            visit_dfs(i, &children_vec, &mut visited, &mut topological_order);
-        }
-    }
+    order
+}
 
-    let mut rest_world = vec![Mat4::IDENTITY; node_count];
-    for &idx in &topological_order {
+fn visit_node_dfs(u: usize, children: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
+    if visited[u] {
+        return;
+    }
+    visited[u] = true;
+    order.push(u);
+    for &c in &children[u] {
+        visit_node_dfs(c, children, visited, order);
+    }
+}
+
+fn compute_rest_world_matrices(
+    topo_order: &[usize],
+    parents: &[Option<usize>],
+    local_trs: &[(Vec3, Quat, Vec3)],
+    root_transform: Mat4,
+) -> Vec<Mat4> {
+    let mut rest_world = vec![Mat4::IDENTITY; parents.len()];
+    for &idx in topo_order {
         let (t, r, s) = local_trs[idx];
         let local = Mat4::from_scale_rotation_translation(s, r, t);
         let parent_m = parents[idx]
@@ -291,100 +457,51 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
             .unwrap_or(root_transform);
         rest_world[idx] = parent_m * local;
     }
+    rest_world
+}
 
-    let mut nodes = Vec::with_capacity(node_count);
-    for idx in 0..node_count {
-        let (t, r, s) = local_trs[idx];
-        let (_, wr, _) = rest_world[idx].to_scale_rotation_translation();
-        nodes.push(VrmNodeDef {
-            parent: parents[idx],
-            children: children_vec[idx].clone(),
-            rest_translation: t,
-            rest_rotation: r,
-            rest_scale: s,
-            rest_world_matrix: rest_world[idx],
-            rest_world_rotation: wr.normalize(),
-        });
-    }
-
-    // Map glTF node -> mesh index (needed for VRM 1.0 morphTargetBinds & mesh instantiation)
-    let mut node_to_mesh = vec![None; node_count];
-    let mut mesh_to_primary_node = vec![None; document.meshes().len()];
-    for node in document.nodes() {
-        if let Some(mesh) = node.mesh() {
-            node_to_mesh[node.index()] = Some(mesh.index());
-            if mesh_to_primary_node[mesh.index()].is_none() {
-                mesh_to_primary_node[mesh.index()] = Some(node.index());
-            }
-        }
-    }
-
-    // 2. Decode textures to RGBA8
+fn decode_gltf_textures(
+    document: &gltf::Document,
+    images: Vec<gltf::image::Data>,
+) -> Vec<DecodedRgbaTexture> {
     let gltf_images: Vec<DecodedRgbaTexture> = images.into_iter().map(convert_gltf_image).collect();
-    let mut textures = Vec::with_capacity(document.textures().len());
-    for tex in document.textures() {
-        let img_idx = tex.source().index();
-        if let Some(decoded) = gltf_images.get(img_idx) {
-            textures.push(decoded.clone());
-        } else {
-            textures.push(DecodedRgbaTexture {
-                width: 1,
-                height: 1,
-                rgba: vec![255, 255, 255, 255],
-            });
-        }
-    }
+    document
+        .textures()
+        .map(|tex| {
+            gltf_images
+                .get(tex.source().index())
+                .cloned()
+                .unwrap_or_else(|| DecodedRgbaTexture {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 255, 255, 255],
+                })
+        })
+        .collect()
+}
 
-    // 3. Parse materials (MToon 1.0, MToon 0.x, or glTF PBR fallback)
-    let mut materials = parse_gltf_materials(&document);
-
-    // 4. Parse VRM 1.0 or VRM 0.x metadata, humanoid bones, expressions, and SpringBones
-    let mut title = "VRM Avatar".to_string();
-    let mut humanoid = HumanoidBoneTable::default();
-    let mut preset_expressions: [ExpressionBinding; VRM_PRESET_COUNT] =
-        std::array::from_fn(|_| ExpressionBinding::default());
-    let mut arkit_expressions: [ExpressionBinding; ARKIT_BLENDSHAPE_COUNT] =
-        std::array::from_fn(|_| ExpressionBinding::default());
-    let mut spring_colliders = Vec::new();
-    let mut spring_links = Vec::new();
-
+fn parse_vrm_extensions(
+    document: &gltf::Document,
+    hierarchy: &SceneHierarchy,
+    ext: &mut VrmExtensionData,
+) {
     if let Some(vrm1_val) = document.extension_value("VRMC_vrm") {
-        parse_vrm1_extension(
-            vrm1_val,
-            &node_to_mesh,
-            &mut title,
-            &mut humanoid,
-            &mut preset_expressions,
-            &mut arkit_expressions,
-        );
+        parse_vrm1_extension(vrm1_val, &hierarchy.node_to_mesh, ext);
         if let Some(sb_val) = document.extension_value("VRMC_springBone") {
-            parse_vrm1_springbones(
-                sb_val,
-                &nodes,
-                &topological_order,
-                &mut spring_colliders,
-                &mut spring_links,
-            );
+            parse_vrm1_springbones(sb_val, hierarchy, ext);
         }
     } else if let Some(vrm0_val) = document.extension_value("VRM") {
-        parse_vrm0_extension(
-            vrm0_val,
-            &nodes,
-            &topological_order,
-            &mut title,
-            &mut humanoid,
-            &mut preset_expressions,
-            &mut arkit_expressions,
-            &mut materials,
-            &mut spring_colliders,
-            &mut spring_links,
-        );
+        parse_vrm0_extension(vrm0_val, hierarchy, ext);
     }
+}
 
-    let has_any_arkit_binds = arkit_expressions.iter().any(|e| !e.binds.is_empty());
-
-    // 5. Parse skins & mesh primitives (including packed morph target delta arrays)
-    let skins = parse_skins(&document, &buffers);
+fn build_all_primitives(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    nodes: &[VrmNodeDef],
+    material_count: usize,
+) -> Result<(Vec<VrmPrimitiveCpu>, f32)> {
+    let skins = parse_skins(document, buffers);
     let mut primitives = Vec::new();
     let mut max_vertex_world_y = f32::NEG_INFINITY;
 
@@ -392,26 +509,20 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
         let Some(mesh) = node.mesh() else {
             continue;
         };
-        let node_idx = node.index();
-        let mesh_idx = mesh.index();
+        let info = PrimitiveNodeInfo {
+            mesh_idx: mesh.index(),
+            node_idx: node.index(),
+            node_world: nodes[node.index()].rest_world_matrix,
+            material_count,
+        };
         let skin_opt = node.skin().and_then(|s| skins.get(s.index()));
-        let node_world = nodes[node_idx].rest_world_matrix;
-
-        for prim in mesh.primitives() {
-            if prim.mode() != gltf::mesh::Mode::Triangles {
-                continue;
-            }
-            if let Some(built) = build_primitive_cpu(
-                &prim,
-                mesh_idx,
-                node_idx,
-                skin_opt,
-                &nodes,
-                node_world,
-                materials.len(),
-                &buffers,
-                &mut max_vertex_world_y,
-            ) {
+        for prim in mesh
+            .primitives()
+            .filter(|p| p.mode() == gltf::mesh::Mode::Triangles)
+        {
+            if let Some(raw) = extract_primitive_mesh_data(&prim, buffers) {
+                let (built, prim_max_y) = build_primitive_cpu(raw, &info, skin_opt, nodes);
+                max_vertex_world_y = max_vertex_world_y.max(prim_max_y);
                 primitives.push(built);
             }
         }
@@ -420,13 +531,13 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
     if primitives.is_empty() {
         return Err(anyhow!("VRM file contains no renderable triangle meshes"));
     }
+    Ok((primitives, max_vertex_world_y))
+}
 
-    // Ensure default material exists if any primitive had `material: None`
-    if materials.is_empty() {
-        materials.push(MtoonMaterialDef::default());
-    }
-
-    // Sort draw order: Opaque -> Mask -> Blend (ascending by `render_queue`)
+fn compute_primitive_draw_order(
+    primitives: &[VrmPrimitiveCpu],
+    materials: &[MtoonMaterialDef],
+) -> Vec<usize> {
     let mut draw_order: Vec<usize> = (0..primitives.len()).collect();
     draw_order.sort_by_key(|&prim_i| {
         let mat = &materials[primitives[prim_i].material_idx];
@@ -437,76 +548,18 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<LoadedVrmAsset> {
         };
         (bucket, mat.render_queue, prim_i)
     });
-
-    // 6. Compute automatic bust-up camera framing from humanoid head/neck/chest rest positions
-    let framing = compute_avatar_framing(&nodes, &humanoid, max_vertex_world_y);
-
-    Ok(LoadedVrmAsset {
-        title,
-        is_vrm0,
-        root_transform,
-        nodes,
-        topological_order,
-        humanoid,
-        preset_expressions,
-        arkit_expressions,
-        has_any_arkit_binds,
-        textures,
-        materials,
-        primitives,
-        draw_order,
-        spring_colliders,
-        spring_links,
-        framing,
-    })
+    draw_order
 }
 
 fn convert_gltf_image(img: gltf::image::Data) -> DecodedRgbaTexture {
-    use gltf::image::Format;
     let w = img.width.max(1);
     let h = img.height.max(1);
     let px_count = (w * h) as usize;
     let mut rgba = Vec::with_capacity(px_count * 4);
-
-    match img.format {
-        Format::R8G8B8A8 => {
-            rgba.extend_from_slice(&img.pixels);
-        }
-        Format::R8G8B8 => {
-            for c in img.pixels.chunks_exact(3) {
-                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-        }
-        Format::R8G8 => {
-            for c in img.pixels.chunks_exact(2) {
-                rgba.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
-            }
-        }
-        Format::R8 => {
-            for &v in &img.pixels {
-                rgba.extend_from_slice(&[v, v, v, 255]);
-            }
-        }
-        Format::R16G16B16A16 => {
-            for c in img.pixels.chunks_exact(8) {
-                rgba.push(c[1]);
-                rgba.push(c[3]);
-                rgba.push(c[5]);
-                rgba.push(c[7]);
-            }
-        }
-        Format::R16G16B16 => {
-            for c in img.pixels.chunks_exact(6) {
-                rgba.extend_from_slice(&[c[1], c[3], c[5], 255]);
-            }
-        }
-        _ => {}
-    }
-
+    decode_gltf_pixels(img.format, &img.pixels, &mut rgba);
     if rgba.len() != px_count * 4 {
         rgba.resize(px_count * 4, 255);
     }
-
     DecodedRgbaTexture {
         width: w,
         height: h,
@@ -514,135 +567,163 @@ fn convert_gltf_image(img: gltf::image::Data) -> DecodedRgbaTexture {
     }
 }
 
-fn parse_gltf_materials(document: &gltf::Document) -> Vec<MtoonMaterialDef> {
-    let mut out = Vec::with_capacity(document.materials().len().max(1));
-
-    for mat in document.materials() {
-        let mut def = MtoonMaterialDef::default();
-        let pbr = mat.pbr_metallic_roughness();
-        def.base_color = pbr.base_color_factor();
-        def.main_tex = pbr.base_color_texture().map(|t| t.texture().index());
-        def.shade_color = [
-            def.base_color[0] * 0.80,
-            def.base_color[1] * 0.76,
-            def.base_color[2] * 0.82,
-        ];
-        def.shade_tex = def.main_tex;
-        def.double_sided = mat.double_sided();
-        def.alpha_cutoff = mat.alpha_cutoff().unwrap_or(0.5);
-        match mat.alpha_mode() {
-            gltf::material::AlphaMode::Opaque => {
-                def.alpha_mode = AlphaModeKind::Opaque;
-                def.z_write = true;
-                def.render_queue = 2000;
-            }
-            gltf::material::AlphaMode::Mask => {
-                def.alpha_mode = AlphaModeKind::Mask;
-                def.z_write = true;
-                def.render_queue = 2450;
-            }
-            gltf::material::AlphaMode::Blend => {
-                def.alpha_mode = AlphaModeKind::Blend;
-                def.z_write = false;
-                def.render_queue = 3000;
+fn decode_gltf_pixels(format: gltf::image::Format, pixels: &[u8], rgba: &mut Vec<u8>) {
+    use gltf::image::Format;
+    match format {
+        Format::R8G8B8A8 => rgba.extend_from_slice(pixels),
+        Format::R8G8B8 => {
+            for c in pixels.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
             }
         }
-
-        if let Some(mtoon) = mat.extension_value("VRMC_materials_mtoon") {
-            if let Some(sc) = mtoon
-                .get("shadeColorFactor")
-                .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
-            {
-                def.shade_color = sc;
-            }
-            if let Some(idx) = mtoon
-                .get("shadeMultiplyTexture")
-                .and_then(|v| v.get("index"))
-                .and_then(|v| v.as_u64())
-            {
-                def.shade_tex = Some(idx as usize);
-            }
-            if let Some(shift) = mtoon.get("shadingShiftFactor").and_then(|v| v.as_f64()) {
-                def.shading_shift = shift as f32;
-            }
-            if let Some(toony) = mtoon.get("shadingToonyFactor").and_then(|v| v.as_f64()) {
-                def.shading_toony = toony as f32;
-            }
-            if let Some(mc_idx) = mtoon
-                .get("matcapTexture")
-                .and_then(|v| v.get("index"))
-                .and_then(|v| v.as_u64())
-            {
-                def.matcap_tex = Some(mc_idx as usize);
-                def.matcap_factor = [1.0, 1.0, 1.0];
-            }
-            if let Some(mcf) = mtoon
-                .get("matcapFactor")
-                .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
-            {
-                def.matcap_factor = mcf;
-            }
-            if let Some(rc) = mtoon
-                .get("parametricRimColorFactor")
-                .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
-            {
-                def.rim_color = rc;
-            }
-            if let Some(rp) = mtoon
-                .get("parametricRimFresnelPowerFactor")
-                .and_then(|v| v.as_f64())
-            {
-                def.rim_fresnel_power = rp as f32;
-            }
-            if let Some(rl) = mtoon
-                .get("parametricRimLiftFactor")
-                .and_then(|v| v.as_f64())
-            {
-                def.rim_lift = rl as f32;
-            }
-            if let Some(zw) = mtoon.get("transparentWithZWrite").and_then(|v| v.as_bool()) {
-                if def.alpha_mode == AlphaModeKind::Blend {
-                    def.z_write = zw;
-                    if zw {
-                        def.render_queue = 2550;
-                    }
-                }
-            }
-            if let Some(rq_off) = mtoon
-                .get("renderQueueOffsetNumber")
-                .and_then(|v| v.as_i64())
-            {
-                def.render_queue += rq_off as i32;
-            }
-            match mtoon.get("outlineWidthMode").and_then(|v| v.as_str()) {
-                Some("worldCoordinates") => def.outline_mode = OutlineModeKind::World,
-                Some("screenCoordinates") => def.outline_mode = OutlineModeKind::Screen,
-                _ => def.outline_mode = OutlineModeKind::None,
-            }
-            if let Some(ow) = mtoon.get("outlineWidthFactor").and_then(|v| v.as_f64()) {
-                def.outline_width = ow as f32;
-            }
-            if let Some(oc) = mtoon
-                .get("outlineColorFactor")
-                .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
-            {
-                def.outline_color = [oc[0], oc[1], oc[2], 1.0];
-            }
-            if let Some(olm) = mtoon
-                .get("outlineLightingMixFactor")
-                .and_then(|v| v.as_f64())
-            {
-                def.outline_lighting_mix = olm as f32;
+        Format::R8G8 => {
+            for c in pixels.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
             }
         }
-
-        out.push(def);
+        Format::R8 => {
+            for &v in pixels {
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        Format::R16G16B16A16 => {
+            for c in pixels.as_chunks::<8>().0 {
+                rgba.extend_from_slice(&[c[1], c[3], c[5], c[7]]);
+            }
+        }
+        Format::R16G16B16 => {
+            for c in pixels.as_chunks::<6>().0 {
+                rgba.extend_from_slice(&[c[1], c[3], c[5], 255]);
+            }
+        }
+        _ => {}
     }
+}
 
+fn parse_gltf_materials(document: &gltf::Document) -> Vec<MtoonMaterialDef> {
+    let mut out: Vec<MtoonMaterialDef> = document
+        .materials()
+        .map(|mat| parse_single_gltf_material(&mat))
+        .collect();
     if out.is_empty() {
         out.push(MtoonMaterialDef::default());
     }
     out
+}
+
+fn parse_single_gltf_material(mat: &gltf::Material<'_>) -> MtoonMaterialDef {
+    let pbr = mat.pbr_metallic_roughness();
+    let base_color = pbr.base_color_factor();
+    let main_tex = pbr.base_color_texture().map(|t| t.texture().index());
+    let (alpha_mode, z_write, render_queue) = match mat.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => (AlphaModeKind::Opaque, true, 2000),
+        gltf::material::AlphaMode::Mask => (AlphaModeKind::Mask, true, 2450),
+        gltf::material::AlphaMode::Blend => (AlphaModeKind::Blend, false, 3000),
+    };
+    let mut def = MtoonMaterialDef {
+        base_color,
+        main_tex,
+        shade_color: [
+            base_color[0] * 0.80,
+            base_color[1] * 0.76,
+            base_color[2] * 0.82,
+        ],
+        shade_tex: main_tex,
+        double_sided: mat.double_sided(),
+        alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.5),
+        alpha_mode,
+        z_write,
+        render_queue,
+        ..MtoonMaterialDef::default()
+    };
+    if let Some(mtoon) = mat.extension_value("VRMC_materials_mtoon") {
+        apply_mtoon1_shading(&mut def, mtoon);
+        apply_mtoon1_outline_and_queue(&mut def, mtoon);
+    }
+    def
+}
+
+fn json_vec3_array(val: &serde_json::Value, key: &str) -> Option<[f32; 3]> {
+    val.get(key)
+        .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+}
+
+fn json_tex_index(val: &serde_json::Value, key: &str) -> Option<usize> {
+    val.get(key)
+        .and_then(|v| v.get("index"))
+        .and_then(|v| v.as_u64())
+        .map(|i| i as usize)
+}
+
+fn json_f32(val: &serde_json::Value, key: &str) -> Option<f32> {
+    val.get(key).and_then(|v| v.as_f64()).map(|f| f as f32)
+}
+
+fn apply_mtoon1_shading(def: &mut MtoonMaterialDef, mtoon: &serde_json::Value) {
+    if let Some(sc) = json_vec3_array(mtoon, "shadeColorFactor") {
+        def.shade_color = sc;
+    }
+    if let Some(idx) = json_tex_index(mtoon, "shadeMultiplyTexture") {
+        def.shade_tex = Some(idx);
+    }
+    if let Some(shift) = json_f32(mtoon, "shadingShiftFactor") {
+        def.shading_shift = shift;
+    }
+    if let Some(toony) = json_f32(mtoon, "shadingToonyFactor") {
+        def.shading_toony = toony;
+    }
+    if let Some(mc_idx) = json_tex_index(mtoon, "matcapTexture") {
+        def.matcap_tex = Some(mc_idx);
+        def.matcap_factor = [1.0, 1.0, 1.0];
+    }
+    if let Some(mcf) = json_vec3_array(mtoon, "matcapFactor") {
+        def.matcap_factor = mcf;
+    }
+    if let Some(rc) = json_vec3_array(mtoon, "parametricRimColorFactor") {
+        def.rim_color = rc;
+    }
+    if let Some(rp) = json_f32(mtoon, "parametricRimFresnelPowerFactor") {
+        def.rim_fresnel_power = rp;
+    }
+    if let Some(rl) = json_f32(mtoon, "parametricRimLiftFactor") {
+        def.rim_lift = rl;
+    }
+}
+
+fn apply_mtoon1_outline_and_queue(def: &mut MtoonMaterialDef, mtoon: &serde_json::Value) {
+    if let Some(zw) = mtoon.get("transparentWithZWrite").and_then(|v| v.as_bool()) {
+        apply_mtoon1_zwrite(def, zw);
+    }
+    if let Some(rq_off) = mtoon
+        .get("renderQueueOffsetNumber")
+        .and_then(|v| v.as_i64())
+    {
+        def.render_queue += rq_off as i32;
+    }
+    def.outline_mode = match mtoon.get("outlineWidthMode").and_then(|v| v.as_str()) {
+        Some("worldCoordinates") => OutlineModeKind::World,
+        Some("screenCoordinates") => OutlineModeKind::Screen,
+        _ => OutlineModeKind::None,
+    };
+    if let Some(ow) = json_f32(mtoon, "outlineWidthFactor") {
+        def.outline_width = ow;
+    }
+    if let Some(oc) = json_vec3_array(mtoon, "outlineColorFactor") {
+        def.outline_color = [oc[0], oc[1], oc[2], 1.0];
+    }
+    if let Some(olm) = json_f32(mtoon, "outlineLightingMixFactor") {
+        def.outline_lighting_mix = olm;
+    }
+}
+
+fn apply_mtoon1_zwrite(def: &mut MtoonMaterialDef, zw: bool) {
+    if def.alpha_mode != AlphaModeKind::Blend {
+        return;
+    }
+    def.z_write = zw;
+    if zw {
+        def.render_queue = 2550;
+    }
 }
 
 fn assign_humanoid_bone(table: &mut HumanoidBoneTable, name: &str, node: usize) {
@@ -668,10 +749,7 @@ fn assign_humanoid_bone(table: &mut HumanoidBoneTable, name: &str, node: usize) 
 fn parse_vrm1_extension(
     val: &serde_json::Value,
     node_to_mesh: &[Option<usize>],
-    title: &mut String,
-    humanoid: &mut HumanoidBoneTable,
-    presets: &mut [ExpressionBinding; VRM_PRESET_COUNT],
-    arkit: &mut [ExpressionBinding; ARKIT_BLENDSHAPE_COUNT],
+    out: &mut VrmExtensionData,
 ) {
     if let Some(name) = val
         .get("meta")
@@ -679,249 +757,266 @@ fn parse_vrm1_extension(
         .and_then(|n| n.as_str())
         .filter(|s| !s.trim().is_empty())
     {
-        *title = name.trim().to_string();
+        out.title = name.trim().to_string();
     }
+    parse_vrm1_humanoid(val, &mut out.humanoid);
+    if let Some(exprs) = val.get("expressions") {
+        parse_vrm1_expressions(exprs, node_to_mesh, out);
+    }
+}
 
-    if let Some(bones_obj) = val
+fn parse_vrm1_humanoid(val: &serde_json::Value, humanoid: &mut HumanoidBoneTable) {
+    let Some(bones_obj) = val
         .get("humanoid")
         .and_then(|h| h.get("humanBones"))
         .and_then(|b| b.as_object())
-    {
-        for (bone_name, bone_val) in bones_obj {
-            if let Some(node_idx) = bone_val.get("node").and_then(|n| n.as_u64()) {
-                assign_humanoid_bone(humanoid, bone_name, node_idx as usize);
-            }
-        }
-    }
-
-    let parse_expr = |expr_val: &serde_json::Value| -> ExpressionBinding {
-        let mut binding = ExpressionBinding {
-            is_binary: expr_val
-                .get("isBinary")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            override_blink: expr_val
-                .get("overrideBlink")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s != "none"),
-            override_mouth: expr_val
-                .get("overrideMouth")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s != "none"),
-            binds: Vec::new(),
-        };
-        if let Some(binds) = expr_val.get("morphTargetBinds").and_then(|b| b.as_array()) {
-            for b in binds {
-                let Some(node_idx) = b.get("node").and_then(|v| v.as_u64()) else {
-                    continue;
-                };
-                let Some(target_idx) = b.get("index").and_then(|v| v.as_u64()) else {
-                    continue;
-                };
-                let weight = b.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                if let Some(Some(mesh_idx)) = node_to_mesh.get(node_idx as usize) {
-                    binding.binds.push(MorphBindDef {
-                        mesh_idx: *mesh_idx,
-                        target_idx: target_idx as usize,
-                        weight: weight.clamp(0.0, 1.0),
-                    });
-                }
-            }
-        }
-        binding
+    else {
+        return;
     };
-
-    if let Some(exprs) = val.get("expressions") {
-        if let Some(preset_obj) = exprs.get("preset").and_then(|v| v.as_object()) {
-            for (name, ev) in preset_obj {
-                if let Some(slot) = VrmPresetExpression::from_vrm_name(name) {
-                    presets[slot as usize] = parse_expr(ev);
-                }
-            }
+    for (bone_name, bone_val) in bones_obj {
+        if let Some(node_idx) = bone_val.get("node").and_then(|n| n.as_u64()) {
+            assign_humanoid_bone(humanoid, bone_name, node_idx as usize);
         }
-        if let Some(custom_obj) = exprs.get("custom").and_then(|v| v.as_object()) {
-            for (name, ev) in custom_obj {
-                if let Some(slot) = ArkitBlendshape::from_name_relaxed(name) {
-                    arkit[slot as usize] = parse_expr(ev);
-                }
+    }
+}
+
+fn parse_vrm1_expressions(
+    exprs: &serde_json::Value,
+    node_to_mesh: &[Option<usize>],
+    out: &mut VrmExtensionData,
+) {
+    if let Some(preset_obj) = exprs.get("preset").and_then(|v| v.as_object()) {
+        for (name, ev) in preset_obj {
+            if let Some(slot) = VrmPresetExpression::from_vrm_name(name) {
+                out.preset_expressions[slot as usize] =
+                    parse_vrm1_expression_binding(ev, node_to_mesh);
             }
         }
     }
+    if let Some(custom_obj) = exprs.get("custom").and_then(|v| v.as_object()) {
+        for (name, ev) in custom_obj {
+            if let Some(slot) = ArkitBlendshape::from_name_relaxed(name) {
+                out.arkit_expressions[slot as usize] =
+                    parse_vrm1_expression_binding(ev, node_to_mesh);
+            }
+        }
+    }
+}
+
+fn parse_vrm1_expression_binding(
+    expr_val: &serde_json::Value,
+    node_to_mesh: &[Option<usize>],
+) -> ExpressionBinding {
+    let binds = expr_val
+        .get("morphTargetBinds")
+        .and_then(|b| b.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| parse_vrm1_morph_bind(b, node_to_mesh))
+                .collect()
+        })
+        .unwrap_or_default();
+    ExpressionBinding {
+        is_binary: expr_val
+            .get("isBinary")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        override_blink: expr_val
+            .get("overrideBlink")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s != "none"),
+        override_mouth: expr_val
+            .get("overrideMouth")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s != "none"),
+        binds,
+    }
+}
+
+fn parse_vrm1_morph_bind(
+    b: &serde_json::Value,
+    node_to_mesh: &[Option<usize>],
+) -> Option<MorphBindDef> {
+    let node_idx = b.get("node").and_then(|v| v.as_u64())? as usize;
+    let target_idx = b.get("index").and_then(|v| v.as_u64())? as usize;
+    let mesh_idx = (*node_to_mesh.get(node_idx)?)?;
+    let weight = b.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    Some(MorphBindDef {
+        mesh_idx,
+        target_idx,
+        weight: weight.clamp(0.0, 1.0),
+    })
 }
 
 fn parse_vrm1_springbones(
     sb_val: &serde_json::Value,
-    nodes: &[VrmNodeDef],
-    topo_order: &[usize],
-    out_colliders: &mut Vec<SpringColliderDef>,
-    out_links: &mut Vec<SpringJointLink>,
+    hierarchy: &SceneHierarchy,
+    out: &mut VrmExtensionData,
 ) {
     if let Some(cols) = sb_val.get("colliders").and_then(|v| v.as_array()) {
-        for c in cols {
-            let Some(node_idx) = c.get("node").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let Some(shape_obj) = c.get("shape") else {
-                continue;
-            };
-            if let Some(sp) = shape_obj.get("sphere") {
-                let offset = sp
-                    .get("offset")
-                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
-                    .map(Vec3::from_array)
-                    .unwrap_or(Vec3::ZERO);
-                let radius = sp.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                out_colliders.push(SpringColliderDef {
-                    node_idx: node_idx as usize,
-                    shape: SpringColliderShape::Sphere { offset, radius },
-                });
-            } else if let Some(cap) = shape_obj.get("capsule") {
-                let offset = cap
-                    .get("offset")
-                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
-                    .map(Vec3::from_array)
-                    .unwrap_or(Vec3::ZERO);
-                let tail = cap
-                    .get("tail")
-                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
-                    .map(Vec3::from_array)
-                    .unwrap_or(offset);
-                let radius = cap.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                out_colliders.push(SpringColliderDef {
-                    node_idx: node_idx as usize,
-                    shape: SpringColliderShape::Capsule {
-                        offset,
-                        tail,
-                        radius,
-                    },
-                });
-            }
-        }
+        out.spring_colliders
+            .extend(cols.iter().filter_map(parse_vrm1_collider));
     }
-
-    let mut collider_groups: Vec<Vec<usize>> = Vec::new();
-    if let Some(cgs) = sb_val.get("colliderGroups").and_then(|v| v.as_array()) {
-        for cg in cgs {
-            let list = cg
-                .get("colliders")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_u64().map(|u| u as usize))
-                        .filter(|&i| i < out_colliders.len())
-                        .collect()
-                })
-                .unwrap_or_default();
-            collider_groups.push(list);
-        }
-    }
-
+    let collider_groups = parse_vrm1_collider_groups(sb_val, out.spring_colliders.len());
     if let Some(springs) = sb_val.get("springs").and_then(|v| v.as_array()) {
         for sp in springs {
-            let Some(joints) = sp.get("joints").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            if joints.len() < 2 {
-                continue;
-            }
-            let mut active_cols = Vec::new();
-            if let Some(cg_refs) = sp.get("colliderGroups").and_then(|v| v.as_array()) {
-                for r in cg_refs {
-                    if let Some(gi) = r.as_u64().and_then(|u| collider_groups.get(u as usize)) {
-                        for &ci in gi {
-                            if !active_cols.contains(&ci) {
-                                active_cols.push(ci);
-                            }
-                        }
-                    }
-                }
-            }
+            parse_vrm1_spring_chain(
+                sp,
+                &collider_groups,
+                &hierarchy.nodes,
+                &mut out.spring_links,
+            );
+        }
+    }
+    sort_links_topologically(&mut out.spring_links, &hierarchy.topological_order);
+}
 
-            for k in 0..joints.len() - 1 {
-                let j_cur = &joints[k];
-                let j_next = &joints[k + 1];
-                let (Some(n_cur), Some(n_next)) = (
-                    j_cur
-                        .get("node")
-                        .and_then(|v| v.as_u64())
-                        .map(|u| u as usize),
-                    j_next
-                        .get("node")
-                        .and_then(|v| v.as_u64())
-                        .map(|u| u as usize),
-                ) else {
-                    continue;
-                };
-                if n_cur >= nodes.len() || n_next >= nodes.len() {
-                    continue;
-                }
-                let cur_node = &nodes[n_cur];
-                let next_world_pos = nodes[n_next].rest_world_matrix.transform_point3(Vec3::ZERO);
-                let tail_in_cur = cur_node
-                    .rest_world_matrix
-                    .inverse()
-                    .transform_point3(next_world_pos);
-                let len = tail_in_cur.length();
-                if len < 1e-4 {
-                    continue;
-                }
+fn parse_vrm1_collider(c: &serde_json::Value) -> Option<SpringColliderDef> {
+    let node_idx = c.get("node").and_then(|v| v.as_u64())? as usize;
+    let shape_obj = c.get("shape")?;
+    let shape = parse_vrm1_collider_shape(shape_obj)?;
+    Some(SpringColliderDef { node_idx, shape })
+}
 
-                let stiffness = j_cur
-                    .get("stiffness")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0) as f32;
-                let gravity_power = j_cur
-                    .get("gravityPower")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as f32;
-                let gravity_dir = j_cur
-                    .get("gravityDir")
-                    .and_then(|v| serde_json::from_value::<Vec3OrXyz>(v.clone()).ok())
-                    .map(|g| g.to_vec3().normalize_or_zero())
-                    .unwrap_or(Vec3::NEG_Y);
-                let drag_force = j_cur
-                    .get("dragForce")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.4) as f32;
-                let hit_radius = j_cur
-                    .get("hitRadius")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as f32;
+fn parse_vrm1_collider_shape(shape_obj: &serde_json::Value) -> Option<SpringColliderShape> {
+    if let Some(sp) = shape_obj.get("sphere") {
+        let offset = json_vec3_array(sp, "offset")
+            .map(Vec3::from_array)
+            .unwrap_or(Vec3::ZERO);
+        let radius = json_f32(sp, "radius").unwrap_or(0.0);
+        return Some(SpringColliderShape::Sphere { offset, radius });
+    }
+    let cap = shape_obj.get("capsule")?;
+    let offset = json_vec3_array(cap, "offset")
+        .map(Vec3::from_array)
+        .unwrap_or(Vec3::ZERO);
+    let tail = json_vec3_array(cap, "tail")
+        .map(Vec3::from_array)
+        .unwrap_or(offset);
+    let radius = json_f32(cap, "radius").unwrap_or(0.0);
+    Some(SpringColliderShape::Capsule {
+        offset,
+        tail,
+        radius,
+    })
+}
 
-                out_links.push(SpringJointLink {
-                    node_idx: n_cur,
-                    parent_node_idx: cur_node.parent,
-                    local_rest_pos: cur_node.rest_translation,
-                    local_rest_rot: cur_node.rest_rotation,
-                    local_rest_scale: cur_node.rest_scale,
-                    local_bone_axis: tail_in_cur / len,
-                    bone_length: len,
-                    stiffness,
-                    gravity_power,
-                    gravity_dir,
-                    drag_force,
-                    hit_radius,
-                    collider_indices: active_cols.clone(),
-                });
+fn parse_vrm1_collider_groups(
+    sb_val: &serde_json::Value,
+    collider_count: usize,
+) -> Vec<Vec<usize>> {
+    sb_val
+        .get("colliderGroups")
+        .and_then(|v| v.as_array())
+        .map(|cgs| {
+            cgs.iter()
+                .map(|cg| {
+                    cg.get("colliders")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_u64().map(|u| u as usize))
+                                .filter(|&i| i < collider_count)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn collect_unique_group_colliders(
+    val: &serde_json::Value,
+    collider_groups: &[Vec<usize>],
+) -> Vec<usize> {
+    let mut active_cols = Vec::new();
+    let Some(cg_refs) = val.get("colliderGroups").and_then(|v| v.as_array()) else {
+        return active_cols;
+    };
+    for group in cg_refs
+        .iter()
+        .filter_map(|r| r.as_u64().and_then(|u| collider_groups.get(u as usize)))
+    {
+        for &ci in group {
+            if !active_cols.contains(&ci) {
+                active_cols.push(ci);
             }
         }
     }
-
-    sort_links_topologically(out_links, topo_order);
+    active_cols
 }
 
-#[allow(clippy::too_many_arguments)]
+fn parse_vrm1_spring_chain(
+    sp: &serde_json::Value,
+    collider_groups: &[Vec<usize>],
+    nodes: &[VrmNodeDef],
+    out_links: &mut Vec<SpringJointLink>,
+) {
+    let Some(joints) = sp.get("joints").and_then(|v| v.as_array()) else {
+        return;
+    };
+    if joints.len() < 2 {
+        return;
+    }
+    let active_cols = collect_unique_group_colliders(sp, collider_groups);
+    for pair in joints.windows(2) {
+        if let Some(link) = build_vrm1_joint_link(&pair[0], &pair[1], nodes, &active_cols) {
+            out_links.push(link);
+        }
+    }
+}
+
+fn parse_vrm1_gravity_dir(j_cur: &serde_json::Value) -> Vec3 {
+    j_cur
+        .get("gravityDir")
+        .and_then(|v| serde_json::from_value::<Vec3OrXyz>(v.clone()).ok())
+        .map(|g| g.to_vec3().normalize_or_zero())
+        .unwrap_or(Vec3::NEG_Y)
+}
+
+fn build_vrm1_joint_link(
+    j_cur: &serde_json::Value,
+    j_next: &serde_json::Value,
+    nodes: &[VrmNodeDef],
+    active_cols: &[usize],
+) -> Option<SpringJointLink> {
+    let n_cur = j_cur.get("node").and_then(|v| v.as_u64())? as usize;
+    let n_next = j_next.get("node").and_then(|v| v.as_u64())? as usize;
+    let cur_node = nodes.get(n_cur)?;
+    let next_pos = nodes
+        .get(n_next)?
+        .rest_world_matrix
+        .transform_point3(Vec3::ZERO);
+    let tail_in_cur = cur_node
+        .rest_world_matrix
+        .inverse()
+        .transform_point3(next_pos);
+    let len = tail_in_cur.length();
+    if len < 1e-4 {
+        return None;
+    }
+    Some(SpringJointLink {
+        node_idx: n_cur,
+        parent_node_idx: cur_node.parent,
+        local_rest_pos: cur_node.rest_translation,
+        local_rest_rot: cur_node.rest_rotation,
+        local_rest_scale: cur_node.rest_scale,
+        local_bone_axis: tail_in_cur / len,
+        bone_length: len,
+        stiffness: json_f32(j_cur, "stiffness").unwrap_or(1.0),
+        gravity_power: json_f32(j_cur, "gravityPower").unwrap_or(0.0),
+        gravity_dir: parse_vrm1_gravity_dir(j_cur),
+        drag_force: json_f32(j_cur, "dragForce").unwrap_or(0.4),
+        hit_radius: json_f32(j_cur, "hitRadius").unwrap_or(0.0),
+        collider_indices: active_cols.to_vec(),
+    })
+}
+
 fn parse_vrm0_extension(
     val: &serde_json::Value,
-    nodes: &[VrmNodeDef],
-    topo_order: &[usize],
-    title: &mut String,
-    humanoid: &mut HumanoidBoneTable,
-    presets: &mut [ExpressionBinding; VRM_PRESET_COUNT],
-    arkit: &mut [ExpressionBinding; ARKIT_BLENDSHAPE_COUNT],
-    materials: &mut [MtoonMaterialDef],
-    out_colliders: &mut Vec<SpringColliderDef>,
-    out_links: &mut Vec<SpringJointLink>,
+    hierarchy: &SceneHierarchy,
+    out: &mut VrmExtensionData,
 ) {
     if let Some(t) = val
         .get("meta")
@@ -929,323 +1024,360 @@ fn parse_vrm0_extension(
         .and_then(|n| n.as_str())
         .filter(|s| !s.trim().is_empty())
     {
-        *title = t.trim().to_string();
+        out.title = t.trim().to_string();
     }
+    parse_vrm0_humanoid(val, &mut out.humanoid);
+    parse_vrm0_blendshapes(val, out);
+    parse_vrm0_materials(val, &mut out.materials);
+    if let Some(sec) = val.get("secondaryAnimation") {
+        parse_vrm0_secondary_animation(sec, hierarchy, out);
+    }
+    sort_links_topologically(&mut out.spring_links, &hierarchy.topological_order);
+}
 
-    if let Some(bones_arr) = val
+fn parse_vrm0_humanoid(val: &serde_json::Value, humanoid: &mut HumanoidBoneTable) {
+    let Some(bones_arr) = val
         .get("humanoid")
         .and_then(|h| h.get("humanBones"))
         .and_then(|b| b.as_array())
-    {
-        for b in bones_arr {
-            if let (Some(name), Some(node_idx)) = (
-                b.get("bone").and_then(|v| v.as_str()),
-                b.get("node").and_then(|v| v.as_u64()),
-            ) {
-                assign_humanoid_bone(humanoid, name, node_idx as usize);
-            }
+    else {
+        return;
+    };
+    for b in bones_arr {
+        if let (Some(name), Some(node_idx)) = (
+            b.get("bone").and_then(|v| v.as_str()),
+            b.get("node").and_then(|v| v.as_u64()),
+        ) {
+            assign_humanoid_bone(humanoid, name, node_idx as usize);
         }
     }
+}
 
-    if let Some(groups) = val
+fn parse_vrm0_blendshapes(val: &serde_json::Value, out: &mut VrmExtensionData) {
+    let Some(groups) = val
         .get("blendShapeMaster")
         .and_then(|m| m.get("blendShapeGroups"))
         .and_then(|g| g.as_array())
-    {
-        for g in groups {
-            let is_binary = g.get("isBinary").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut binds = Vec::new();
-            if let Some(b_arr) = g.get("binds").and_then(|v| v.as_array()) {
-                for b in b_arr {
-                    let (Some(mesh_idx), Some(target_idx)) = (
-                        b.get("mesh").and_then(|v| v.as_u64()),
-                        b.get("index").and_then(|v| v.as_u64()),
-                    ) else {
-                        continue;
-                    };
-                    let weight_pct = b.get("weight").and_then(|v| v.as_f64()).unwrap_or(100.0);
-                    binds.push(MorphBindDef {
-                        mesh_idx: mesh_idx as usize,
-                        target_idx: target_idx as usize,
-                        weight: ((weight_pct as f32) * 0.01).clamp(0.0, 1.0),
-                    });
-                }
+    else {
+        return;
+    };
+    for g in groups {
+        let Some(binding) = parse_vrm0_blendshape_group(g) else {
+            continue;
+        };
+        let preset_name = g.get("presetName").and_then(|v| v.as_str()).unwrap_or("");
+        let custom_name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(slot) = VrmPresetExpression::from_vrm_name(preset_name)
+            .or_else(|| VrmPresetExpression::from_vrm_name(custom_name))
+        {
+            if out.preset_expressions[slot as usize].binds.is_empty() {
+                out.preset_expressions[slot as usize] = binding.clone();
             }
-            if binds.is_empty() {
-                continue;
-            }
-            let binding = ExpressionBinding {
-                binds,
-                is_binary,
-                override_blink: false,
-                override_mouth: false,
-            };
-
-            let preset_name = g.get("presetName").and_then(|v| v.as_str()).unwrap_or("");
-            let custom_name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(slot) = VrmPresetExpression::from_vrm_name(preset_name)
-                .or_else(|| VrmPresetExpression::from_vrm_name(custom_name))
-            {
-                if presets[slot as usize].binds.is_empty() {
-                    presets[slot as usize] = binding.clone();
-                }
-            }
-            if let Some(arkit_slot) = ArkitBlendshape::from_name_relaxed(custom_name) {
-                arkit[arkit_slot as usize] = binding;
-            }
+        }
+        if let Some(arkit_slot) = ArkitBlendshape::from_name_relaxed(custom_name) {
+            out.arkit_expressions[arkit_slot as usize] = binding;
         }
     }
-
-    // VRM 0.x `materialProperties`
-    if let Some(mat_props) = val.get("materialProperties").and_then(|v| v.as_array()) {
-        for (i, mp) in mat_props.iter().enumerate() {
-            let Some(def) = materials.get_mut(i) else {
-                break;
-            };
-            let shader = mp.get("shader").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(rq) = mp.get("renderQueue").and_then(|v| v.as_i64()) {
-                def.render_queue = rq as i32;
-            }
-            let floats = mp.get("floatProperties").and_then(|v| v.as_object());
-            let vecs = mp.get("vectorProperties").and_then(|v| v.as_object());
-            let texs = mp.get("textureProperties").and_then(|v| v.as_object());
-
-            let get_f = |k: &str| -> Option<f32> {
-                floats
-                    .and_then(|m| m.get(k))
-                    .and_then(|v| v.as_f64())
-                    .map(|x| x as f32)
-            };
-            let get_v4 = |k: &str| -> Option<[f32; 4]> {
-                vecs.and_then(|m| m.get(k))
-                    .and_then(|v| serde_json::from_value::<[f32; 4]>(v.clone()).ok())
-            };
-            let get_tex = |k: &str| -> Option<usize> {
-                texs.and_then(|m| m.get(k))
-                    .and_then(|v| v.as_u64())
-                    .map(|u| u as usize)
-            };
-
-            if shader.contains("MToon") || shader.contains("Unlit") {
-                if let Some(c) = get_v4("_Color") {
-                    def.base_color = c;
-                }
-                if let Some(st) = get_v4("_MainTex") {
-                    def.uv_transform = st;
-                }
-                if let Some(mt) = get_tex("_MainTex") {
-                    def.main_tex = Some(mt);
-                }
-                if let Some(sc) = get_v4("_ShadeColor") {
-                    def.shade_color = [sc[0], sc[1], sc[2]];
-                }
-                if let Some(stex) = get_tex("_ShadeTexture") {
-                    def.shade_tex = Some(stex);
-                } else {
-                    def.shade_tex = def.main_tex;
-                }
-                if let Some(shift) = get_f("_ShadeShift") {
-                    def.shading_shift = shift;
-                }
-                if let Some(toony) = get_f("_ShadeToony") {
-                    def.shading_toony = toony;
-                }
-                if let Some(mc) = get_tex("_SphereAdd") {
-                    def.matcap_tex = Some(mc);
-                    def.matcap_factor = [1.0, 1.0, 1.0];
-                }
-                if let Some(rc) = get_v4("_RimColor") {
-                    def.rim_color = [rc[0], rc[1], rc[2]];
-                }
-                if let Some(rp) = get_f("_RimFresnelPower") {
-                    def.rim_fresnel_power = rp;
-                }
-                if let Some(rl) = get_f("_RimLift") {
-                    def.rim_lift = rl;
-                }
-                if let Some(cull) = get_f("_CullMode") {
-                    def.double_sided = (cull as i32) == 0;
-                }
-                if let Some(cut) = get_f("_Cutoff") {
-                    def.alpha_cutoff = cut;
-                }
-                if let Some(bm) = get_f("_BlendMode") {
-                    match bm.round() as i32 {
-                        0 => {
-                            def.alpha_mode = AlphaModeKind::Opaque;
-                            def.z_write = true;
-                        }
-                        1 => {
-                            def.alpha_mode = AlphaModeKind::Mask;
-                            def.z_write = true;
-                        }
-                        2 => {
-                            def.alpha_mode = AlphaModeKind::Blend;
-                            def.z_write = false;
-                        }
-                        3 => {
-                            def.alpha_mode = AlphaModeKind::Blend;
-                            def.z_write = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if shader.contains("UnlitTransparentZWrite") {
-                    def.alpha_mode = AlphaModeKind::Blend;
-                    def.z_write = true;
-                }
-                let ow_mode = get_f("_OutlineWidthMode").unwrap_or(0.0).round() as i32;
-                let ow_raw = get_f("_OutlineWidth").unwrap_or(0.0);
-                match ow_mode {
-                    1 if ow_raw > 0.0 => {
-                        def.outline_mode = OutlineModeKind::World;
-                        // VRM 0.x stores `_OutlineWidth` in centimeters; convert to meters.
-                        def.outline_width = ow_raw * 0.01;
-                    }
-                    2 if ow_raw > 0.0 => {
-                        def.outline_mode = OutlineModeKind::Screen;
-                        def.outline_width = ow_raw * 0.005;
-                    }
-                    _ => {
-                        def.outline_mode = OutlineModeKind::None;
-                    }
-                }
-                if let Some(oc) = get_v4("_OutlineColor") {
-                    def.outline_color = oc;
-                }
-                let oc_mode = get_f("_OutlineColorMode").unwrap_or(0.0).round() as i32;
-                def.outline_lighting_mix = if oc_mode == 1 {
-                    get_f("_OutlineLightingMix").unwrap_or(1.0)
-                } else {
-                    0.0
-                };
-            }
-        }
-    }
-
-    // VRM 0.x `secondaryAnimation`
-    if let Some(sec) = val.get("secondaryAnimation") {
-        let mut group_map: Vec<Vec<usize>> = Vec::new();
-        if let Some(cgs) = sec.get("colliderGroups").and_then(|v| v.as_array()) {
-            for cg in cgs {
-                let mut indices = Vec::new();
-                if let Some(node_idx) = cg.get("node").and_then(|v| v.as_u64()) {
-                    if let Some(cols) = cg.get("colliders").and_then(|v| v.as_array()) {
-                        for c in cols {
-                            let offset = c
-                                .get("offset")
-                                .and_then(|v| serde_json::from_value::<Vec3OrXyz>(v.clone()).ok())
-                                .map(|o| o.to_vec3())
-                                .unwrap_or(Vec3::ZERO);
-                            let radius =
-                                c.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let idx = out_colliders.len();
-                            out_colliders.push(SpringColliderDef {
-                                node_idx: node_idx as usize,
-                                shape: SpringColliderShape::Sphere { offset, radius },
-                            });
-                            indices.push(idx);
-                        }
-                    }
-                }
-                group_map.push(indices);
-            }
-        }
-
-        if let Some(bgs) = sec.get("boneGroups").and_then(|v| v.as_array()) {
-            for bg in bgs {
-                let stiffness = bg
-                    .get("stiffiness")
-                    .or_else(|| bg.get("stiffness"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0) as f32;
-                let gravity_power = bg
-                    .get("gravityPower")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as f32;
-                let raw_grav = bg
-                    .get("gravityDir")
-                    .and_then(|v| serde_json::from_value::<Vec3OrXyz>(v.clone()).ok())
-                    .map(|g| g.to_vec3())
-                    .unwrap_or(Vec3::NEG_Y);
-                // Rotate VRM 0.x gravity direction by `R_y(PI)` to match unified `+Z` world space.
-                let gravity_dir =
-                    Vec3::new(-raw_grav.x, raw_grav.y, -raw_grav.z).normalize_or_zero();
-                let drag_force = bg.get("dragForce").and_then(|v| v.as_f64()).unwrap_or(0.4) as f32;
-                let hit_radius =
-                    bg.get("hitRadius").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
-
-                let mut active_cols = Vec::new();
-                if let Some(cg_refs) = bg.get("colliderGroups").and_then(|v| v.as_array()) {
-                    for r in cg_refs {
-                        if let Some(list) = r.as_u64().and_then(|u| group_map.get(u as usize)) {
-                            for &ci in list {
-                                if !active_cols.contains(&ci) {
-                                    active_cols.push(ci);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(roots) = bg.get("bones").and_then(|v| v.as_array()) {
-                    for r in roots {
-                        let Some(root_idx) = r.as_u64().map(|u| u as usize) else {
-                            continue;
-                        };
-                        add_vrm0_spring_subtree(
-                            root_idx,
-                            nodes,
-                            stiffness,
-                            gravity_power,
-                            gravity_dir,
-                            drag_force,
-                            hit_radius,
-                            &active_cols,
-                            out_links,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    sort_links_topologically(out_links, topo_order);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_vrm0_spring_subtree(
-    node_idx: usize,
-    nodes: &[VrmNodeDef],
+fn parse_vrm0_blendshape_group(g: &serde_json::Value) -> Option<ExpressionBinding> {
+    let binds: Vec<MorphBindDef> = g
+        .get("binds")
+        .and_then(|v| v.as_array())?
+        .iter()
+        .filter_map(|b| {
+            let mesh_idx = b.get("mesh").and_then(|v| v.as_u64())? as usize;
+            let target_idx = b.get("index").and_then(|v| v.as_u64())? as usize;
+            let weight_pct = b.get("weight").and_then(|v| v.as_f64()).unwrap_or(100.0);
+            Some(MorphBindDef {
+                mesh_idx,
+                target_idx,
+                weight: ((weight_pct as f32) * 0.01).clamp(0.0, 1.0),
+            })
+        })
+        .collect();
+    if binds.is_empty() {
+        return None;
+    }
+    Some(ExpressionBinding {
+        binds,
+        is_binary: g.get("isBinary").and_then(|v| v.as_bool()).unwrap_or(false),
+        override_blink: false,
+        override_mouth: false,
+    })
+}
+
+fn parse_vrm0_materials(val: &serde_json::Value, materials: &mut [MtoonMaterialDef]) {
+    let Some(mat_props) = val.get("materialProperties").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for (def, mp) in materials.iter_mut().zip(mat_props) {
+        apply_vrm0_material_props(def, mp);
+    }
+}
+
+fn vrm0_prop_f32(mp: &serde_json::Value, key: &str) -> Option<f32> {
+    mp.get("floatProperties")
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_f64())
+        .map(|x| x as f32)
+}
+
+fn vrm0_prop_v4(mp: &serde_json::Value, key: &str) -> Option<[f32; 4]> {
+    mp.get("vectorProperties")
+        .and_then(|m| m.get(key))
+        .and_then(|v| serde_json::from_value::<[f32; 4]>(v.clone()).ok())
+}
+
+fn vrm0_prop_tex(mp: &serde_json::Value, key: &str) -> Option<usize> {
+    mp.get("textureProperties")
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_u64())
+        .map(|u| u as usize)
+}
+
+fn apply_vrm0_material_props(def: &mut MtoonMaterialDef, mp: &serde_json::Value) {
+    if let Some(rq) = mp.get("renderQueue").and_then(|v| v.as_i64()) {
+        def.render_queue = rq as i32;
+    }
+    let shader = mp.get("shader").and_then(|v| v.as_str()).unwrap_or("");
+    if !shader.contains("MToon") && !shader.contains("Unlit") {
+        return;
+    }
+    apply_vrm0_mtoon_surface(def, mp);
+    apply_vrm0_mtoon_blend_and_outline(def, mp, shader);
+}
+
+fn apply_vrm0_mtoon_surface(def: &mut MtoonMaterialDef, mp: &serde_json::Value) {
+    if let Some(c) = vrm0_prop_v4(mp, "_Color") {
+        def.base_color = c;
+    }
+    if let Some(st) = vrm0_prop_v4(mp, "_MainTex") {
+        def.uv_transform = st;
+    }
+    if let Some(mt) = vrm0_prop_tex(mp, "_MainTex") {
+        def.main_tex = Some(mt);
+    }
+    if let Some(sc) = vrm0_prop_v4(mp, "_ShadeColor") {
+        def.shade_color = [sc[0], sc[1], sc[2]];
+    }
+    def.shade_tex = vrm0_prop_tex(mp, "_ShadeTexture").or(def.main_tex);
+    if let Some(shift) = vrm0_prop_f32(mp, "_ShadeShift") {
+        def.shading_shift = shift;
+    }
+    if let Some(toony) = vrm0_prop_f32(mp, "_ShadeToony") {
+        def.shading_toony = toony;
+    }
+    if let Some(mc) = vrm0_prop_tex(mp, "_SphereAdd") {
+        def.matcap_tex = Some(mc);
+        def.matcap_factor = [1.0, 1.0, 1.0];
+    }
+    if let Some(rc) = vrm0_prop_v4(mp, "_RimColor") {
+        def.rim_color = [rc[0], rc[1], rc[2]];
+    }
+    if let Some(rp) = vrm0_prop_f32(mp, "_RimFresnelPower") {
+        def.rim_fresnel_power = rp;
+    }
+    if let Some(rl) = vrm0_prop_f32(mp, "_RimLift") {
+        def.rim_lift = rl;
+    }
+}
+
+fn apply_vrm0_mtoon_blend_and_outline(
+    def: &mut MtoonMaterialDef,
+    mp: &serde_json::Value,
+    shader: &str,
+) {
+    if let Some(cull) = vrm0_prop_f32(mp, "_CullMode") {
+        def.double_sided = (cull as i32) == 0;
+    }
+    if let Some(cut) = vrm0_prop_f32(mp, "_Cutoff") {
+        def.alpha_cutoff = cut;
+    }
+    if let Some(bm) = vrm0_prop_f32(mp, "_BlendMode") {
+        apply_vrm0_blend_mode(def, bm.round() as i32);
+    }
+    if shader.contains("UnlitTransparentZWrite") {
+        def.alpha_mode = AlphaModeKind::Blend;
+        def.z_write = true;
+    }
+    apply_vrm0_outline_props(def, mp);
+}
+
+fn apply_vrm0_blend_mode(def: &mut MtoonMaterialDef, mode: i32) {
+    match mode {
+        0 => {
+            def.alpha_mode = AlphaModeKind::Opaque;
+            def.z_write = true;
+        }
+        1 => {
+            def.alpha_mode = AlphaModeKind::Mask;
+            def.z_write = true;
+        }
+        2 => {
+            def.alpha_mode = AlphaModeKind::Blend;
+            def.z_write = false;
+        }
+        3 => {
+            def.alpha_mode = AlphaModeKind::Blend;
+            def.z_write = true;
+        }
+        _ => {}
+    }
+}
+
+fn apply_vrm0_outline_props(def: &mut MtoonMaterialDef, mp: &serde_json::Value) {
+    let ow_mode = vrm0_prop_f32(mp, "_OutlineWidthMode")
+        .unwrap_or(0.0)
+        .round() as i32;
+    let ow_raw = vrm0_prop_f32(mp, "_OutlineWidth").unwrap_or(0.0);
+    match ow_mode {
+        1 if ow_raw > 0.0 => {
+            def.outline_mode = OutlineModeKind::World;
+            def.outline_width = ow_raw * 0.01;
+        }
+        2 if ow_raw > 0.0 => {
+            def.outline_mode = OutlineModeKind::Screen;
+            def.outline_width = ow_raw * 0.005;
+        }
+        _ => def.outline_mode = OutlineModeKind::None,
+    }
+    if let Some(oc) = vrm0_prop_v4(mp, "_OutlineColor") {
+        def.outline_color = oc;
+    }
+    let oc_mode = vrm0_prop_f32(mp, "_OutlineColorMode")
+        .unwrap_or(0.0)
+        .round() as i32;
+    def.outline_lighting_mix = if oc_mode == 1 {
+        vrm0_prop_f32(mp, "_OutlineLightingMix").unwrap_or(1.0)
+    } else {
+        0.0
+    };
+}
+
+struct SpringBoneGroupParams {
     stiffness: f32,
     gravity_power: f32,
     gravity_dir: Vec3,
     drag_force: f32,
     hit_radius: f32,
-    colliders: &[usize],
+    colliders: Vec<usize>,
+}
+
+fn parse_vrm0_secondary_animation(
+    sec: &serde_json::Value,
+    hierarchy: &SceneHierarchy,
+    out: &mut VrmExtensionData,
+) {
+    let group_map = parse_vrm0_collider_groups(sec, &mut out.spring_colliders);
+    let Some(bgs) = sec.get("boneGroups").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for bg in bgs {
+        parse_vrm0_bone_group(bg, &group_map, &hierarchy.nodes, &mut out.spring_links);
+    }
+}
+
+fn parse_vrm0_collider_groups(
+    sec: &serde_json::Value,
+    out_colliders: &mut Vec<SpringColliderDef>,
+) -> Vec<Vec<usize>> {
+    let Some(cgs) = sec.get("colliderGroups").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    cgs.iter()
+        .map(|cg| parse_single_vrm0_collider_group(cg, out_colliders))
+        .collect()
+}
+
+fn parse_single_vrm0_collider_group(
+    cg: &serde_json::Value,
+    out_colliders: &mut Vec<SpringColliderDef>,
+) -> Vec<usize> {
+    let Some(node_idx) = cg.get("node").and_then(|v| v.as_u64()) else {
+        return Vec::new();
+    };
+    let Some(cols) = cg.get("colliders").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    cols.iter()
+        .map(|c| {
+            let offset = c
+                .get("offset")
+                .and_then(|v| serde_json::from_value::<Vec3OrXyz>(v.clone()).ok())
+                .map(|o| o.to_vec3())
+                .unwrap_or(Vec3::ZERO);
+            let radius = json_f32(c, "radius").unwrap_or(0.0);
+            let idx = out_colliders.len();
+            out_colliders.push(SpringColliderDef {
+                node_idx: node_idx as usize,
+                shape: SpringColliderShape::Sphere { offset, radius },
+            });
+            idx
+        })
+        .collect()
+}
+
+fn parse_vrm0_bone_group(
+    bg: &serde_json::Value,
+    group_map: &[Vec<usize>],
+    nodes: &[VrmNodeDef],
+    out_links: &mut Vec<SpringJointLink>,
+) {
+    let raw_grav = bg
+        .get("gravityDir")
+        .and_then(|v| serde_json::from_value::<Vec3OrXyz>(v.clone()).ok())
+        .map(|g| g.to_vec3())
+        .unwrap_or(Vec3::NEG_Y);
+    let params = SpringBoneGroupParams {
+        stiffness: bg
+            .get("stiffiness")
+            .or_else(|| bg.get("stiffness"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32,
+        gravity_power: json_f32(bg, "gravityPower").unwrap_or(0.0),
+        gravity_dir: Vec3::new(-raw_grav.x, raw_grav.y, -raw_grav.z).normalize_or_zero(),
+        drag_force: json_f32(bg, "dragForce").unwrap_or(0.4),
+        hit_radius: json_f32(bg, "hitRadius").unwrap_or(0.02),
+        colliders: collect_unique_group_colliders(bg, group_map),
+    };
+    let Some(roots) = bg.get("bones").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for root_idx in roots.iter().filter_map(|r| r.as_u64().map(|u| u as usize)) {
+        add_vrm0_spring_subtree(root_idx, nodes, &params, out_links);
+    }
+}
+
+fn resolve_vrm0_bone_axis(node: &VrmNodeDef, nodes: &[VrmNodeDef]) -> (Vec3, f32) {
+    if let Some(&first_child) = node.children.first() {
+        let child_pos = nodes[first_child].rest_translation;
+        let len = child_pos.length();
+        return if len > 1e-4 {
+            (child_pos / len, len)
+        } else {
+            (Vec3::NEG_Y, 0.07)
+        };
+    }
+    let dir = node.rest_translation.normalize_or_zero();
+    let axis = if dir.length_squared() > 1e-4 {
+        dir
+    } else {
+        Vec3::NEG_Y
+    };
+    (axis, 0.07)
+}
+
+fn add_vrm0_spring_subtree(
+    node_idx: usize,
+    nodes: &[VrmNodeDef],
+    params: &SpringBoneGroupParams,
     out_links: &mut Vec<SpringJointLink>,
 ) {
     let Some(node) = nodes.get(node_idx) else {
         return;
     };
-    let (local_axis, bone_len) = if let Some(&first_child) = node.children.first() {
-        let child_pos = nodes[first_child].rest_translation;
-        let len = child_pos.length();
-        if len > 1e-4 {
-            (child_pos / len, len)
-        } else {
-            (Vec3::NEG_Y, 0.07)
-        }
-    } else {
-        let dir = node.rest_translation.normalize_or_zero();
-        let axis = if dir.length_squared() > 1e-4 {
-            dir
-        } else {
-            Vec3::NEG_Y
-        };
-        (axis, 0.07)
-    };
-
+    let (local_axis, bone_len) = resolve_vrm0_bone_axis(node, nodes);
     if !out_links.iter().any(|l| l.node_idx == node_idx) {
         out_links.push(SpringJointLink {
             node_idx,
@@ -1255,27 +1387,16 @@ fn add_vrm0_spring_subtree(
             local_rest_scale: node.rest_scale,
             local_bone_axis: local_axis,
             bone_length: bone_len,
-            stiffness,
-            gravity_power,
-            gravity_dir,
-            drag_force,
-            hit_radius,
-            collider_indices: colliders.to_vec(),
+            stiffness: params.stiffness,
+            gravity_power: params.gravity_power,
+            gravity_dir: params.gravity_dir,
+            drag_force: params.drag_force,
+            hit_radius: params.hit_radius,
+            collider_indices: params.colliders.clone(),
         });
     }
-
     for &child in &node.children {
-        add_vrm0_spring_subtree(
-            child,
-            nodes,
-            stiffness,
-            gravity_power,
-            gravity_dir,
-            drag_force,
-            hit_radius,
-            colliders,
-            out_links,
-        );
+        add_vrm0_spring_subtree(child, nodes, params, out_links);
     }
 }
 
@@ -1311,188 +1432,280 @@ fn parse_skins(document: &gltf::Document, buffers: &[gltf::buffer::Data]) -> Vec
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_primitive_cpu(
-    prim: &gltf::Primitive<'_>,
+struct PrimitiveNodeInfo {
     mesh_idx: usize,
     node_idx: usize,
-    skin_opt: Option<&ParsedSkin>,
-    nodes: &[VrmNodeDef],
     node_world: Mat4,
     material_count: usize,
+}
+
+struct RawPrimitiveData {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    raw_joints: Vec<[u16; 4]>,
+    raw_weights: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+    morphs: Option<MorphDeltaArrayCpu>,
+    morph_target_count: usize,
+    raw_material_idx: Option<usize>,
+}
+
+struct RemappedSkin {
+    joint_nodes: Vec<(usize, Mat4)>,
+    joints: Vec<[u16; 4]>,
+}
+
+struct PrimitiveSkinAttrs {
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+}
+
+fn read_primitive_skin_attrs<'a, 's, F>(
+    reader: &gltf::mesh::Reader<'a, 's, F>,
+    v_count: usize,
+) -> PrimitiveSkinAttrs
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    PrimitiveSkinAttrs {
+        joints: reader
+            .read_joints(0)
+            .map_or_else(|| vec![[0; 4]; v_count], |j| j.into_u16().collect()),
+        weights: reader
+            .read_weights(0)
+            .map_or_else(|| vec![[0.0; 4]; v_count], |w| w.into_f32().collect()),
+    }
+}
+
+fn extract_primitive_mesh_data(
+    prim: &gltf::Primitive<'_>,
     buffers: &[gltf::buffer::Data],
-    max_vertex_world_y: &mut f32,
-) -> Option<VrmPrimitiveCpu> {
+) -> Option<RawPrimitiveData> {
     let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
     let positions: Vec<[f32; 3]> = reader.read_positions()?.collect();
     let v_count = positions.len();
     if v_count == 0 {
         return None;
     }
-
-    let normals: Vec<[f32; 3]> = reader
-        .read_normals()
-        .map(|it| it.collect())
-        .unwrap_or_else(|| vec![[0.0, 0.0, 1.0]; v_count]);
-    let uvs: Vec<[f32; 2]> = reader
-        .read_tex_coords(0)
-        .map(|tc| tc.into_f32().collect())
-        .unwrap_or_else(|| vec![[0.0, 0.0]; v_count]);
-
-    let raw_joints: Vec<[u16; 4]> = reader
-        .read_joints(0)
-        .map(|j| j.into_u16().collect())
-        .unwrap_or_else(|| vec![[0; 4]; v_count]);
-    let mut raw_weights: Vec<[f32; 4]> = reader
-        .read_weights(0)
-        .map(|w| w.into_f32().collect())
-        .unwrap_or_else(|| vec![[0.0; 4]; v_count]);
-
-    let indices: Vec<u32> = if let Some(ind_reader) = reader.read_indices() {
-        ind_reader.into_u32().collect()
-    } else {
-        (0..v_count as u32).collect()
-    };
+    let indices: Vec<u32> = reader
+        .read_indices()
+        .map_or_else(|| (0..v_count as u32).collect(), |r| r.into_u32().collect());
     if indices.len() < 3 {
         return None;
     }
-
-    // Remap skin joints used by this primitive into <= 128 compact slots.
-    let mut joint_nodes = Vec::new();
-    let mut remapped_joints = vec![[0u16; 4]; v_count];
-    if let Some(skin) = skin_opt {
-        if skin.joints.len() <= MAX_JOINTS_PER_PRIMITIVE {
-            joint_nodes = skin.joints.clone();
-            remapped_joints = raw_joints;
-        } else {
-            let mut remap: HashMap<u16, u16> = HashMap::new();
-            for v_i in 0..v_count {
-                for slot in 0..4 {
-                    let w = raw_weights[v_i][slot];
-                    if w <= 1e-5 {
-                        remapped_joints[v_i][slot] = 0;
-                        continue;
-                    }
-                    let orig = raw_joints[v_i][slot];
-                    if let Some(&mapped) = remap.get(&orig) {
-                        remapped_joints[v_i][slot] = mapped;
-                    } else if joint_nodes.len() < MAX_JOINTS_PER_PRIMITIVE {
-                        if let Some(&entry) = skin.joints.get(orig as usize) {
-                            let new_idx = joint_nodes.len() as u16;
-                            joint_nodes.push(entry);
-                            remap.insert(orig, new_idx);
-                            remapped_joints[v_i][slot] = new_idx;
-                        }
-                    } else {
-                        raw_weights[v_i][slot] = 0.0;
-                    }
-                }
-            }
-        }
-    }
-
-    // Track rest-pose crown Y in world space for automatic camera framing
-    for v_i in 0..v_count {
-        let local_p = Vec3::from_array(positions[v_i]);
-        let wp = if !joint_nodes.is_empty() {
-            let w = raw_weights[v_i];
-            let w_sum = w[0] + w[1] + w[2] + w[3];
-            if w_sum > 1e-4 {
-                let mut acc = Vec4::ZERO;
-                for s in 0..4 {
-                    if w[s] > 1e-5 {
-                        if let Some(&(jn, ibm)) = joint_nodes.get(remapped_joints[v_i][s] as usize)
-                        {
-                            let m = nodes[jn].rest_world_matrix * ibm;
-                            acc += m * local_p.extend(1.0) * (w[s] / w_sum);
-                        }
-                    }
-                }
-                acc.truncate()
-            } else {
-                node_world.transform_point3(local_p)
-            }
-        } else {
-            node_world.transform_point3(local_p)
-        };
-        if wp.y.is_finite() {
-            *max_vertex_world_y = max_vertex_world_y.max(wp.y);
-        }
-    }
-
-    let mut vertices = Vec::with_capacity(v_count);
-    for v_i in 0..v_count {
-        vertices.push(VrmVertex {
-            pos: positions[v_i],
-            norm: *normals.get(v_i).unwrap_or(&[0.0, 0.0, 1.0]),
-            uv: *uvs.get(v_i).unwrap_or(&[0.0, 0.0]),
-            joints: remapped_joints[v_i],
-            weights: raw_weights[v_i],
-        });
-    }
-
-    // Pack morph target position & normal deltas into a 2D texture array (`RGBA32F`).
     let morph_targets: Vec<_> = reader.read_morph_targets().collect();
     let morph_target_count = morph_targets.len();
-    let morphs = if morph_target_count > 0 {
-        let total_texels_per_layer = v_count * 2;
-        let tex_w = MORPH_TEX_WIDTH.min(total_texels_per_layer.max(2));
-        let tex_h = total_texels_per_layer.div_ceil(tex_w).max(1);
-        let layer_floats = tex_w * tex_h * 4;
-        let mut data = vec![0.0f32; layer_floats * morph_target_count];
+    let skin = read_primitive_skin_attrs(&reader, v_count);
+    Some(RawPrimitiveData {
+        positions,
+        normals: reader
+            .read_normals()
+            .map_or_else(|| vec![[0.0, 0.0, 1.0]; v_count], Iterator::collect),
+        uvs: reader
+            .read_tex_coords(0)
+            .map_or_else(|| vec![[0.0, 0.0]; v_count], |tc| tc.into_f32().collect()),
+        raw_joints: skin.joints,
+        raw_weights: skin.weights,
+        indices,
+        morphs: pack_morph_targets(morph_targets, v_count),
+        morph_target_count,
+        raw_material_idx: prim.material().index(),
+    })
+}
 
-        for (layer_idx, (pos_disp_opt, norm_disp_opt, _)) in morph_targets.into_iter().enumerate() {
-            let layer_base = layer_idx * layer_floats;
-            if let Some(pos_it) = pos_disp_opt {
-                for (v_i, dp) in pos_it.enumerate() {
-                    if v_i >= v_count {
-                        break;
-                    }
-                    let off = layer_base + (v_i * 2) * 4;
-                    data[off] = dp[0];
-                    data[off + 1] = dp[1];
-                    data[off + 2] = dp[2];
-                }
-            }
-            if let Some(norm_it) = norm_disp_opt {
-                for (v_i, dn) in norm_it.enumerate() {
-                    if v_i >= v_count {
-                        break;
-                    }
-                    let off = layer_base + (v_i * 2 + 1) * 4;
-                    data[off] = dn[0];
-                    data[off + 1] = dn[1];
-                    data[off + 2] = dn[2];
-                }
-            }
-        }
-
-        Some(MorphDeltaArrayCpu {
-            width: tex_w as u32,
-            height: tex_h as u32,
-            layers: morph_target_count as u32,
-            data,
+fn build_primitive_cpu(
+    mut raw: RawPrimitiveData,
+    info: &PrimitiveNodeInfo,
+    skin_opt: Option<&ParsedSkin>,
+    nodes: &[VrmNodeDef],
+) -> (VrmPrimitiveCpu, f32) {
+    let remapped = remap_primitive_skin_joints(skin_opt, raw.raw_joints, &mut raw.raw_weights);
+    let vertices: Vec<VrmVertex> = (0..raw.positions.len())
+        .map(|v_i| VrmVertex {
+            pos: raw.positions[v_i],
+            norm: *raw.normals.get(v_i).unwrap_or(&[0.0, 0.0, 1.0]),
+            uv: *raw.uvs.get(v_i).unwrap_or(&[0.0, 0.0]),
+            joints: remapped.joints[v_i],
+            weights: raw.raw_weights[v_i],
         })
-    } else {
-        None
-    };
-
-    let material_idx = prim
-        .material()
-        .index()
-        .filter(|&i| i < material_count)
+        .collect();
+    let max_y =
+        compute_primitive_max_world_y(&vertices, &remapped.joint_nodes, nodes, info.node_world);
+    let material_idx = raw
+        .raw_material_idx
+        .filter(|&i| i < info.material_count)
         .unwrap_or(0);
 
-    Some(VrmPrimitiveCpu {
-        mesh_idx,
-        node_idx,
-        material_idx,
-        vertices,
-        indices,
-        joint_nodes,
-        morphs,
-        morph_target_count,
+    (
+        VrmPrimitiveCpu {
+            mesh_idx: info.mesh_idx,
+            node_idx: info.node_idx,
+            material_idx,
+            vertices,
+            indices: raw.indices,
+            joint_nodes: remapped.joint_nodes,
+            morphs: raw.morphs,
+            morph_target_count: raw.morph_target_count,
+        },
+        max_y,
+    )
+}
+
+fn remap_primitive_skin_joints(
+    skin_opt: Option<&ParsedSkin>,
+    raw_joints: Vec<[u16; 4]>,
+    raw_weights: &mut [[f32; 4]],
+) -> RemappedSkin {
+    let Some(skin) = skin_opt else {
+        return RemappedSkin {
+            joint_nodes: Vec::new(),
+            joints: vec![[0u16; 4]; raw_joints.len()],
+        };
+    };
+    if skin.joints.len() <= MAX_JOINTS_PER_PRIMITIVE {
+        return RemappedSkin {
+            joint_nodes: skin.joints.clone(),
+            joints: raw_joints,
+        };
+    }
+    compact_skin_joints(skin, &raw_joints, raw_weights)
+}
+
+struct SkinRemapScratch {
+    remap: HashMap<u16, u16>,
+    joint_nodes: Vec<(usize, Mat4)>,
+}
+
+impl SkinRemapScratch {
+    fn map_slot(&mut self, skin: &ParsedSkin, orig: u16, weight: &mut f32) -> u16 {
+        if *weight <= 1e-5 {
+            return 0;
+        }
+        if let Some(&mapped) = self.remap.get(&orig) {
+            return mapped;
+        }
+        if self.joint_nodes.len() >= MAX_JOINTS_PER_PRIMITIVE {
+            *weight = 0.0;
+            return 0;
+        }
+        let Some(&entry) = skin.joints.get(orig as usize) else {
+            return 0;
+        };
+        let new_idx = self.joint_nodes.len() as u16;
+        self.joint_nodes.push(entry);
+        self.remap.insert(orig, new_idx);
+        new_idx
+    }
+}
+
+fn compact_skin_joints(
+    skin: &ParsedSkin,
+    raw_joints: &[[u16; 4]],
+    raw_weights: &mut [[f32; 4]],
+) -> RemappedSkin {
+    let mut scratch = SkinRemapScratch {
+        remap: HashMap::new(),
+        joint_nodes: Vec::new(),
+    };
+    let mut remapped_joints = vec![[0u16; 4]; raw_joints.len()];
+
+    for (v_i, (orig_j, dst_j)) in raw_joints.iter().zip(&mut remapped_joints).enumerate() {
+        for slot in 0..4 {
+            dst_j[slot] = scratch.map_slot(skin, orig_j[slot], &mut raw_weights[v_i][slot]);
+        }
+    }
+    RemappedSkin {
+        joint_nodes: scratch.joint_nodes,
+        joints: remapped_joints,
+    }
+}
+
+fn compute_primitive_max_world_y(
+    vertices: &[VrmVertex],
+    joint_nodes: &[(usize, Mat4)],
+    nodes: &[VrmNodeDef],
+    node_world: Mat4,
+) -> f32 {
+    vertices
+        .iter()
+        .map(|v| eval_vertex_rest_world_pos(v, joint_nodes, nodes, node_world).y)
+        .filter(|y| y.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+fn eval_vertex_rest_world_pos(
+    v: &VrmVertex,
+    joint_nodes: &[(usize, Mat4)],
+    nodes: &[VrmNodeDef],
+    node_world: Mat4,
+) -> Vec3 {
+    let local_p = Vec3::from_array(v.pos);
+    let w_sum = v.weights[0] + v.weights[1] + v.weights[2] + v.weights[3];
+    if joint_nodes.is_empty() || w_sum <= 1e-4 {
+        return node_world.transform_point3(local_p);
+    }
+    let mut acc = Vec4::ZERO;
+    for s in 0..4 {
+        if v.weights[s] <= 1e-5 {
+            continue;
+        }
+        if let Some(&(jn, ibm)) = joint_nodes.get(v.joints[s] as usize) {
+            let m = nodes[jn].rest_world_matrix * ibm;
+            acc += m * local_p.extend(1.0) * (v.weights[s] / w_sum);
+        }
+    }
+    acc.truncate()
+}
+
+type GltfMorphTarget<'a> = (
+    Option<gltf::accessor::Iter<'a, [f32; 3]>>,
+    Option<gltf::accessor::Iter<'a, [f32; 3]>>,
+    Option<gltf::accessor::Iter<'a, [f32; 3]>>,
+);
+
+fn pack_morph_targets(
+    morph_targets: Vec<GltfMorphTarget<'_>>,
+    v_count: usize,
+) -> Option<MorphDeltaArrayCpu> {
+    let morph_target_count = morph_targets.len();
+    if morph_target_count == 0 {
+        return None;
+    }
+    let total_texels_per_layer = v_count * 2;
+    let tex_w = MORPH_TEX_WIDTH.min(total_texels_per_layer.max(2));
+    let tex_h = total_texels_per_layer.div_ceil(tex_w).max(1);
+    let layer_floats = tex_w * tex_h * 4;
+    let mut data = vec![0.0f32; layer_floats * morph_target_count];
+
+    for (layer_idx, (pos_disp_opt, norm_disp_opt, _)) in morph_targets.into_iter().enumerate() {
+        let layer_slice = &mut data[layer_idx * layer_floats..(layer_idx + 1) * layer_floats];
+        if let Some(pos_it) = pos_disp_opt {
+            write_morph_channel(layer_slice, pos_it.take(v_count), 0);
+        }
+        if let Some(norm_it) = norm_disp_opt {
+            write_morph_channel(layer_slice, norm_it.take(v_count), 1);
+        }
+    }
+
+    Some(MorphDeltaArrayCpu {
+        width: tex_w as u32,
+        height: tex_h as u32,
+        layers: morph_target_count as u32,
+        data,
     })
+}
+
+fn write_morph_channel<I>(layer_slice: &mut [f32], iter: I, texel_offset: usize)
+where
+    I: Iterator<Item = [f32; 3]>,
+{
+    for (v_i, delta) in iter.enumerate() {
+        let off = (v_i * 2 + texel_offset) * 4;
+        layer_slice[off] = delta[0];
+        layer_slice[off + 1] = delta[1];
+        layer_slice[off + 2] = delta[2];
+    }
 }
 
 fn compute_avatar_framing(
@@ -1537,31 +1750,29 @@ fn compute_avatar_framing(
 /// Computes camera view and projection matrices for framing the VRM avatar bust.
 pub fn compute_bust_camera_matrices(
     framing: &AvatarFramingMetrics,
-    aspect: f32,
-    zoom: f32,
-    offset_y: f32,
+    camera: BustCameraParams,
 ) -> (Mat4, Mat4, Vec3) {
     let fov_y = 24.0f32.to_radians();
     let half_tan = (0.5 * fov_y).tan();
 
     let vertical_span = (framing.crown_y + 0.04 - framing.bust_bottom_y).clamp(0.28, 1.10);
     // Keep horizontal shoulders framed nicely on narrow portrait aspect ratios too
-    let aspect_comp = if aspect < 0.9 {
-        (0.9 / aspect.max(0.25)).min(1.65)
+    let aspect_comp = if camera.aspect < 0.9 {
+        (0.9 / camera.aspect.max(0.25)).min(1.65)
     } else {
         1.0
     };
     let base_dist = (0.52 * vertical_span / half_tan) * aspect_comp;
-    let dist = (base_dist / zoom.clamp(0.35, 3.5)).clamp(0.25, 6.0);
+    let dist = (base_dist / camera.zoom.clamp(0.35, 3.5)).clamp(0.25, 6.0);
 
     let target_y = 0.52 * framing.head_center.y
         + 0.48 * (0.5 * (framing.crown_y + framing.bust_bottom_y))
-        + offset_y * vertical_span;
+        + camera.offset_y * vertical_span;
     let target = Vec3::new(framing.head_center.x, target_y, framing.head_center.z);
     let cam_pos = target + Vec3::new(0.0, 0.015, dist);
 
     let view = Mat4::look_at_rh(cam_pos, target, Vec3::Y);
-    let proj = Mat4::perspective_rh_gl(fov_y, aspect.max(0.1), 0.05, 25.0);
+    let proj = Mat4::perspective_rh_gl(fov_y, camera.aspect.max(0.1), 0.05, 25.0);
     (view, proj, cam_pos)
 }
 
@@ -1587,7 +1798,7 @@ pub(crate) mod tests {
         bin.extend_from_slice(bytemuck::cast_slice(&uvs));
         let idx_off = bin.len();
         bin.extend_from_slice(bytemuck::cast_slice(&indices));
-        while bin.len() % 4 != 0 {
+        while !bin.len().is_multiple_of(4) {
             bin.push(0);
         }
         let mpos_off = bin.len();
@@ -1665,7 +1876,7 @@ pub(crate) mod tests {
         });
 
         let mut json_bytes = serde_json::to_vec(&json).unwrap();
-        while json_bytes.len() % 4 != 0 {
+        while !json_bytes.len().is_multiple_of(4) {
             json_bytes.push(b' ');
         }
 

@@ -197,6 +197,90 @@ pub fn is_pc88_tape_path(path: &Path) -> bool {
     normalized_extension(path).is_some_and(|ext| PC88_TAPE_EXTENSIONS.contains(&ext.as_str()))
 }
 
+#[derive(Clone, Copy)]
+struct D88HeaderCursor {
+    offset: u64,
+    file_len: u64,
+}
+
+fn parse_d88_header_bytes(
+    hdr: &[u8; 32],
+    cursor: D88HeaderCursor,
+) -> std::result::Result<(D88ImageSlice, u64), String> {
+    let dsize = u32::from_le_bytes([hdr[0x1c], hdr[0x1d], hdr[0x1e], hdr[0x1f]]) as u64;
+    if dsize < D88_MIN_IMAGE_SIZE {
+        return Err(format!(
+            "Invalid D88 image size {} (< {}) at offset {}",
+            dsize, D88_MIN_IMAGE_SIZE, cursor.offset
+        ));
+    }
+    let next_offset = cursor.offset.checked_add(dsize).ok_or_else(|| {
+        format!(
+            "D88 image size overflow at offset {} (size {})",
+            cursor.offset, dsize
+        )
+    })?;
+    if next_offset > cursor.file_len {
+        return Err(format!(
+            "Truncated D88 image at offset {}: size {} exceeds file length {}",
+            cursor.offset, dsize, cursor.file_len
+        ));
+    }
+
+    let raw_name = hdr[..17].split(|&b| b == 0).next().unwrap_or(&[]);
+    let slice = D88ImageSlice {
+        name: decode_d88_ank_name(raw_name),
+        offset: cursor.offset,
+        size: dsize,
+    };
+    Ok((slice, next_offset))
+}
+
+fn read_d88_slice_header<R: Read + Seek>(
+    reader: &mut R,
+    cursor: D88HeaderCursor,
+) -> std::result::Result<(D88ImageSlice, u64), String> {
+    if cursor
+        .offset
+        .checked_add(32)
+        .is_none_or(|end| end > cursor.file_len)
+    {
+        return Err(format!(
+            "Trailing unconsumed bytes at offset {} (file length {})",
+            cursor.offset, cursor.file_len
+        ));
+    }
+    reader.seek(SeekFrom::Start(cursor.offset)).map_err(|err| {
+        format!(
+            "Failed to seek to D88 header at offset {}: {}",
+            cursor.offset, err
+        )
+    })?;
+    let mut hdr = [0u8; 32];
+    reader.read_exact(&mut hdr).map_err(|err| {
+        format!(
+            "Failed to read D88 header at offset {}: {}",
+            cursor.offset, err
+        )
+    })?;
+    parse_d88_header_bytes(&hdr, cursor)
+}
+
+fn finalize_d88_parse(slices: Vec<D88ImageSlice>, total_found: usize) -> D88ParseResult {
+    if total_found == 0 {
+        D88ParseResult::InvalidOrIncomplete {
+            reason: "No valid D88 images found".to_string(),
+        }
+    } else if total_found > D88_MAX_CONTAINER_IMAGES {
+        D88ParseResult::UnsupportedTooManyImages {
+            parsed_prefix: slices,
+            total_found,
+        }
+    } else {
+        D88ParseResult::Complete(slices)
+    }
+}
+
 /// Parses and validates a `.d88` / `.88d` stream of known total byte length `file_len`.
 /// Requires every image slice to have `size >= 0x2b0` and requires the slices to consume
 /// the entire `file_len` with no trailing unconsumed bytes.
@@ -213,78 +297,21 @@ pub fn inspect_d88_reader<R: Read + Seek>(reader: &mut R, file_len: u64) -> D88P
     let mut slices = Vec::new();
     let mut total_found: usize = 0;
     let mut offset: u64 = 0;
-    let mut hdr = [0u8; 32];
 
     while offset < file_len {
-        if offset.checked_add(32).is_none_or(|end| end > file_len) {
-            return D88ParseResult::InvalidOrIncomplete {
-                reason: format!(
-                    "Trailing unconsumed bytes at offset {} (file length {})",
-                    offset, file_len
-                ),
-            };
-        }
-        if let Err(err) = reader.seek(SeekFrom::Start(offset)) {
-            return D88ParseResult::InvalidOrIncomplete {
-                reason: format!("Failed to seek to D88 header at offset {}: {}", offset, err),
-            };
-        }
-        if let Err(err) = reader.read_exact(&mut hdr) {
-            return D88ParseResult::InvalidOrIncomplete {
-                reason: format!("Failed to read D88 header at offset {}: {}", offset, err),
-            };
-        }
-        let dsize = u32::from_le_bytes([hdr[0x1c], hdr[0x1d], hdr[0x1e], hdr[0x1f]]) as u64;
-        if dsize < D88_MIN_IMAGE_SIZE {
-            return D88ParseResult::InvalidOrIncomplete {
-                reason: format!(
-                    "Invalid D88 image size {} (< {}) at offset {}",
-                    dsize, D88_MIN_IMAGE_SIZE, offset
-                ),
-            };
-        }
-        let Some(next_offset) = offset.checked_add(dsize) else {
-            return D88ParseResult::InvalidOrIncomplete {
-                reason: format!(
-                    "D88 image size overflow at offset {} (size {})",
-                    offset, dsize
-                ),
-            };
+        let cursor = D88HeaderCursor { offset, file_len };
+        let (slice, next_offset) = match read_d88_slice_header(reader, cursor) {
+            Ok(parsed) => parsed,
+            Err(reason) => return D88ParseResult::InvalidOrIncomplete { reason },
         };
-        if next_offset > file_len {
-            return D88ParseResult::InvalidOrIncomplete {
-                reason: format!(
-                    "Truncated D88 image at offset {}: size {} exceeds file length {}",
-                    offset, dsize, file_len
-                ),
-            };
-        }
-
-        let raw_name = hdr[..17].split(|&b| b == 0).next().unwrap_or(&[]);
-        let name = decode_d88_ank_name(raw_name);
         if slices.len() < D88_MAX_CONTAINER_IMAGES {
-            slices.push(D88ImageSlice {
-                name,
-                offset,
-                size: dsize,
-            });
+            slices.push(slice);
         }
         total_found += 1;
         offset = next_offset;
     }
 
-    if total_found == 0 {
-        D88ParseResult::InvalidOrIncomplete {
-            reason: "No valid D88 images found".to_string(),
-        }
-    } else if total_found > D88_MAX_CONTAINER_IMAGES {
-        D88ParseResult::UnsupportedTooManyImages {
-            parsed_prefix: slices,
-            total_found,
-        }
-    } else {
-        D88ParseResult::Complete(slices)
-    }
+    finalize_d88_parse(slices, total_found)
 }
 
 /// Parses and validates an in-memory `.d88` / `.88d` byte buffer.
@@ -367,6 +394,82 @@ pub fn materialize_game_floppies(entry: &Pc88GameEntry) -> Result<(Vec<PathBuf>,
     materialize_game_floppies_in(entry, &super::core_sync::pc88_disk_cache_dir())
 }
 
+struct MultiD88MaterializeRequest {
+    source_d88: PathBuf,
+    slices: Vec<D88ImageSlice>,
+    base_disk_idx: usize,
+    cache_root: PathBuf,
+}
+
+struct MultiD88Plan {
+    canonical_source: PathBuf,
+    cache_dir: PathBuf,
+    source_fingerprint: String,
+    slice_paths: Vec<PathBuf>,
+    slice_labels: Vec<String>,
+    manifest_slices: Vec<D88ManifestSlice>,
+}
+
+struct CacheSliceAudit {
+    all_valid: bool,
+    any_modified: bool,
+}
+
+fn format_single_floppy_label(
+    fpath: &Path,
+    disk_num: usize,
+    internal_name: Option<&str>,
+) -> String {
+    let file_name = fpath
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("disk.d88");
+    match internal_name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("[{}] {} ({})", disk_num, file_name, name),
+        None => format!("[{}] {}", disk_num, file_name),
+    }
+}
+
+fn materialize_single_floppy_entry(
+    fpath: &Path,
+    base_disk_idx: usize,
+    cache_root: &Path,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let ext = normalized_extension(fpath).unwrap_or_default();
+    if ext == "d88" || ext == "88d" {
+        match inspect_d88_container(fpath) {
+            D88ParseResult::Complete(slices) if slices.len() > 1 => {
+                let req = MultiD88MaterializeRequest {
+                    source_d88: fpath.to_path_buf(),
+                    slices,
+                    base_disk_idx,
+                    cache_root: cache_root.to_path_buf(),
+                };
+                return materialize_multi_d88_file_in(&req);
+            }
+            D88ParseResult::Complete(slices) => {
+                let internal_name = slices.first().map(|slice| slice.name.as_str());
+                let label = format_single_floppy_label(fpath, base_disk_idx + 1, internal_name);
+                return Ok((vec![fpath.to_path_buf()], vec![label]));
+            }
+            D88ParseResult::UnsupportedTooManyImages { total_found, .. } => {
+                tracing::warn!(
+                    "Skipping multi-D88 unpack for {}: container has {} images (supported max {})",
+                    fpath.display(),
+                    total_found,
+                    D88_MAX_CONTAINER_IMAGES
+                );
+            }
+            D88ParseResult::InvalidOrIncomplete { ref reason } => {
+                tracing::warn!("Skipping D88 unpack for {}: {}", fpath.display(), reason);
+            }
+        }
+    }
+
+    let label = format_single_floppy_label(fpath, base_disk_idx + 1, None);
+    Ok((vec![fpath.to_path_buf()], vec![label]))
+}
+
 /// Materializes all floppy disks for a `Pc88GameEntry` using `cache_root` for unpacked multi-disk `.d88` containers.
 /// - Single-image `.d88` files (and other floppy formats) are returned directly at their original path.
 /// - Complete multi-image `.d88` container files (`2..=32` slices consuming the entire file) are unpacked into
@@ -382,62 +485,15 @@ pub fn materialize_game_floppies_in(
     let mut out_labels = Vec::new();
 
     for fpath in &entry.floppies {
-        let ext = normalized_extension(fpath).unwrap_or_default();
-        let file_name = fpath
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("disk.d88");
-
-        if ext == "d88" || ext == "88d" {
-            match inspect_d88_container(fpath) {
-                D88ParseResult::Complete(slices) if slices.len() > 1 => {
-                    let (slice_paths, slice_labels) =
-                        materialize_multi_d88_file_in(fpath, &slices, out_paths.len(), cache_root)?;
-                    out_paths.extend(slice_paths);
-                    out_labels.extend(slice_labels);
-                    continue;
-                }
-                D88ParseResult::Complete(slices) => {
-                    if let Some(first) = slices.first() {
-                        let disk_num = out_paths.len() + 1;
-                        let label = if first.name.is_empty() {
-                            format!("[{}] {}", disk_num, file_name)
-                        } else {
-                            format!("[{}] {} ({})", disk_num, file_name, first.name)
-                        };
-                        out_paths.push(fpath.clone());
-                        out_labels.push(label);
-                        continue;
-                    }
-                }
-                D88ParseResult::UnsupportedTooManyImages { total_found, .. } => {
-                    tracing::warn!(
-                        "Skipping multi-D88 unpack for {}: container has {} images (supported max {})",
-                        fpath.display(),
-                        total_found,
-                        D88_MAX_CONTAINER_IMAGES
-                    );
-                }
-                D88ParseResult::InvalidOrIncomplete { ref reason } => {
-                    tracing::warn!("Skipping D88 unpack for {}: {}", fpath.display(), reason);
-                }
-            }
-        }
-
-        let disk_num = out_paths.len() + 1;
-        out_paths.push(fpath.clone());
-        out_labels.push(format!("[{}] {}", disk_num, file_name));
+        let (paths, labels) = materialize_single_floppy_entry(fpath, out_paths.len(), cache_root)?;
+        out_paths.extend(paths);
+        out_labels.extend(labels);
     }
 
     Ok((out_paths, out_labels))
 }
 
-fn materialize_multi_d88_file_in(
-    source_d88: &Path,
-    slices: &[D88ImageSlice],
-    base_disk_idx: usize,
-    cache_root: &Path,
-) -> Result<(Vec<PathBuf>, Vec<String>)> {
+fn validate_and_read_multi_d88(source_d88: &Path, slices: &[D88ImageSlice]) -> Result<Vec<u8>> {
     if slices.len() < 2 || slices.len() > D88_MAX_CONTAINER_IMAGES {
         anyhow::bail!(
             "Refusing to materialize D88 container {} with {} slices",
@@ -449,26 +505,117 @@ fn materialize_multi_d88_file_in(
     let raw_bytes = fs::read(source_d88)
         .with_context(|| format!("Failed to read multi-D88 file {}", source_d88.display()))?;
     match inspect_d88_bytes(&raw_bytes) {
-        D88ParseResult::Complete(ref parsed) if parsed == slices => {}
-        other => {
-            anyhow::bail!(
-                "Multi-D88 file {} did not pass complete container validation ({:?})",
-                source_d88.display(),
-                other
-            );
-        }
+        D88ParseResult::Complete(ref parsed) if parsed == slices => Ok(raw_bytes),
+        other => anyhow::bail!(
+            "Multi-D88 file {} did not pass complete container validation ({:?})",
+            source_d88.display(),
+            other
+        ),
+    }
+}
+
+struct SlicePlanEntries {
+    paths: Vec<PathBuf>,
+    labels: Vec<String>,
+    manifest_slices: Vec<D88ManifestSlice>,
+}
+
+struct SourceNameParts {
+    stem: String,
+    file_name: String,
+}
+
+fn source_name_parts(source_d88: &Path) -> SourceNameParts {
+    SourceNameParts {
+        stem: source_d88
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("game")
+            .to_string(),
+        file_name: source_d88
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("game.d88")
+            .to_string(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SlicePosition {
+    slice_index: usize,
+    base_disk_idx: usize,
+}
+
+fn build_single_slice_entry(
+    names: &SourceNameParts,
+    slice: &D88ImageSlice,
+    pos: SlicePosition,
+) -> (String, String) {
+    let part_name = format!(
+        "{}__{:02}_{}.d88",
+        names.stem,
+        pos.slice_index + 1,
+        sanitize_label_for_filename(&slice.name)
+    );
+    let disk_num = pos.base_disk_idx + pos.slice_index + 1;
+    let display_label = if slice.name.is_empty() {
+        format!(
+            "[{}] {} (Disk {})",
+            disk_num,
+            names.file_name,
+            pos.slice_index + 1
+        )
+    } else {
+        format!("[{}] {} ({})", disk_num, slice.name, names.file_name)
+    };
+    (part_name, display_label)
+}
+
+fn build_slice_plan_entries(
+    req: &MultiD88MaterializeRequest,
+    cache_dir: &Path,
+    raw_bytes: &[u8],
+) -> SlicePlanEntries {
+    let names = source_name_parts(&req.source_d88);
+    let mut paths = Vec::with_capacity(req.slices.len());
+    let mut labels = Vec::with_capacity(req.slices.len());
+    let mut manifest_slices = Vec::with_capacity(req.slices.len());
+
+    for (idx, slice) in req.slices.iter().enumerate() {
+        let pos = SlicePosition {
+            slice_index: idx,
+            base_disk_idx: req.base_disk_idx,
+        };
+        let (part_name, display_label) = build_single_slice_entry(&names, slice, pos);
+        let start = slice.offset as usize;
+        let end = (slice.offset + slice.size) as usize;
+        manifest_slices.push(D88ManifestSlice {
+            file_name: part_name.clone(),
+            label: slice.name.clone(),
+            original_fingerprint: fingerprint_bytes(&raw_bytes[start..end]),
+        });
+        paths.push(cache_dir.join(part_name));
+        labels.push(display_label);
     }
 
-    let canonical_source = fs::canonicalize(source_d88).with_context(|| {
+    SlicePlanEntries {
+        paths,
+        labels,
+        manifest_slices,
+    }
+}
+
+fn build_multi_d88_plan(
+    req: &MultiD88MaterializeRequest,
+    raw_bytes: &[u8],
+) -> Result<MultiD88Plan> {
+    let canonical_source = fs::canonicalize(&req.source_d88).with_context(|| {
         format!(
             "Failed to canonicalize multi-D88 source path {}",
-            source_d88.display()
+            req.source_d88.display()
         )
     })?;
-    let canonical_source_str = canonical_source.to_string_lossy().to_string();
-    let hash_hex = cache_entry_dir_name(&canonical_source);
-
-    let cache_dir = cache_root.join(&hash_hex);
+    let cache_dir = req.cache_root.join(cache_entry_dir_name(&canonical_source));
     fs::create_dir_all(&cache_dir).with_context(|| {
         format!(
             "Failed to create multi-D88 cache directory {}",
@@ -476,117 +623,123 @@ fn materialize_multi_d88_file_in(
         )
     })?;
 
-    let stem = source_d88
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("game");
-    let file_name = source_d88
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("game.d88");
+    let entries = build_slice_plan_entries(req, &cache_dir, raw_bytes);
+    Ok(MultiD88Plan {
+        canonical_source,
+        cache_dir,
+        source_fingerprint: fingerprint_bytes(raw_bytes),
+        slice_paths: entries.paths,
+        slice_labels: entries.labels,
+        manifest_slices: entries.manifest_slices,
+    })
+}
 
-    let current_source_fp = fingerprint_bytes(&raw_bytes);
-
-    let mut slice_paths = Vec::with_capacity(slices.len());
-    let mut slice_labels = Vec::with_capacity(slices.len());
-    let mut desired_manifest_slices = Vec::with_capacity(slices.len());
-
-    for (idx, slice) in slices.iter().enumerate() {
-        let safe_label = sanitize_label_for_filename(&slice.name);
-        let part_name = format!("{}__{:02}_{}.d88", stem, idx + 1, safe_label);
-        let part_path = cache_dir.join(&part_name);
-        let start = slice.offset as usize;
-        let end = (slice.offset + slice.size) as usize;
-        let slice_fp = fingerprint_bytes(&raw_bytes[start..end]);
-
-        desired_manifest_slices.push(D88ManifestSlice {
-            file_name: part_name,
-            label: slice.name.clone(),
-            original_fingerprint: slice_fp,
-        });
-
-        let disk_num = base_disk_idx + idx + 1;
-        let display_label = if slice.name.is_empty() {
-            format!("[{}] {} (Disk {})", disk_num, file_name, idx + 1)
-        } else {
-            format!("[{}] {} ({})", disk_num, slice.name, file_name)
-        };
-        slice_paths.push(part_path);
-        slice_labels.push(display_label);
-    }
-
-    let manifest_path = cache_dir.join(D88_MANIFEST_FILE_NAME);
-    let existing_manifest = fs::read_to_string(&manifest_path)
+fn load_matching_manifest(plan: &MultiD88Plan) -> Option<D88SourceManifest> {
+    let manifest_path = plan.cache_dir.join(D88_MANIFEST_FILE_NAME);
+    let canonical_source_str = plan.canonical_source.to_string_lossy();
+    fs::read_to_string(&manifest_path)
         .ok()
         .and_then(|txt| serde_json::from_str::<D88SourceManifest>(&txt).ok())
         .filter(|m| {
             m.version == D88_MANIFEST_VERSION
-                && m.source_path == canonical_source_str
-                && m.slices.len() == slices.len()
-        });
+                && m.source_path == canonical_source_str.as_ref()
+                && m.slices.len() == plan.manifest_slices.len()
+        })
+}
 
-    if let Some(manifest) = existing_manifest {
-        let mut all_slices_present_and_valid = true;
-        let mut any_cached_slice_modified = false;
+fn audit_cached_slices(manifest: &D88SourceManifest, plan: &MultiD88Plan) -> CacheSliceAudit {
+    let mut audit = CacheSliceAudit {
+        all_valid: true,
+        any_modified: false,
+    };
 
-        for (idx, m_slice) in manifest.slices.iter().enumerate() {
-            if m_slice.file_name != desired_manifest_slices[idx].file_name
-                || !is_safe_slice_file_name(&m_slice.file_name)
-            {
-                all_slices_present_and_valid = false;
-                break;
-            }
-            let part_path = &slice_paths[idx];
-            match read_valid_single_d88_slice(part_path) {
-                Ok(disk_bytes) => {
-                    let disk_fp = fingerprint_bytes(&disk_bytes);
-                    if disk_fp != m_slice.original_fingerprint {
-                        any_cached_slice_modified = true;
-                    }
-                }
-                Err(_) => {
-                    all_slices_present_and_valid = false;
-                }
-            }
+    for (idx, m_slice) in manifest.slices.iter().enumerate() {
+        if m_slice.file_name != plan.manifest_slices[idx].file_name
+            || !is_safe_slice_file_name(&m_slice.file_name)
+        {
+            audit.all_valid = false;
+            break;
         }
-
-        if manifest.source_fingerprint == current_source_fp {
-            if all_slices_present_and_valid {
-                return Ok((slice_paths, slice_labels));
+        match read_valid_single_d88_slice(&plan.slice_paths[idx]) {
+            Ok(disk_bytes) => {
+                if fingerprint_bytes(&disk_bytes) != m_slice.original_fingerprint {
+                    audit.any_modified = true;
+                }
             }
-            if any_cached_slice_modified {
-                anyhow::bail!(
-                    "Cached multi-D88 entry for {} has missing/corrupt slice(s) alongside unsynced modifications",
-                    canonical_source.display()
-                );
-            }
-        } else if any_cached_slice_modified {
-            anyhow::bail!(
-                "Conflict detected for {}: source D88 was modified externally while cached disk slice(s) have unsynced modifications",
-                canonical_source.display()
-            );
+            Err(_) => audit.all_valid = false,
         }
     }
 
+    audit
+}
+
+fn check_existing_multi_d88_cache(plan: &MultiD88Plan) -> Result<bool> {
+    let Some(manifest) = load_matching_manifest(plan) else {
+        return Ok(false);
+    };
+    let audit = audit_cached_slices(&manifest, plan);
+
+    if manifest.source_fingerprint == plan.source_fingerprint {
+        if audit.all_valid {
+            return Ok(true);
+        }
+        if audit.any_modified {
+            anyhow::bail!(
+                "Cached multi-D88 entry for {} has missing/corrupt slice(s) alongside unsynced modifications",
+                plan.canonical_source.display()
+            );
+        }
+        return Ok(false);
+    }
+
+    if audit.any_modified {
+        anyhow::bail!(
+            "Conflict detected for {}: source D88 was modified externally while cached disk slice(s) have unsynced modifications",
+            plan.canonical_source.display()
+        );
+    }
+    Ok(false)
+}
+
+fn write_multi_d88_cache(
+    plan: &MultiD88Plan,
+    slices: &[D88ImageSlice],
+    raw_bytes: &[u8],
+) -> Result<()> {
     for (idx, slice) in slices.iter().enumerate() {
         let start = slice.offset as usize;
         let end = (slice.offset + slice.size) as usize;
-        write_file_atomic(&slice_paths[idx], &raw_bytes[start..end])
-            .with_context(|| format!("Failed to write D88 slice {}", slice_paths[idx].display()))?;
+        write_file_atomic(&plan.slice_paths[idx], &raw_bytes[start..end]).with_context(|| {
+            format!(
+                "Failed to write D88 slice {}",
+                plan.slice_paths[idx].display()
+            )
+        })?;
     }
 
+    let manifest_path = plan.cache_dir.join(D88_MANIFEST_FILE_NAME);
     let new_manifest = D88SourceManifest {
         version: D88_MANIFEST_VERSION,
-        source_path: canonical_source_str,
-        source_fingerprint: current_source_fp,
-        slices: desired_manifest_slices,
+        source_path: plan.canonical_source.to_string_lossy().to_string(),
+        source_fingerprint: plan.source_fingerprint.clone(),
+        slices: plan.manifest_slices.clone(),
     };
     let manifest_bytes =
         serde_json::to_vec_pretty(&new_manifest).context("Failed to serialize D88 manifest")?;
     write_file_atomic(&manifest_path, &manifest_bytes)
-        .with_context(|| format!("Failed to write D88 manifest {}", manifest_path.display()))?;
+        .with_context(|| format!("Failed to write D88 manifest {}", manifest_path.display()))
+}
 
-    Ok((slice_paths, slice_labels))
+fn materialize_multi_d88_file_in(
+    req: &MultiD88MaterializeRequest,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let raw_bytes = validate_and_read_multi_d88(&req.source_d88, &req.slices)?;
+    let plan = build_multi_d88_plan(req, &raw_bytes)?;
+    if check_existing_multi_d88_cache(&plan)? {
+        return Ok((plan.slice_paths, plan.slice_labels));
+    }
+    write_multi_d88_cache(&plan, &req.slices, &raw_bytes)?;
+    Ok((plan.slice_paths, plan.slice_labels))
 }
 
 fn is_safe_slice_file_name(name: &str) -> bool {
@@ -615,40 +768,38 @@ fn read_valid_single_d88_slice(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+fn atomic_temp_path(target: &Path, tag: &str) -> Result<(PathBuf, PathBuf)> {
     let parent = target
         .parent()
-        .context("Target path has no parent directory")?;
+        .context("Target path has no parent directory")?
+        .to_path_buf();
     let file_name = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("d88.bin");
-    let tmp_name = format!(".{}.michadame-{}.tmp", file_name, std::process::id());
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = parent.join(format!(".{}.{}-{}.tmp", file_name, tag, std::process::id()));
+    Ok((parent, tmp_path))
+}
 
-    let write_res = (|| -> Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .with_context(|| format!("Failed to create temporary file {}", tmp_path.display()))?;
-        f.write_all(bytes)
-            .with_context(|| format!("Failed to write temporary file {}", tmp_path.display()))?;
-        f.flush()
-            .with_context(|| format!("Failed to flush temporary file {}", tmp_path.display()))?;
-        f.sync_all()
-            .with_context(|| format!("Failed to sync temporary file {}", tmp_path.display()))?;
-        Ok(())
-    })();
+fn write_and_sync_temp_file(tmp_path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(tmp_path)
+        .with_context(|| format!("Failed to create temporary file {}", tmp_path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("Failed to write temporary file {}", tmp_path.display()))?;
+    f.flush()
+        .with_context(|| format!("Failed to flush temporary file {}", tmp_path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("Failed to sync temporary file {}", tmp_path.display()))?;
+    Ok(())
+}
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
+fn publish_temp_file_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> Result<()> {
+    if let Err(err) = fs::rename(tmp_path, target) {
+        let _ = fs::remove_file(tmp_path);
         return Err(err).with_context(|| {
             format!(
                 "Failed to atomically publish {} over {}",
@@ -657,12 +808,19 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
             )
         });
     }
-
     if let Ok(dir_file) = fs::File::open(parent) {
         let _ = dir_file.sync_all();
     }
-
     Ok(())
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    let (parent, tmp_path) = atomic_temp_path(target, "michadame")?;
+    if let Err(err) = write_and_sync_temp_file(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    publish_temp_file_atomic(&tmp_path, target, &parent)
 }
 
 /// Checks if any floppy paths in `floppies` are materialized slices of a multi-image `.d88` file,
@@ -684,6 +842,33 @@ pub fn try_sync_back_multi_d88_files_in(floppies: &[PathBuf], cache_root: &Path)
     try_sync_back_multi_d88_files_with_hook(floppies, cache_root, &mut |_| Ok(()))
 }
 
+fn resolve_owned_cache_dir(
+    floppy_path: &Path,
+    canonical_cache_root: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(parent) = floppy_path.parent() else {
+        return Ok(None);
+    };
+    let manifest_path = parent.join(D88_MANIFEST_FILE_NAME);
+    let has_manifest = fs::symlink_metadata(&manifest_path).is_ok();
+    let canonical_parent = fs::canonicalize(parent).ok();
+    let is_owned = canonical_parent
+        .as_deref()
+        .zip(canonical_cache_root)
+        .is_some_and(|(cp, cr)| cp.parent() == Some(cr));
+
+    if is_owned {
+        return Ok(canonical_parent);
+    }
+    if has_manifest {
+        anyhow::bail!(
+            "Refusing to trust D88 manifest outside owned cache root: {}",
+            manifest_path.display()
+        );
+    }
+    Ok(None)
+}
+
 fn try_sync_back_multi_d88_files_with_hook<F>(
     floppies: &[PathBuf],
     cache_root: &Path,
@@ -696,43 +881,80 @@ where
     let mut visited_cache_dirs = HashSet::new();
 
     for path in floppies {
-        let Some(parent) = path.parent() else {
+        let Some(cache_dir) = resolve_owned_cache_dir(path, canonical_cache_root.as_deref())?
+        else {
             continue;
         };
-        let manifest_path = parent.join(D88_MANIFEST_FILE_NAME);
-        let has_manifest = fs::symlink_metadata(&manifest_path).is_ok();
-
-        let canonical_parent = fs::canonicalize(parent).ok();
-        let is_owned_cache_dir = match (&canonical_parent, &canonical_cache_root) {
-            (Some(cp), Some(cr)) => cp.parent() == Some(cr.as_path()),
-            _ => false,
-        };
-
-        if !is_owned_cache_dir {
-            if has_manifest {
-                anyhow::bail!(
-                    "Refusing to trust D88 manifest outside owned cache root: {}",
-                    manifest_path.display()
-                );
-            }
-            continue;
+        if visited_cache_dirs.insert(cache_dir.clone()) {
+            sync_back_single_cache_dir(&cache_dir, before_publish_hook)?;
         }
-
-        let cache_dir = canonical_parent.unwrap();
-        if !visited_cache_dirs.insert(cache_dir.clone()) {
-            continue;
-        }
-
-        sync_back_single_cache_dir(&cache_dir, before_publish_hook)?;
     }
 
     Ok(())
 }
 
-fn sync_back_single_cache_dir<F>(cache_dir: &Path, before_publish_hook: &mut F) -> Result<()>
-where
-    F: FnMut(&Path) -> Result<()>,
-{
+struct ReassembledSlices {
+    bytes: Vec<u8>,
+    slice_fingerprints: Vec<String>,
+    any_modified: bool,
+}
+
+fn validate_manifest_slices(manifest: &D88SourceManifest, manifest_path: &Path) -> Result<()> {
+    if manifest.slices.len() < 2 || manifest.slices.len() > D88_MAX_CONTAINER_IMAGES {
+        anyhow::bail!(
+            "Invalid slice count {} in D88 manifest {}",
+            manifest.slices.len(),
+            manifest_path.display()
+        );
+    }
+    if let Some(bad) = manifest
+        .slices
+        .iter()
+        .find(|slice| !is_safe_slice_file_name(&slice.file_name))
+    {
+        anyhow::bail!(
+            "Unsafe slice file name {:?} in D88 manifest {}",
+            bad.file_name,
+            manifest_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_manifest_fields(
+    manifest: &D88SourceManifest,
+    cache_dir: &Path,
+    manifest_path: &Path,
+) -> Result<()> {
+    if manifest.version != D88_MANIFEST_VERSION {
+        anyhow::bail!(
+            "Unsupported D88 manifest version {} in {}",
+            manifest.version,
+            manifest_path.display()
+        );
+    }
+    if manifest.source_path.trim().is_empty() {
+        anyhow::bail!(
+            "Empty source_path in D88 manifest {}",
+            manifest_path.display()
+        );
+    }
+    validate_manifest_slices(manifest, manifest_path)?;
+
+    let source_path = Path::new(&manifest.source_path);
+    let expected_dir_name = cache_entry_dir_name(source_path);
+    let actual_dir_name = cache_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if actual_dir_name != expected_dir_name {
+        anyhow::bail!(
+            "D88 manifest source_path {} does not match cache entry directory {}",
+            source_path.display(),
+            actual_dir_name
+        );
+    }
+    Ok(())
+}
+
+fn load_and_validate_manifest(cache_dir: &Path) -> Result<(PathBuf, D88SourceManifest)> {
     let manifest_path = cache_dir.join(D88_MANIFEST_FILE_NAME);
     let manifest_meta = fs::symlink_metadata(&manifest_path).with_context(|| {
         format!(
@@ -749,91 +971,74 @@ where
 
     let manifest_text = fs::read_to_string(&manifest_path)
         .with_context(|| format!("Failed to read D88 manifest {}", manifest_path.display()))?;
-    let mut manifest: D88SourceManifest = serde_json::from_str(&manifest_text)
+    let manifest: D88SourceManifest = serde_json::from_str(&manifest_text)
         .with_context(|| format!("Malformed D88 manifest {}", manifest_path.display()))?;
+    validate_manifest_fields(&manifest, cache_dir, &manifest_path)?;
+    Ok((manifest_path, manifest))
+}
 
-    if manifest.version != D88_MANIFEST_VERSION {
-        anyhow::bail!(
-            "Unsupported D88 manifest version {} in {}",
-            manifest.version,
-            manifest_path.display()
-        );
-    }
-    if manifest.slices.len() < 2 || manifest.slices.len() > D88_MAX_CONTAINER_IMAGES {
-        anyhow::bail!(
-            "Invalid slice count {} in D88 manifest {}",
-            manifest.slices.len(),
-            manifest_path.display()
-        );
-    }
-    if manifest.source_path.trim().is_empty() {
-        anyhow::bail!(
-            "Empty source_path in D88 manifest {}",
-            manifest_path.display()
-        );
-    }
+struct NormalizedCachedSlice {
+    bytes: Vec<u8>,
+    fingerprint: String,
+    modified: bool,
+}
 
-    for slice in &manifest.slices {
-        if !is_safe_slice_file_name(&slice.file_name) {
-            anyhow::bail!(
-                "Unsafe slice file name {:?} in D88 manifest {}",
-                slice.file_name,
-                manifest_path.display()
-            );
-        }
-    }
+fn load_and_normalize_cached_slice(
+    cache_dir: &Path,
+    m_slice: &D88ManifestSlice,
+) -> Result<NormalizedCachedSlice> {
+    let part_path = cache_dir.join(&m_slice.file_name);
+    let mut bytes = read_valid_single_d88_slice(&part_path)?;
+    let raw_fp = fingerprint_bytes(&bytes);
+    let modified = raw_fp != m_slice.original_fingerprint;
 
-    let source_path = PathBuf::from(&manifest.source_path);
-    let expected_dir_name = cache_entry_dir_name(&source_path);
-    let actual_dir_name = cache_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if actual_dir_name != expected_dir_name {
-        anyhow::bail!(
-            "D88 manifest source_path {} does not match cache entry directory {}",
-            source_path.display(),
-            actual_dir_name
-        );
+    let len_u32 = bytes.len() as u32;
+    bytes[0x1c..0x20].copy_from_slice(&len_u32.to_le_bytes());
+
+    match inspect_d88_bytes(&bytes) {
+        D88ParseResult::Complete(ref parsed) if parsed.len() == 1 => {}
+        other => anyhow::bail!(
+            "Cached D88 slice {} is not a valid single-disk D88 image ({:?})",
+            part_path.display(),
+            other
+        ),
     }
 
+    let final_fp = fingerprint_bytes(&bytes);
+    if final_fp != raw_fp {
+        write_file_atomic(&part_path, &bytes)?;
+    }
+    Ok(NormalizedCachedSlice {
+        bytes,
+        fingerprint: final_fp,
+        modified,
+    })
+}
+
+fn reassemble_cached_slices(
+    cache_dir: &Path,
+    slices: &[D88ManifestSlice],
+) -> Result<ReassembledSlices> {
     let mut reassembled = Vec::new();
-    let mut updated_slice_fps = Vec::with_capacity(manifest.slices.len());
-    let mut any_slice_modified = false;
+    let mut updated_slice_fps = Vec::with_capacity(slices.len());
+    let mut any_modified = false;
 
-    for m_slice in &manifest.slices {
-        let part_path = cache_dir.join(&m_slice.file_name);
-        let mut bytes = read_valid_single_d88_slice(&part_path)?;
-        let raw_fp = fingerprint_bytes(&bytes);
-        if raw_fp != m_slice.original_fingerprint {
-            any_slice_modified = true;
-        }
-
-        let len_u32 = bytes.len() as u32;
-        bytes[0x1c..0x20].copy_from_slice(&len_u32.to_le_bytes());
-
-        match inspect_d88_bytes(&bytes) {
-            D88ParseResult::Complete(ref parsed) if parsed.len() == 1 => {}
-            other => {
-                anyhow::bail!(
-                    "Cached D88 slice {} is not a valid single-disk D88 image ({:?})",
-                    part_path.display(),
-                    other
-                );
-            }
-        }
-
-        let final_slice_fp = fingerprint_bytes(&bytes);
-        if final_slice_fp != raw_fp {
-            write_file_atomic(&part_path, &bytes)?;
-        }
-        updated_slice_fps.push(final_slice_fp);
-        reassembled.extend_from_slice(&bytes);
+    for m_slice in slices {
+        let slice = load_and_normalize_cached_slice(cache_dir, m_slice)?;
+        any_modified |= slice.modified;
+        updated_slice_fps.push(slice.fingerprint);
+        reassembled.extend_from_slice(&slice.bytes);
     }
 
-    // If no cached slice was modified by the emulator, never overwrite the source file.
-    if !any_slice_modified {
-        return Ok(());
-    }
+    Ok(ReassembledSlices {
+        bytes: reassembled,
+        slice_fingerprints: updated_slice_fps,
+        any_modified,
+    })
+}
 
-    let source_sym = fs::symlink_metadata(&source_path).with_context(|| {
+fn verify_canonical_source_path(cache_dir: &Path, source_path: &Path) -> Result<PathBuf> {
+    let source_sym = fs::symlink_metadata(source_path).with_context(|| {
         format!(
             "Source D88 file no longer exists at {}",
             source_path.display()
@@ -845,12 +1050,13 @@ where
             source_path.display()
         );
     }
-    let canonical_source = fs::canonicalize(&source_path).with_context(|| {
+    let canonical_source = fs::canonicalize(source_path).with_context(|| {
         format!(
             "Failed to canonicalize source D88 path {}",
             source_path.display()
         )
     })?;
+    let actual_dir_name = cache_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if canonical_source != source_path || cache_entry_dir_name(&canonical_source) != actual_dir_name
     {
         anyhow::bail!(
@@ -859,31 +1065,72 @@ where
             source_path.display()
         );
     }
+    Ok(canonical_source)
+}
 
+fn verify_and_read_canonical_source(
+    cache_dir: &Path,
+    manifest: &D88SourceManifest,
+) -> Result<(PathBuf, Vec<u8>)> {
+    let canonical_source =
+        verify_canonical_source_path(cache_dir, Path::new(&manifest.source_path))?;
     let orig_bytes = fs::read(&canonical_source).with_context(|| {
         format!(
             "Failed to read original source D88 {}",
             canonical_source.display()
         )
     })?;
-    let disk_source_fp = fingerprint_bytes(&orig_bytes);
-    if disk_source_fp != manifest.source_fingerprint {
+    if fingerprint_bytes(&orig_bytes) != manifest.source_fingerprint {
         anyhow::bail!(
             "Conflict detected for {}: source D88 was modified externally while cached disk slice(s) were also modified",
             canonical_source.display()
         );
     }
+    Ok((canonical_source, orig_bytes))
+}
 
-    match inspect_d88_bytes(&reassembled) {
-        D88ParseResult::Complete(ref parsed) if parsed.len() == manifest.slices.len() => {}
-        other => {
-            anyhow::bail!(
-                "Reassembled multi-D88 container for {} failed validation ({:?})",
-                canonical_source.display(),
-                other
-            );
-        }
+fn validate_reassembled_container(
+    canonical_source: &Path,
+    reassembled: &[u8],
+    expected_slices: usize,
+) -> Result<()> {
+    match inspect_d88_bytes(reassembled) {
+        D88ParseResult::Complete(ref parsed) if parsed.len() == expected_slices => Ok(()),
+        other => anyhow::bail!(
+            "Reassembled multi-D88 container for {} failed validation ({:?})",
+            canonical_source.display(),
+            other
+        ),
     }
+}
+
+fn persist_updated_manifest(
+    manifest_path: &Path,
+    manifest: &mut D88SourceManifest,
+    reassembled: &[u8],
+    updated_slice_fps: Vec<String>,
+) -> Result<()> {
+    manifest.source_fingerprint = fingerprint_bytes(reassembled);
+    for (m_slice, new_fp) in manifest.slices.iter_mut().zip(updated_slice_fps) {
+        m_slice.original_fingerprint = new_fp;
+    }
+    let updated_manifest_bytes =
+        serde_json::to_vec_pretty(manifest).context("Failed to serialize updated D88 manifest")?;
+    write_file_atomic(manifest_path, &updated_manifest_bytes)
+}
+
+fn sync_back_single_cache_dir<F>(cache_dir: &Path, before_publish_hook: &mut F) -> Result<()>
+where
+    F: FnMut(&Path) -> Result<()>,
+{
+    let (manifest_path, mut manifest) = load_and_validate_manifest(cache_dir)?;
+    let reassembled = reassemble_cached_slices(cache_dir, &manifest.slices)?;
+    if !reassembled.any_modified {
+        return Ok(());
+    }
+
+    let (canonical_source, orig_bytes) = verify_and_read_canonical_source(cache_dir, &manifest)?;
+    validate_reassembled_container(&canonical_source, &reassembled.bytes, manifest.slices.len())?;
 
     let backup_path = cache_dir.join(D88_BACKUP_FILE_NAME);
     write_file_atomic(&backup_path, &orig_bytes).with_context(|| {
@@ -897,18 +1144,13 @@ where
         "Syncing modified multi-disk D88 save data back to {}",
         canonical_source.display()
     );
-
-    publish_source_file_with_hook(&canonical_source, &reassembled, before_publish_hook)?;
-
-    manifest.source_fingerprint = fingerprint_bytes(&reassembled);
-    for (m_slice, new_fp) in manifest.slices.iter_mut().zip(updated_slice_fps) {
-        m_slice.original_fingerprint = new_fp;
-    }
-    let updated_manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).context("Failed to serialize updated D88 manifest")?;
-    write_file_atomic(&manifest_path, &updated_manifest_bytes)?;
-
-    Ok(())
+    publish_source_file_with_hook(&canonical_source, &reassembled.bytes, before_publish_hook)?;
+    persist_updated_manifest(
+        &manifest_path,
+        &mut manifest,
+        &reassembled.bytes,
+        reassembled.slice_fingerprints,
+    )
 }
 
 fn publish_source_file_with_hook<F>(
@@ -919,65 +1161,16 @@ fn publish_source_file_with_hook<F>(
 where
     F: FnMut(&Path) -> Result<()>,
 {
-    let parent = target
-        .parent()
-        .context("Source D88 path has no parent directory")?;
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("game.d88");
-    let tmp_path = parent.join(format!(
-        ".{}.michadame-sync-{}.tmp",
-        file_name,
-        std::process::id()
-    ));
-
-    let write_res = (|| -> Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .with_context(|| {
-                format!("Failed to create temporary D88 file {}", tmp_path.display())
-            })?;
-        f.write_all(bytes).with_context(|| {
-            format!("Failed to write temporary D88 file {}", tmp_path.display())
-        })?;
-        f.flush().with_context(|| {
-            format!("Failed to flush temporary D88 file {}", tmp_path.display())
-        })?;
-        f.sync_all()
-            .with_context(|| format!("Failed to sync temporary D88 file {}", tmp_path.display()))?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
+    let (parent, tmp_path) = atomic_temp_path(target, "michadame-sync")?;
+    if let Err(err) = write_and_sync_temp_file(&tmp_path, bytes) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-
     if let Err(err) = before_publish_hook(&tmp_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "Failed to atomically publish {} over {}",
-                tmp_path.display(),
-                target.display()
-            )
-        });
-    }
-
-    if let Ok(dir_file) = fs::File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
-
-    Ok(())
+    publish_temp_file_atomic(&tmp_path, target, &parent)
 }
 
 /// Filters and ranks `games` against `query`, returning indices into `games`.
@@ -1018,9 +1211,13 @@ pub fn scan_games_directory(root_dir: &Path) -> Result<Vec<Pc88GameEntry>> {
         anyhow::bail!("Path is not a directory: {}", root_dir.display());
     }
 
-    let mut entries = Vec::new();
-    scan_dir_recursive(root_dir, root_dir, None, 0, &mut entries)?;
+    let mut scanner = DirScanContext {
+        root_dir: root_dir.to_path_buf(),
+        out: Vec::new(),
+    };
+    scanner.scan(root_dir, None, 0)?;
 
+    let mut entries = scanner.out;
     entries.sort_by(|a, b| {
         a.title
             .to_lowercase()
@@ -1031,29 +1228,42 @@ pub fn scan_games_directory(root_dir: &Path) -> Result<Vec<Pc88GameEntry>> {
     Ok(entries)
 }
 
-fn scan_dir_recursive(
-    root_dir: &Path,
-    current_dir: &Path,
-    category: Option<&str>,
-    depth: usize,
-    out: &mut Vec<Pc88GameEntry>,
-) -> Result<()> {
-    if depth > 4 {
-        return Ok(());
+struct DirScanContext {
+    root_dir: PathBuf,
+    out: Vec<Pc88GameEntry>,
+}
+
+struct CollectedMedia {
+    floppies: Vec<PathBuf>,
+    tapes: Vec<PathBuf>,
+}
+
+impl CollectedMedia {
+    fn is_empty(&self) -> bool {
+        self.floppies.is_empty() && self.tapes.is_empty()
     }
 
-    let read_dir = fs::read_dir(current_dir)
-        .with_context(|| format!("Failed to read directory {}", current_dir.display()))?;
+    fn push_if_media(&mut self, path: PathBuf) {
+        if is_pc88_floppy_path(&path) {
+            self.floppies.push(path);
+        } else if is_pc88_tape_path(&path) {
+            self.tapes.push(path);
+        }
+    }
+}
 
+fn partition_dir_entries(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let read_dir =
+        fs::read_dir(dir).with_context(|| format!("Failed to read directory {}", dir.display()))?;
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
 
-    for item in read_dir.flatten() {
-        let path = item.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') {
+    for path in read_dir.flatten().map(|item| item.path()) {
+        let visible = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| !name.starts_with('.'));
+        if !visible {
             continue;
         }
         if path.is_dir() {
@@ -1062,91 +1272,111 @@ fn scan_dir_recursive(
             files.push(path);
         }
     }
+    Ok((files, subdirs))
+}
 
-    let mut floppies = Vec::new();
-    let mut tapes = Vec::new();
-
-    for f in &files {
-        if is_pc88_floppy_path(f) {
-            floppies.push(f.clone());
-        } else if is_pc88_tape_path(f) {
-            tapes.push(f.clone());
-        }
-    }
-
-    // Also check one level of immediate subdirectories for media if this is already a game folder
-    if depth >= 1 && (!floppies.is_empty() || !tapes.is_empty()) {
-        for sub in &subdirs {
-            if let Ok(sub_rd) = fs::read_dir(sub) {
-                for item in sub_rd.flatten() {
-                    let p = item.path();
-                    if !p.is_file() {
-                        continue;
-                    }
-                    if is_pc88_floppy_path(&p) {
-                        floppies.push(p);
-                    } else if is_pc88_tape_path(&p) {
-                        tapes.push(p);
-                    }
-                }
-            }
-        }
-    }
-
-    let has_media = !floppies.is_empty() || !tapes.is_empty();
-
-    if has_media && current_dir != root_dir {
-        sort_media_paths(&mut floppies);
-        sort_media_paths(&mut tapes);
-
-        let boot_mode = if !floppies.is_empty() {
-            Pc88BootMode::Floppy
-        } else {
-            Pc88BootMode::Tape
-        };
-
-        let rel_id = current_dir
-            .strip_prefix(root_dir)
-            .unwrap_or(current_dir)
-            .to_string_lossy()
-            .to_string();
-
-        let title = current_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&rel_id)
-            .to_string();
-
-        let search_index = Pc98SearchIndex::build(&title, category, &floppies, &[], &tapes);
-        out.push(Pc88GameEntry {
-            id: rel_id,
-            title,
-            category: category.map(|s| s.to_string()),
-            folder_path: current_dir.to_path_buf(),
-            floppies,
-            tapes,
-            boot_mode,
-            search_index,
-        });
-        return Ok(());
-    }
-
-    subdirs.sort();
+fn collect_subdir_media(subdirs: &[PathBuf], media: &mut CollectedMedia) {
     for sub in subdirs {
-        let sub_name = sub
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let next_category = if current_dir == root_dir && is_category_folder_name(&sub_name) {
-            Some(sub_name)
-        } else {
-            category.map(|s| s.to_string())
+        let Ok(sub_rd) = fs::read_dir(sub) else {
+            continue;
         };
-        scan_dir_recursive(root_dir, &sub, next_category.as_deref(), depth + 1, out)?;
+        for path in sub_rd
+            .flatten()
+            .map(|item| item.path())
+            .filter(|p| p.is_file())
+        {
+            media.push_if_media(path);
+        }
+    }
+}
+
+fn build_game_entry(
+    root_dir: &Path,
+    current_dir: &Path,
+    category: Option<&str>,
+    mut media: CollectedMedia,
+) -> Pc88GameEntry {
+    sort_media_paths(&mut media.floppies);
+    sort_media_paths(&mut media.tapes);
+    let boot_mode = if media.floppies.is_empty() {
+        Pc88BootMode::Tape
+    } else {
+        Pc88BootMode::Floppy
+    };
+    let rel_id = current_dir
+        .strip_prefix(root_dir)
+        .unwrap_or(current_dir)
+        .to_string_lossy()
+        .to_string();
+    let title = current_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&rel_id)
+        .to_string();
+    let search_input = crate::pc98::search::Pc98SearchIndexInput::from_media_groups(
+        &title,
+        category,
+        &[&media.floppies, &media.tapes],
+    );
+    Pc88GameEntry {
+        id: rel_id,
+        title,
+        category: category.map(str::to_string),
+        folder_path: current_dir.to_path_buf(),
+        floppies: media.floppies,
+        tapes: media.tapes,
+        boot_mode,
+        search_index: Pc98SearchIndex::build(&search_input),
+    }
+}
+
+impl DirScanContext {
+    fn scan_subdirs(
+        &mut self,
+        current_dir: &Path,
+        mut subdirs: Vec<PathBuf>,
+        category: Option<&str>,
+        depth: usize,
+    ) -> Result<()> {
+        subdirs.sort();
+        for sub in subdirs {
+            let sub_name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let next_category = if current_dir == self.root_dir && is_category_folder_name(sub_name)
+            {
+                Some(sub_name)
+            } else {
+                category
+            };
+            self.scan(&sub, next_category, depth + 1)?;
+        }
+        Ok(())
     }
 
-    Ok(())
+    fn scan(&mut self, current_dir: &Path, category: Option<&str>, depth: usize) -> Result<()> {
+        if depth > 4 {
+            return Ok(());
+        }
+
+        let (files, subdirs) = partition_dir_entries(current_dir)?;
+        let mut media = CollectedMedia {
+            floppies: Vec::new(),
+            tapes: Vec::new(),
+        };
+        for file in files {
+            media.push_if_media(file);
+        }
+        if depth >= 1 && !media.is_empty() {
+            collect_subdir_media(&subdirs, &mut media);
+        }
+
+        if !media.is_empty() && current_dir != self.root_dir {
+            let entry = build_game_entry(&self.root_dir, current_dir, category, media);
+            self.out.push(entry);
+            return Ok(());
+        }
+
+        self.scan_subdirs(current_dir, subdirs, category, depth)
+    }
 }
 
 /// Detects whether a top-level folder name is an index/category bucket like `"A"`, `"あ"`, `"0-9"`, `"PC-8001"`.
@@ -1181,7 +1411,7 @@ fn sort_media_paths(paths: &mut [PathBuf]) {
         let b_prio = disk_boot_priority(&b_name);
         a_prio
             .cmp(&b_prio)
-            .then_with(|| natural_cmp(&a_name, &b_name))
+            .then_with(|| NaturalKey(a_name).cmp(&NaturalKey(b_name)))
     });
 }
 
@@ -1198,53 +1428,56 @@ fn disk_boot_priority(stem_lower: &str) -> u8 {
     0
 }
 
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
+#[derive(Eq, PartialEq)]
+struct NaturalKey(String);
 
-    loop {
-        match (ia.peek(), ib.peek()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(&ca), Some(&cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut na = 0u64;
-                    while let Some(&d) = ia.peek() {
-                        if d.is_ascii_digit() {
-                            na = na
-                                .saturating_mul(10)
-                                .saturating_add((d as u8 - b'0') as u64);
-                            ia.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut nb = 0u64;
-                    while let Some(&d) = ib.peek() {
-                        if d.is_ascii_digit() {
-                            nb = nb
-                                .saturating_mul(10)
-                                .saturating_add((d as u8 - b'0') as u64);
-                            ib.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let ord = na.cmp(&nb);
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    let ord = ca.cmp(&cb);
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
-                    }
-                    ia.next();
-                    ib.next();
-                }
+fn consume_ascii_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> u64 {
+    let mut num = 0u64;
+    while let Some(&digit) = chars.peek().filter(|c| c.is_ascii_digit()) {
+        num = num
+            .saturating_mul(10)
+            .saturating_add((digit as u8 - b'0') as u64);
+        chars.next();
+    }
+    num
+}
+
+fn compare_next_natural_token(
+    ia: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ib: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<std::cmp::Ordering> {
+    match (ia.peek(), ib.peek()) {
+        (None, None) => Some(std::cmp::Ordering::Equal),
+        (None, Some(_)) => Some(std::cmp::Ordering::Less),
+        (Some(_), None) => Some(std::cmp::Ordering::Greater),
+        (Some(&ca), Some(&cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+            let ord = consume_ascii_number(ia).cmp(&consume_ascii_number(ib));
+            (ord != std::cmp::Ordering::Equal).then_some(ord)
+        }
+        (Some(&ca), Some(&cb)) => {
+            ia.next();
+            ib.next();
+            let ord = ca.cmp(&cb);
+            (ord != std::cmp::Ordering::Equal).then_some(ord)
+        }
+    }
+}
+
+impl Ord for NaturalKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let mut ia = self.0.chars().peekable();
+        let mut ib = other.0.chars().peekable();
+        loop {
+            if let Some(ord) = compare_next_natural_token(&mut ia, &mut ib) {
+                return ord;
             }
         }
+    }
+}
+
+impl PartialOrd for NaturalKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -1277,11 +1510,11 @@ mod tests {
             tapes: Vec::new(),
             boot_mode: Pc88BootMode::Floppy,
             search_index: Pc98SearchIndex::build(
-                "testgame",
-                Some("T"),
-                &[d88_path.to_path_buf()],
-                &[],
-                &[],
+                &crate::pc98::search::Pc98SearchIndexInput::from_media_groups(
+                    "testgame",
+                    Some("T"),
+                    &[&[d88_path.to_path_buf()]],
+                ),
             ),
         }
     }
@@ -1608,10 +1841,7 @@ mod tests {
     impl Read for FailingReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.inner.position() >= self.fail_at_offset {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "simulated read failure",
-                ));
+                return Err(io::Error::other("simulated read failure"));
             }
             self.inner.read(buf)
         }

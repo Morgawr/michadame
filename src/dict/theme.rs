@@ -176,48 +176,85 @@ fn gem(center: Pos2, radius: f32, fill: Color32, outline: f32) -> Shape {
     )
 }
 
+/// Styling options for [`window_shapes`].
+#[derive(Clone, Copy, Debug)]
+pub struct WindowStyle {
+    /// Scales line widths (1.0 ≈ the 380px mock, 2.0 for the large over-video popup).
+    pub unit: f32,
+    /// Dither cell size in `rect` coordinates.
+    pub texel: f32,
+    /// Optional animation clock for palette-cycling corner gems (`None` for static gems).
+    pub time: Option<f64>,
+}
+
+/// Styling options for [`paint_bevel`].
+#[derive(Clone, Copy, Debug)]
+pub struct BevelStyle {
+    pub fill: Color32,
+    pub pressed: bool,
+    pub unit: f32,
+}
+
+/// Styling options for [`paint_shadow_text`].
+#[derive(Clone, Debug)]
+pub struct ShadowTextStyle {
+    pub anchor: egui::Align2,
+    pub font: egui::FontId,
+    pub color: Color32,
+    pub shadow: f32,
+}
+
+fn drop_shadow_shapes(outer: Rect, shadow: f32) -> [Shape; 2] {
+    [
+        Shape::rect_filled(
+            Rect::from_min_max(
+                egui::pos2(outer.max.x, outer.min.y + shadow),
+                egui::pos2(outer.max.x + shadow, outer.max.y + shadow),
+            ),
+            0.0,
+            EDGE,
+        ),
+        Shape::rect_filled(
+            Rect::from_min_max(
+                egui::pos2(outer.min.x + shadow, outer.max.y),
+                egui::pos2(outer.max.x, outer.max.y + shadow),
+            ),
+            0.0,
+            EDGE,
+        ),
+    ]
+}
+
+fn corner_gem_shapes(frame_rect: Rect, style: WindowStyle) -> [Shape; 4] {
+    let radius = 5.5 * style.unit;
+    let outline = style.unit.max(1.0);
+    let corners = [
+        frame_rect.left_top(),
+        frame_rect.right_top(),
+        frame_rect.right_bottom(),
+        frame_rect.left_bottom(),
+    ];
+    std::array::from_fn(|i| {
+        let color = match style.time {
+            Some(t) => gem_color(t, i),
+            None => GEM_CYCLE[i % GEM_CYCLE.len()],
+        };
+        gem(corners[i], radius, color, outline)
+    })
+}
+
 /// Shapes for a full retro message window around `rect`: hard drop shadow, outline, dithered
 /// fill, parchment frame, inner violet rule and palette-cycling corner gems.
-///
-/// `unit` scales line widths (1.0 ≈ the 380px mock, 2.0 for the large over-video popup).
-/// `texel` is the dither cell size in `rect` coordinates. Pass `time = None` for static gems.
-pub fn window_shapes(
-    ctx: &egui::Context,
-    rect: Rect,
-    unit: f32,
-    texel: f32,
-    time: Option<f64>,
-) -> Vec<Shape> {
+pub fn window_shapes(ctx: &egui::Context, rect: Rect, style: WindowStyle) -> Vec<Shape> {
+    let unit = style.unit;
     let frame_w = 2.0 * unit;
     let edge_w = 2.0 * unit;
-    let shadow = 4.0 * unit;
-    let rule_w = 1.5 * unit;
-    let rule_inset = 4.5 * unit;
-
     let frame_rect = rect.expand(frame_w * 0.5);
     let outer = rect.expand(frame_w + edge_w);
-    let mut shapes = Vec::with_capacity(12);
 
-    // Hard drop shadow (only outside the window, like CSS box-shadow).
-    shapes.push(Shape::rect_filled(
-        Rect::from_min_max(
-            egui::pos2(outer.max.x, outer.min.y + shadow),
-            egui::pos2(outer.max.x + shadow, outer.max.y + shadow),
-        ),
-        0.0,
-        EDGE,
-    ));
-    shapes.push(Shape::rect_filled(
-        Rect::from_min_max(
-            egui::pos2(outer.min.x + shadow, outer.max.y),
-            egui::pos2(outer.max.x, outer.max.y + shadow),
-        ),
-        0.0,
-        EDGE,
-    ));
-    // Dithered translucent fill.
-    shapes.push(dither_fill(ctx, rect, texel));
-    // Dark outline + parchment frame.
+    let mut shapes = Vec::with_capacity(12);
+    shapes.extend(drop_shadow_shapes(outer, 4.0 * unit));
+    shapes.push(dither_fill(ctx, rect, style.texel));
     shapes.push(Shape::rect_stroke(
         rect.expand(frame_w + edge_w * 0.5),
         0.0,
@@ -228,27 +265,12 @@ pub fn window_shapes(
         0.0,
         Stroke::new(frame_w, FRAME),
     ));
-    // Inner rule.
     shapes.push(Shape::rect_stroke(
-        rect.shrink(rule_inset),
+        rect.shrink(4.5 * unit),
         0.0,
-        Stroke::new(rule_w, RULE),
+        Stroke::new(1.5 * unit, RULE),
     ));
-    // Corner gems.
-    let radius = 5.5 * unit;
-    let corners = [
-        frame_rect.left_top(),
-        frame_rect.right_top(),
-        frame_rect.right_bottom(),
-        frame_rect.left_bottom(),
-    ];
-    for (i, c) in corners.into_iter().enumerate() {
-        let color = match time {
-            Some(t) => gem_color(t, i),
-            None => GEM_CYCLE[i % GEM_CYCLE.len()],
-        };
-        shapes.push(gem(c, radius, color, unit.max(1.0)));
-    }
+    shapes.extend(corner_gem_shapes(frame_rect, style));
     shapes
 }
 
@@ -269,15 +291,19 @@ pub fn panel_shapes(rect: Rect, unit: f32, accent: Option<Color32>) -> Vec<Shape
 
 /// Paints a square bevel button face (PC-98 style: light top-left, dark bottom-right; inverted
 /// when `pressed`).
-pub fn paint_bevel(painter: &egui::Painter, rect: Rect, fill: Color32, pressed: bool, unit: f32) {
-    let w = 2.0 * unit;
-    let (tl, br) = if pressed {
+pub fn paint_bevel(painter: &egui::Painter, rect: Rect, style: BevelStyle) {
+    let w = 2.0 * style.unit;
+    let (tl, br) = if style.pressed {
         (BEVEL_LO, BEVEL_HI)
     } else {
         (BEVEL_HI, BEVEL_LO)
     };
-    painter.rect_stroke(rect.expand(w * 0.5), 0.0, Stroke::new(unit.max(1.0), EDGE));
-    painter.rect_filled(rect, 0.0, fill);
+    painter.rect_stroke(
+        rect.expand(w * 0.5),
+        0.0,
+        Stroke::new(style.unit.max(1.0), EDGE),
+    );
+    painter.rect_filled(rect, 0.0, style.fill);
     let r = rect.shrink(w * 0.5);
     let tl_stroke = Stroke::new(w, tl);
     let br_stroke = Stroke::new(w, br);
@@ -288,23 +314,15 @@ pub fn paint_bevel(painter: &egui::Painter, rect: Rect, fill: Color32, pressed: 
 }
 
 /// Paints text with a hard drop shadow (like 400-line bitmap kanji).
-pub fn paint_shadow_text(
-    painter: &egui::Painter,
-    pos: Pos2,
-    anchor: egui::Align2,
-    text: &str,
-    font: egui::FontId,
-    color: Color32,
-    shadow: f32,
-) {
+pub fn paint_shadow_text(painter: &egui::Painter, pos: Pos2, text: &str, style: &ShadowTextStyle) {
     painter.text(
-        pos + egui::vec2(shadow, shadow),
-        anchor,
+        pos + egui::vec2(style.shadow, style.shadow),
+        style.anchor,
         text,
-        font.clone(),
+        style.font.clone(),
         EDGE,
     );
-    painter.text(pos, anchor, text, font, color);
+    painter.text(pos, style.anchor, text, style.font.clone(), style.color);
 }
 
 /// Allocates and paints a horizontal divider: violet rule with a small gold diamond centered.

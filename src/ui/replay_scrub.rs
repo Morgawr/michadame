@@ -4,10 +4,13 @@
 
 use crate::app::AppState;
 use crate::replay::ScrubSnapshot;
-use crate::video::player::{PlayerCommand, PlayerEvent, VideoFileConfig};
+use crate::video::player::{PlayerCommand, PlayerEvent, VideoFileConfig, VideoFilePlaybackHandles};
 use crate::video::types::{checkout_frame_buffer, ColorRange, RawFrame, ScalerFilter};
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, Color32, RichText};
+use ffmpeg_next::format::Pixel;
+use ffmpeg_next::software::scaling::context::Context as ScalingContext;
+use ffmpeg_next::software::scaling::flag::Flags as ScalingFlags;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -26,8 +29,15 @@ const MAX_PREVIEW_HEIGHT: u32 = 720;
 /// never read or write past allocation bounds on tight scanlines.
 const SWS_SIMD_PADDING_BYTES: usize = 64;
 
+/// Configuration bundle required to start preview playback of a replay snapshot.
+pub struct ScrubPlaybackConfig {
+    pub master_volume: f32,
+    pub scaler_filter: Arc<AtomicU8>,
+    pub color_range: Arc<AtomicU8>,
+}
+
 pub struct ScrubPlayerHandle {
-    pub command_sender: crossbeam_channel::Sender<PlayerCommand>,
+    pub command_sender: Sender<PlayerCommand>,
     pub rgba_rx: Receiver<egui::ColorImage>,
     pub event_rx: Receiver<PlayerEvent>,
     pub position_us: Arc<AtomicI64>,
@@ -57,6 +67,93 @@ impl Drop for ScrubPlayerHandle {
                 });
         }
     }
+}
+
+struct RgbaConverterArgs {
+    raw_frame_rx: Receiver<Arc<RawFrame>>,
+    rgba_tx: Sender<egui::ColorImage>,
+    rgba_rx_evict: Receiver<egui::ColorImage>,
+    stop_requested: Arc<AtomicBool>,
+    scaler_filter: Arc<AtomicU8>,
+    request_repaint: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameDimensions {
+    width: u32,
+    height: u32,
+}
+
+struct RawPlaneLayout {
+    offsets: [usize; 3],
+    strides: [libc::c_int; 4],
+    total_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrubAction {
+    None,
+    Cancel,
+    Save,
+}
+
+#[derive(Default)]
+struct ScrubPollResult {
+    latest_image: Option<egui::ColorImage>,
+    failed_error: Option<String>,
+    hit_eof: bool,
+    raw_pos_secs: f64,
+    repaint: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PlayheadSample {
+    raw_pos_secs: f64,
+    hit_eof: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TimelineRange {
+    duration: f64,
+    eff_start: f64,
+    eff_end: f64,
+}
+
+#[derive(Clone, Copy)]
+struct TimelineBarSpec {
+    bar_width: f32,
+    range: TimelineRange,
+}
+
+#[derive(Clone, Copy)]
+struct TimelineDragArea {
+    rect: egui::Rect,
+    duration: f64,
+}
+
+#[derive(Clone, Copy)]
+enum MarkerSide {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy)]
+struct MarkerFlagSpec {
+    x: f32,
+    color: Color32,
+    side: MarkerSide,
+}
+
+#[derive(Clone, Copy)]
+struct ScrubButtonSpec {
+    label: &'static str,
+    tooltip: &'static str,
+    size: [f32; 2],
+    font_size: f32,
+    strong: bool,
+    text_color: Color32,
+    fill: Color32,
+    border: Color32,
 }
 
 #[derive(Default)]
@@ -116,14 +213,7 @@ impl ReplayScrubState {
         self.pending_loop_seek_until = None;
     }
 
-    pub fn start_with_snapshot(
-        &mut self,
-        snapshot: ScrubSnapshot,
-        master_volume: f32,
-        scaler_filter: Arc<AtomicU8>,
-        color_range: Arc<AtomicU8>,
-        ctx: &egui::Context,
-    ) {
+    fn reset_for_snapshot(&mut self, snapshot: &ScrubSnapshot) {
         self.player = None;
         self.texture = None;
         self.duration_secs = snapshot.duration_secs.max(0.1);
@@ -139,124 +229,18 @@ impl ReplayScrubState {
         self.pending_loop_seek_until = None;
         self.loading = false;
         self.window_open = true;
+    }
 
+    pub fn start_with_snapshot(
+        &mut self,
+        snapshot: ScrubSnapshot,
+        playback: ScrubPlaybackConfig,
+        ctx: &egui::Context,
+    ) {
+        self.reset_for_snapshot(&snapshot);
         let preview_path = snapshot.preview_file.path().to_path_buf();
         self.snapshot = Some(snapshot);
-
-        let (raw_frame_tx, raw_frame_rx) = crossbeam_channel::bounded::<Arc<RawFrame>>(16);
-        let (rgba_tx, rgba_rx) = crossbeam_channel::bounded::<egui::ColorImage>(2);
-        let (event_tx, event_rx) = crossbeam_channel::unbounded::<PlayerEvent>();
-        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<PlayerCommand>();
-
-        let position_us = Arc::new(AtomicI64::new(0));
-        let is_paused = Arc::new(AtomicBool::new(false));
-        let is_eof = Arc::new(AtomicBool::new(false));
-        let stop_requested = Arc::new(AtomicBool::new(false));
-
-        let repaint_ctx = ctx.clone();
-        let request_repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            // Wake the root viewport so `AppState::update` runs `draw_replay_scrub_window`
-            // and repaints the immediate scrub viewport. Never call `request_repaint_of`
-            // with an unscaled `ViewportId::from_hash_of("replay_scrub_window")` here:
-            // `egui::Context::request_repaint_of` inserts a default `ViewportState` entry
-            // with `parent = ROOT` into `ctx.viewports`, which survives the immediate
-            // viewport's `end_frame` pass and causes `eframe` to spawn and immediately drop
-            // a phantom OS window (and Wayland clipboard device) on every decoded frame.
-            repaint_ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
-        let notify_event = Arc::clone(&request_repaint);
-        let convert_repaint = Arc::clone(&request_repaint);
-        let convert_stop = Arc::clone(&stop_requested);
-        let convert_scaler_filter = Arc::clone(&scaler_filter);
-        let rgba_rx_evict = rgba_rx.clone();
-
-        let converter_thread = thread::Builder::new()
-            .name("replay-scrub-rgba".into())
-            .spawn(move || {
-                let mut converter = ScrubFrameConverter::default();
-                while let Ok(mut frame) = raw_frame_rx.recv() {
-                    if convert_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    // Coalesce burst decode/seek backlog so only the freshest frame is scaled.
-                    while let Ok(newer) = raw_frame_rx.try_recv() {
-                        frame = newer;
-                    }
-                    if convert_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let filter =
-                        ScalerFilter::from_u8(convert_scaler_filter.load(Ordering::Relaxed));
-                    if let Some(color_image) =
-                        raw_frame_to_color_image(&frame, &mut converter, filter)
-                    {
-                        if rgba_tx.is_full() {
-                            let _ = rgba_rx_evict.try_recv();
-                        }
-                        if rgba_tx.try_send(color_image).is_ok() {
-                            convert_repaint();
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        // Use an isolated, disabled AudioTap so the scrub player's audio plays only to the
-        // local speakers and never leaks into the background replay buffer or Twitch broadcast.
-        let isolated_audio_tap = Arc::new(crate::replay::AudioTap::default());
-
-        let config = VideoFileConfig {
-            file_path: preview_path,
-            scaler_filter,
-            color_range,
-            stop_requested: Arc::clone(&stop_requested),
-            request_repaint,
-            peak_amplitude: Arc::new(AtomicU64::new(0)),
-            audio_latency_ms: Arc::new(AtomicU64::new(0)),
-            replay_audio: isolated_audio_tap,
-            master_volume: master_volume.clamp(0.0, 1.0),
-        };
-
-        let pos_clone = Arc::clone(&position_us);
-        let paused_clone = Arc::clone(&is_paused);
-        let eof_clone = Arc::clone(&is_eof);
-        let event_tx_clone = event_tx.clone();
-
-        let handle = thread::Builder::new()
-            .name("replay-scrub-player".into())
-            .spawn(move || {
-                let result = crate::video::player::video_file_thread_main(
-                    raw_frame_tx,
-                    event_tx_clone.clone(),
-                    cmd_rx,
-                    pos_clone,
-                    paused_clone,
-                    eof_clone,
-                    config,
-                );
-                match result {
-                    Ok(()) => {
-                        let _ = event_tx_clone.send(PlayerEvent::Stopped);
-                    }
-                    Err(e) => {
-                        let _ = event_tx_clone.send(PlayerEvent::Failed(format!("{e:#}")));
-                    }
-                }
-                notify_event();
-            })
-            .ok();
-
-        self.player = Some(ScrubPlayerHandle {
-            command_sender: cmd_tx,
-            rgba_rx,
-            event_rx,
-            position_us,
-            is_paused_shared: is_paused,
-            is_eof_shared: is_eof,
-            stop_requested,
-            player_thread: handle,
-            converter_thread,
-        });
+        self.player = Some(spawn_scrub_pipeline(preview_path, playback, ctx));
     }
 
     /// Returns `(effective_start_secs, effective_end_secs)` using `0.0` and `duration_secs`
@@ -277,10 +261,8 @@ impl ReplayScrubState {
             .current_position_secs
             .clamp(0.0, self.duration_secs.max(0.0));
         self.start_marker_secs = Some(pos);
-        if let Some(end) = self.end_marker_secs {
-            if end <= pos + 0.05 {
-                self.end_marker_secs = None;
-            }
+        if self.end_marker_secs.is_some_and(|end| end <= pos + 0.05) {
+            self.end_marker_secs = None;
         }
     }
 
@@ -289,10 +271,11 @@ impl ReplayScrubState {
             .current_position_secs
             .clamp(0.0, self.duration_secs.max(0.0));
         self.end_marker_secs = Some(pos);
-        if let Some(start) = self.start_marker_secs {
-            if start >= pos - 0.05 {
-                self.start_marker_secs = None;
-            }
+        if self
+            .start_marker_secs
+            .is_some_and(|start| start >= pos - 0.05)
+        {
+            self.start_marker_secs = None;
         }
     }
 
@@ -363,6 +346,216 @@ impl ReplayScrubState {
     }
 }
 
+struct ScrubSharedAtomics {
+    position_us: Arc<AtomicI64>,
+    is_paused: Arc<AtomicBool>,
+    is_eof: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+}
+
+impl ScrubSharedAtomics {
+    fn new() -> Self {
+        Self {
+            position_us: Arc::new(AtomicI64::new(0)),
+            is_paused: Arc::new(AtomicBool::new(false)),
+            is_eof: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn playback_handles(
+        &self,
+        frame_sender: Sender<Arc<RawFrame>>,
+        status_sender: Sender<PlayerEvent>,
+        command_receiver: Receiver<PlayerCommand>,
+    ) -> VideoFilePlaybackHandles {
+        VideoFilePlaybackHandles {
+            frame_sender,
+            status_sender,
+            command_receiver,
+            position_us: Arc::clone(&self.position_us),
+            is_paused_shared: Arc::clone(&self.is_paused),
+            is_eof_shared: Arc::clone(&self.is_eof),
+        }
+    }
+    fn into_handle(
+        self,
+        cmd_tx: Sender<PlayerCommand>,
+        rgba_rx: Receiver<egui::ColorImage>,
+        event_rx: Receiver<PlayerEvent>,
+        threads: ScrubPipelineThreads,
+    ) -> ScrubPlayerHandle {
+        ScrubPlayerHandle {
+            command_sender: cmd_tx,
+            rgba_rx,
+            event_rx,
+            position_us: self.position_us,
+            is_paused_shared: self.is_paused,
+            is_eof_shared: self.is_eof,
+            stop_requested: self.stop_requested,
+            player_thread: threads.player,
+            converter_thread: threads.converter,
+        }
+    }
+}
+
+struct ScrubPipelineThreads {
+    player: Option<JoinHandle<()>>,
+    converter: Option<JoinHandle<()>>,
+}
+
+struct ScrubChannels {
+    raw_frame_tx: Sender<Arc<RawFrame>>,
+    raw_frame_rx: Receiver<Arc<RawFrame>>,
+    rgba_tx: Sender<egui::ColorImage>,
+    rgba_rx: Receiver<egui::ColorImage>,
+    event_tx: Sender<PlayerEvent>,
+    event_rx: Receiver<PlayerEvent>,
+    cmd_tx: Sender<PlayerCommand>,
+    cmd_rx: Receiver<PlayerCommand>,
+}
+
+impl ScrubChannels {
+    fn new() -> Self {
+        let (raw_frame_tx, raw_frame_rx) = crossbeam_channel::bounded::<Arc<RawFrame>>(16);
+        let (rgba_tx, rgba_rx) = crossbeam_channel::bounded::<egui::ColorImage>(2);
+        let (event_tx, event_rx) = crossbeam_channel::unbounded::<PlayerEvent>();
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<PlayerCommand>();
+        Self {
+            raw_frame_tx,
+            raw_frame_rx,
+            rgba_tx,
+            rgba_rx,
+            event_tx,
+            event_rx,
+            cmd_tx,
+            cmd_rx,
+        }
+    }
+}
+
+fn spawn_scrub_pipeline(
+    preview_path: std::path::PathBuf,
+    playback: ScrubPlaybackConfig,
+    ctx: &egui::Context,
+) -> ScrubPlayerHandle {
+    let ch = ScrubChannels::new();
+    let atomics = ScrubSharedAtomics::new();
+    let request_repaint = make_root_repaint_callback(ctx);
+
+    let converter = spawn_rgba_converter_thread(RgbaConverterArgs {
+        raw_frame_rx: ch.raw_frame_rx,
+        rgba_tx: ch.rgba_tx,
+        rgba_rx_evict: ch.rgba_rx.clone(),
+        stop_requested: Arc::clone(&atomics.stop_requested),
+        scaler_filter: Arc::clone(&playback.scaler_filter),
+        request_repaint: Arc::clone(&request_repaint),
+    });
+    let handles = atomics.playback_handles(ch.raw_frame_tx, ch.event_tx, ch.cmd_rx);
+    let video_config = build_scrub_video_config(
+        preview_path,
+        playback,
+        Arc::clone(&atomics.stop_requested),
+        Arc::clone(&request_repaint),
+    );
+    let threads = ScrubPipelineThreads {
+        player: spawn_scrub_player_thread(handles, video_config, request_repaint),
+        converter,
+    };
+    atomics.into_handle(ch.cmd_tx, ch.rgba_rx, ch.event_rx, threads)
+}
+
+fn make_root_repaint_callback(ctx: &egui::Context) -> Arc<dyn Fn() + Send + Sync> {
+    let repaint_ctx = ctx.clone();
+    Arc::new(move || {
+        // Wake the root viewport so `AppState::update` runs `draw_replay_scrub_window`
+        // and repaints the immediate scrub viewport. Never call `request_repaint_of`
+        // with an unscaled `ViewportId::from_hash_of("replay_scrub_window")` here:
+        // `egui::Context::request_repaint_of` inserts a default `ViewportState` entry
+        // with `parent = ROOT` into `ctx.viewports`, which survives the immediate
+        // viewport's `end_frame` pass and causes `eframe` to spawn and immediately drop
+        // a phantom OS window (and Wayland clipboard device) on every decoded frame.
+        repaint_ctx.request_repaint_of(egui::ViewportId::ROOT);
+    })
+}
+
+fn build_scrub_video_config(
+    file_path: std::path::PathBuf,
+    playback: ScrubPlaybackConfig,
+    stop_requested: Arc<AtomicBool>,
+    request_repaint: Arc<dyn Fn() + Send + Sync>,
+) -> VideoFileConfig {
+    // Use an isolated, disabled AudioTap so the scrub player's audio plays only to the
+    // local speakers and never leaks into the background replay buffer or Twitch broadcast.
+    VideoFileConfig {
+        file_path,
+        scaler_filter: playback.scaler_filter,
+        color_range: playback.color_range,
+        stop_requested,
+        request_repaint,
+        peak_amplitude: Arc::new(AtomicU64::new(0)),
+        audio_latency_ms: Arc::new(AtomicU64::new(0)),
+        replay_audio: Arc::new(crate::replay::AudioTap::default()),
+        master_volume: playback.master_volume.clamp(0.0, 1.0),
+    }
+}
+
+fn spawn_rgba_converter_thread(args: RgbaConverterArgs) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("replay-scrub-rgba".into())
+        .spawn(move || run_rgba_converter_loop(args))
+        .ok()
+}
+
+fn run_rgba_converter_loop(args: RgbaConverterArgs) {
+    let mut converter = ScrubFrameConverter::default();
+    while let Ok(mut frame) = args.raw_frame_rx.recv() {
+        if args.stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+        // Coalesce burst decode/seek backlog so only the freshest frame is scaled.
+        while let Ok(newer) = args.raw_frame_rx.try_recv() {
+            frame = newer;
+        }
+        if args.stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+        let filter = ScalerFilter::from_u8(args.scaler_filter.load(Ordering::Relaxed));
+        if let Some(color_image) = raw_frame_to_color_image(&frame, &mut converter, filter) {
+            publish_converted_frame(&args, color_image);
+        }
+    }
+}
+
+fn publish_converted_frame(args: &RgbaConverterArgs, color_image: egui::ColorImage) {
+    if args.rgba_tx.is_full() {
+        let _ = args.rgba_rx_evict.try_recv();
+    }
+    if args.rgba_tx.try_send(color_image).is_ok() {
+        (args.request_repaint)();
+    }
+}
+
+fn spawn_scrub_player_thread(
+    handles: VideoFilePlaybackHandles,
+    config: VideoFileConfig,
+    notify_event: Arc<dyn Fn() + Send + Sync>,
+) -> Option<JoinHandle<()>> {
+    let event_tx = handles.status_sender.clone();
+    thread::Builder::new()
+        .name("replay-scrub-player".into())
+        .spawn(move || {
+            let result = crate::video::player::video_file_thread_main(handles, config);
+            let event = match result {
+                Ok(()) => PlayerEvent::Stopped,
+                Err(e) => PlayerEvent::Failed(format!("{e:#}")),
+            };
+            let _ = event_tx.send(event);
+            notify_event();
+        })
+        .ok()
+}
+
 pub fn format_time_tenths(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "00:00.0".to_string();
@@ -377,7 +570,7 @@ pub fn format_time_tenths(seconds: f64) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScrubScalerKey {
-    src_format: ffmpeg_next::format::Pixel,
+    src_format: Pixel,
     src_w: u32,
     src_h: u32,
     dst_w: u32,
@@ -390,7 +583,7 @@ struct ScrubScalerKey {
 /// across frames and writes directly into pooled `RawFrame` byte buffers.
 #[derive(Default)]
 pub struct ScrubFrameConverter {
-    scaler: Option<ffmpeg_next::software::scaling::context::Context>,
+    scaler: Option<ScalingContext>,
     key: Option<ScrubScalerKey>,
     scratch_src: Vec<u8>,
     #[cfg(test)]
@@ -398,78 +591,148 @@ pub struct ScrubFrameConverter {
 }
 
 #[inline]
-fn preview_scaled_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
-    if src_w > MAX_PREVIEW_WIDTH || src_h > MAX_PREVIEW_HEIGHT {
-        let scale =
-            (MAX_PREVIEW_WIDTH as f32 / src_w as f32).min(MAX_PREVIEW_HEIGHT as f32 / src_h as f32);
-        let w = ((src_w as f32 * scale).round() as u32).max(2) & !1;
-        let h = ((src_h as f32 * scale).round() as u32).max(2) & !1;
-        (w, h)
+fn preview_scaled_dimensions(src: FrameDimensions) -> FrameDimensions {
+    if src.width > MAX_PREVIEW_WIDTH || src.height > MAX_PREVIEW_HEIGHT {
+        let scale = (MAX_PREVIEW_WIDTH as f32 / src.width as f32)
+            .min(MAX_PREVIEW_HEIGHT as f32 / src.height as f32);
+        let width = ((src.width as f32 * scale).round() as u32).max(2) & !1;
+        let height = ((src.height as f32 * scale).round() as u32).max(2) & !1;
+        FrameDimensions { width, height }
     } else {
-        (src_w, src_h)
+        src
     }
 }
 
-/// Computes tight `(plane_offsets, plane_strides, total_bytes)` for supported `RawFrame` formats.
-fn raw_frame_plane_layout(
-    format: ffmpeg_next::format::Pixel,
-    width: u32,
-    height: u32,
-) -> Option<([usize; 3], [libc::c_int; 4], usize)> {
-    use ffmpeg_next::format::Pixel;
+fn packed_plane_layout(dims: FrameDimensions, bytes_per_pixel: usize) -> Option<RawPlaneLayout> {
+    let row0 = (dims.width as usize).checked_mul(bytes_per_pixel)?;
+    let total_bytes = row0.checked_mul(dims.height as usize)?;
+    Some(RawPlaneLayout {
+        offsets: [0, 0, 0],
+        strides: [row0 as libc::c_int, 0, 0, 0],
+        total_bytes,
+    })
+}
 
-    let w = width as usize;
-    let h = height as usize;
+fn nv12_plane_layout(dims: FrameDimensions) -> Option<RawPlaneLayout> {
+    let (w, h) = (dims.width as usize, dims.height as usize);
+    let y_bytes = w.checked_mul(h)?;
+    let uv_row = w.div_ceil(2).checked_mul(2)?;
+    let uv_bytes = uv_row.checked_mul(h.div_ceil(2))?;
+    let total_bytes = y_bytes.checked_add(uv_bytes)?;
+    Some(RawPlaneLayout {
+        offsets: [0, y_bytes, 0],
+        strides: [w as libc::c_int, uv_row as libc::c_int, 0, 0],
+        total_bytes,
+    })
+}
+
+fn planar_yuv_layout(dims: FrameDimensions, vertical_subsampling: bool) -> Option<RawPlaneLayout> {
+    let (w, h) = (dims.width as usize, dims.height as usize);
+    let y_bytes = w.checked_mul(h)?;
+    let cw = w.div_ceil(2);
+    let ch = if vertical_subsampling {
+        h.div_ceil(2)
+    } else {
+        h
+    };
+    let c_bytes = cw.checked_mul(ch)?;
+    let u_end = y_bytes.checked_add(c_bytes)?;
+    let total_bytes = u_end.checked_add(c_bytes)?;
+    Some(RawPlaneLayout {
+        offsets: [0, y_bytes, u_end],
+        strides: [w as libc::c_int, cw as libc::c_int, cw as libc::c_int, 0],
+        total_bytes,
+    })
+}
+
+/// Computes tight plane offsets, strides, and total byte size for supported `RawFrame` formats.
+fn raw_frame_plane_layout(format: Pixel, dims: FrameDimensions) -> Option<RawPlaneLayout> {
     match format {
-        Pixel::RGBA => {
-            let row0 = w.checked_mul(4)?;
-            let total = row0.checked_mul(h)?;
-            Some(([0, 0, 0], [row0 as libc::c_int, 0, 0, 0], total))
-        }
-        Pixel::YUYV422 => {
-            let row0 = w.checked_mul(2)?;
-            let total = row0.checked_mul(h)?;
-            Some(([0, 0, 0], [row0 as libc::c_int, 0, 0, 0], total))
-        }
-        Pixel::NV12 => {
-            let y_bytes = w.checked_mul(h)?;
-            let cw = w.div_ceil(2);
-            let ch = h.div_ceil(2);
-            let uv_row = cw.checked_mul(2)?;
-            let uv_bytes = uv_row.checked_mul(ch)?;
-            let total = y_bytes.checked_add(uv_bytes)?;
-            Some((
-                [0, y_bytes, 0],
-                [w as libc::c_int, uv_row as libc::c_int, 0, 0],
-                total,
-            ))
-        }
-        Pixel::YUV420P | Pixel::YUVJ420P => {
-            let y_bytes = w.checked_mul(h)?;
-            let cw = w.div_ceil(2);
-            let ch = h.div_ceil(2);
-            let c_bytes = cw.checked_mul(ch)?;
-            let u_end = y_bytes.checked_add(c_bytes)?;
-            let total = u_end.checked_add(c_bytes)?;
-            Some((
-                [0, y_bytes, u_end],
-                [w as libc::c_int, cw as libc::c_int, cw as libc::c_int, 0],
-                total,
-            ))
-        }
-        Pixel::YUV422P | Pixel::YUVJ422P => {
-            let y_bytes = w.checked_mul(h)?;
-            let cw = w.div_ceil(2);
-            let c_bytes = cw.checked_mul(h)?;
-            let u_end = y_bytes.checked_add(c_bytes)?;
-            let total = u_end.checked_add(c_bytes)?;
-            Some((
-                [0, y_bytes, u_end],
-                [w as libc::c_int, cw as libc::c_int, cw as libc::c_int, 0],
-                total,
-            ))
-        }
+        Pixel::RGBA => packed_plane_layout(dims, 4),
+        Pixel::YUYV422 => packed_plane_layout(dims, 2),
+        Pixel::NV12 => nv12_plane_layout(dims),
+        Pixel::YUV420P | Pixel::YUVJ420P => planar_yuv_layout(dims, true),
+        Pixel::YUV422P | Pixel::YUVJ422P => planar_yuv_layout(dims, false),
         _ => None,
+    }
+}
+
+fn copy_passthrough_rgba(frame: &RawFrame, dst: FrameDimensions) -> Option<RawFrame> {
+    let needed = (dst.width as usize)
+        .checked_mul(dst.height as usize)?
+        .checked_mul(4)?;
+    if frame.data.len() < needed {
+        return None;
+    }
+    let mut out = checkout_frame_buffer(needed);
+    out.copy_from_slice(&frame.data[..needed]);
+    Some(RawFrame {
+        captured_at: frame.captured_at,
+        rate: frame.rate,
+        width: dst.width,
+        height: dst.height,
+        data: out,
+        format: Pixel::RGBA,
+        color_range: ColorRange::Full,
+    })
+}
+
+fn normalize_sws_source(format: Pixel, color_range: ColorRange) -> (Pixel, ColorRange) {
+    match format {
+        Pixel::YUVJ420P => (Pixel::YUV420P, ColorRange::Full),
+        Pixel::YUVJ422P => (Pixel::YUV422P, ColorRange::Full),
+        other => (other, color_range),
+    }
+}
+
+fn build_src_plane_ptrs(base_src_ptr: *const u8, layout: &RawPlaneLayout) -> [*const u8; 4] {
+    let mut src_ptrs = [std::ptr::null::<u8>(); 4];
+    for (idx, &stride) in layout.strides[..3].iter().enumerate() {
+        if stride > 0 {
+            src_ptrs[idx] = unsafe { base_src_ptr.add(layout.offsets[idx]) };
+        }
+    }
+    src_ptrs
+}
+
+fn build_scaler_key(frame: &RawFrame, dst: FrameDimensions, flags: ScalingFlags) -> ScrubScalerKey {
+    let (src_format, color_range) = normalize_sws_source(frame.format, frame.color_range);
+    ScrubScalerKey {
+        src_format,
+        src_w: frame.width,
+        src_h: frame.height,
+        dst_w: dst.width,
+        dst_h: dst.height,
+        color_range,
+        flags_bits: flags.bits(),
+    }
+}
+
+fn configure_sws_colorspace(scaler: &mut ScalingContext, key: ScrubScalerKey) {
+    if key.src_format == Pixel::RGBA {
+        return;
+    }
+    let cs = if key.src_w >= 1280 || key.src_h >= 720 {
+        ffmpeg_next::sys::SWS_CS_ITU709
+    } else {
+        ffmpeg_next::sys::SWS_CS_ITU601
+    };
+    let src_range = match key.color_range {
+        ColorRange::Full => 1,
+        ColorRange::Limited => 0,
+    };
+    unsafe {
+        let coeff = ffmpeg_next::sys::sws_getCoefficients(cs);
+        let _ = ffmpeg_next::sys::sws_setColorspaceDetails(
+            scaler.as_mut_ptr(),
+            coeff,
+            src_range,
+            coeff,
+            1,
+            0,
+            1 << 16,
+            1 << 16,
+        );
     }
 }
 
@@ -479,143 +742,70 @@ impl ScrubFrameConverter {
         self.reinit_count
     }
 
-    /// Converts `frame` into a pooled `Pixel::RGBA` `RawFrame` (scaled to at most `1280x720`),
-    /// reusing the cached `swscale::Context` whenever format, dimensions, range, and filter match.
-    pub fn convert_to_rgba_frame(
+    fn ensure_scaler(&mut self, key: ScrubScalerKey, flags: ScalingFlags) -> Option<()> {
+        if self.key == Some(key) && self.scaler.is_some() {
+            return Some(());
+        }
+        let mut new_scaler = ScalingContext::get(
+            key.src_format,
+            key.src_w,
+            key.src_h,
+            Pixel::RGBA,
+            key.dst_w,
+            key.dst_h,
+            flags,
+        )
+        .ok()?;
+        configure_sws_colorspace(&mut new_scaler, key);
+        self.scaler = Some(new_scaler);
+        self.key = Some(key);
+        #[cfg(test)]
+        {
+            self.reinit_count += 1;
+        }
+        Some(())
+    }
+
+    fn prepare_padded_src_ptr(
         &mut self,
         frame: &RawFrame,
-        scaler_filter: ScalerFilter,
-    ) -> Option<RawFrame> {
-        use ffmpeg_next::format::Pixel;
-
-        if frame.width == 0 || frame.height == 0 {
-            return None;
-        }
-
-        let (dst_w, dst_h) = preview_scaled_dimensions(frame.width, frame.height);
-
-        if frame.format == Pixel::RGBA && frame.width == dst_w && frame.height == dst_h {
-            let needed = (dst_w as usize)
-                .checked_mul(dst_h as usize)?
-                .checked_mul(4)?;
-            if frame.data.len() < needed {
-                return None;
-            }
-            let mut out = checkout_frame_buffer(needed);
-            out.copy_from_slice(&frame.data[..needed]);
-            return Some(RawFrame {
-                captured_at: frame.captured_at,
-                rate: frame.rate,
-                width: dst_w,
-                height: dst_h,
-                data: out,
-                format: Pixel::RGBA,
-                color_range: ColorRange::Full,
-            });
-        }
-
-        let (offsets, src_strides, total_src_bytes) =
-            raw_frame_plane_layout(frame.format, frame.width, frame.height)?;
-        if frame.data.len() < total_src_bytes {
-            return None;
-        }
-
-        let (sws_src_format, effective_color_range) = match frame.format {
-            Pixel::YUVJ420P => (Pixel::YUV420P, ColorRange::Full),
-            Pixel::YUVJ422P => (Pixel::YUV422P, ColorRange::Full),
-            other => (other, frame.color_range),
-        };
-        let flags = scaler_filter.into_ffmpeg_flag();
-        let desired_key = ScrubScalerKey {
-            src_format: sws_src_format,
-            src_w: frame.width,
-            src_h: frame.height,
-            dst_w,
-            dst_h,
-            color_range: effective_color_range,
-            flags_bits: flags.bits(),
-        };
-
-        if self.key != Some(desired_key) || self.scaler.is_none() {
-            let mut new_scaler = ffmpeg_next::software::scaling::context::Context::get(
-                sws_src_format,
-                frame.width,
-                frame.height,
-                Pixel::RGBA,
-                dst_w,
-                dst_h,
-                flags,
-            )
-            .ok()?;
-
-            if sws_src_format != Pixel::RGBA {
-                unsafe {
-                    let cs = if frame.width >= 1280 || frame.height >= 720 {
-                        ffmpeg_next::sys::SWS_CS_ITU709
-                    } else {
-                        ffmpeg_next::sys::SWS_CS_ITU601
-                    };
-                    let coeff = ffmpeg_next::sys::sws_getCoefficients(cs);
-                    let src_range = match effective_color_range {
-                        ColorRange::Full => 1,
-                        ColorRange::Limited => 0,
-                    };
-                    let _ = ffmpeg_next::sys::sws_setColorspaceDetails(
-                        new_scaler.as_mut_ptr(),
-                        coeff,
-                        src_range,
-                        coeff,
-                        1,
-                        0,
-                        1 << 16,
-                        1 << 16,
-                    );
-                }
-            }
-
-            self.scaler = Some(new_scaler);
-            self.key = Some(desired_key);
-            #[cfg(test)]
-            {
-                self.reinit_count += 1;
-            }
-        }
-
+        total_src_bytes: usize,
+    ) -> Option<*const u8> {
         let min_padded_src = total_src_bytes.checked_add(SWS_SIMD_PADDING_BYTES)?;
-        let base_src_ptr = if frame.data.capacity() >= min_padded_src {
-            frame.data.as_ptr()
-        } else {
-            if self.scratch_src.len() < min_padded_src {
-                self.scratch_src.resize(min_padded_src, 0);
-            }
-            self.scratch_src[..total_src_bytes].copy_from_slice(&frame.data[..total_src_bytes]);
-            self.scratch_src.as_ptr()
-        };
-
-        let mut src_ptrs = [std::ptr::null::<u8>(); 4];
-        for i in 0..3 {
-            if src_strides[i] > 0 {
-                src_ptrs[i] = unsafe { base_src_ptr.add(offsets[i]) };
-            }
+        if frame.data.capacity() >= min_padded_src {
+            return Some(frame.data.as_ptr());
         }
+        if self.scratch_src.len() < min_padded_src {
+            self.scratch_src.resize(min_padded_src, 0);
+        }
+        self.scratch_src[..total_src_bytes].copy_from_slice(&frame.data[..total_src_bytes]);
+        Some(self.scratch_src.as_ptr())
+    }
 
-        let dst_row_bytes = (dst_w as usize).checked_mul(4)?;
-        let dst_bytes = dst_row_bytes.checked_mul(dst_h as usize)?;
+    fn scale_to_rgba_buffer(
+        &mut self,
+        frame: &RawFrame,
+        layout: &RawPlaneLayout,
+        dst: FrameDimensions,
+    ) -> Option<Vec<u8>> {
+        let base_src_ptr = self.prepare_padded_src_ptr(frame, layout.total_bytes)?;
+        let src_ptrs = build_src_plane_ptrs(base_src_ptr, layout);
+        let dst_row_bytes = (dst.width as usize).checked_mul(4)?;
+        let dst_bytes = dst_row_bytes.checked_mul(dst.height as usize)?;
         let mut rgba = checkout_frame_buffer(dst_bytes.checked_add(SWS_SIMD_PADDING_BYTES)?);
-        let dst_ptrs: [*mut u8; 4] = [
+        let dst_ptrs = [
             rgba.as_mut_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         ];
-        let dst_strides: [libc::c_int; 4] = [dst_row_bytes as libc::c_int, 0, 0, 0];
-
+        let dst_strides = [dst_row_bytes as libc::c_int, 0, 0, 0];
         let scaler = self.scaler.as_mut()?;
         let scaled_rows = unsafe {
             ffmpeg_next::sys::sws_scale(
                 scaler.as_mut_ptr(),
                 src_ptrs.as_ptr(),
-                src_strides.as_ptr(),
+                layout.strides.as_ptr(),
                 0,
                 frame.height as libc::c_int,
                 dst_ptrs.as_ptr(),
@@ -626,12 +816,41 @@ impl ScrubFrameConverter {
             return None;
         }
         rgba.truncate(dst_bytes);
+        Some(rgba)
+    }
+
+    /// Converts `frame` into a pooled `Pixel::RGBA` `RawFrame` (scaled to at most `1280x720`),
+    /// reusing the cached `swscale::Context` whenever format, dimensions, range, and filter match.
+    pub fn convert_to_rgba_frame(
+        &mut self,
+        frame: &RawFrame,
+        scaler_filter: ScalerFilter,
+    ) -> Option<RawFrame> {
+        if frame.width == 0 || frame.height == 0 {
+            return None;
+        }
+        let src = FrameDimensions {
+            width: frame.width,
+            height: frame.height,
+        };
+        let dst = preview_scaled_dimensions(src);
+        if frame.format == Pixel::RGBA && src == dst {
+            return copy_passthrough_rgba(frame, dst);
+        }
+        let layout = raw_frame_plane_layout(frame.format, src)?;
+        if frame.data.len() < layout.total_bytes {
+            return None;
+        }
+        let flags = scaler_filter.into_ffmpeg_flag();
+        let key = build_scaler_key(frame, dst, flags);
+        self.ensure_scaler(key, flags)?;
+        let rgba = self.scale_to_rgba_buffer(frame, &layout, dst)?;
 
         Some(RawFrame {
             captured_at: frame.captured_at,
             rate: frame.rate,
-            width: dst_w,
-            height: dst_h,
+            width: dst.width,
+            height: dst.height,
             data: rgba,
             format: Pixel::RGBA,
             color_range: ColorRange::Full,
@@ -645,12 +864,9 @@ impl ScrubFrameConverter {
         frame: &RawFrame,
         scaler_filter: ScalerFilter,
     ) -> Option<egui::ColorImage> {
-        use ffmpeg_next::format::Pixel;
-
         if frame.width == 0 || frame.height == 0 {
             return None;
         }
-
         if frame.format == Pixel::RGBA
             && frame.width <= MAX_PREVIEW_WIDTH
             && frame.height <= MAX_PREVIEW_HEIGHT
@@ -683,164 +899,201 @@ pub(crate) fn raw_frame_to_color_image(
     converter.convert_to_color_image(frame, scaler_filter)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScrubAction {
-    None,
-    Cancel,
-    Save,
-}
-
 pub fn draw_replay_scrub_window(state: &mut AppState, ctx: &egui::Context) -> bool {
     if state.steam_deck.is_some() {
-        state.replay.scrub_open_requested = false;
-        if state.replay_scrub.is_open() || state.replay_scrub.loading {
-            state.replay_scrub.close();
-            state.sync_local_audio_volume();
-        }
+        close_for_steam_deck(state);
         return false;
     }
-
-    let mut repaint = false;
-
-    if state.replay.scrub_open_requested {
-        state.replay.scrub_open_requested = false;
-        if !state.replay_scrub.is_open() && !state.replay_scrub.loading {
-            if state.replay.request_scrub_preview() {
-                state.replay_scrub.open_pending();
-                repaint = true;
-            }
-        }
-    }
-
-    if let Some(snapshot_res) = state.replay.take_scrub_snapshot() {
-        match snapshot_res {
-            Ok(snapshot) if snapshot.duration_secs >= crate::replay::MIN_SCRUB_DURATION_SECS => {
-                if state.replay_scrub.loading || state.replay_scrub.is_open() {
-                    state.replay_scrub.start_with_snapshot(
-                        snapshot,
-                        state.hardware.master_volume,
-                        state.scaler_filter.clone(),
-                        state.color_range.clone(),
-                        ctx,
-                    );
-                    state.sync_local_audio_volume();
-                    repaint = true;
-                }
-            }
-            _ => {
-                // Fewer than 5 seconds or snapshot unavailable: silently ignore without opening view or notifying user
-                state.replay_scrub.close();
-                state.sync_local_audio_volume();
-            }
-        }
-    }
-
+    let mut repaint = process_scrub_open_and_snapshot(state, ctx);
     if state.replay_scrub.loading && !state.replay_scrub.is_open() {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
         return repaint;
     }
-
     if !state.replay_scrub.is_open() || !state.ui.scale.settled_once {
         return repaint;
     }
 
-    // Poll pre-converted RGBA scrub frames and player events
-    let mut latest_image = None;
-    let mut failed_error = None;
-    let mut hit_eof = false;
-    let mut raw_pos_secs = state.replay_scrub.current_position_secs;
-    if let Some(ref mut player) = state.replay_scrub.player {
-        while let Ok(image) = player.rgba_rx.try_recv() {
-            latest_image = Some(image);
-        }
-        while let Ok(event) = player.event_rx.try_recv() {
-            match event {
-                PlayerEvent::Started {
-                    width,
-                    height,
-                    duration_secs,
-                    ..
-                } => {
-                    if width > 0 && height > 0 {
-                        state.replay_scrub.video_size = (width, height);
-                    }
-                    if duration_secs > 0.0 {
-                        state.replay_scrub.duration_secs = duration_secs;
-                    }
-                    repaint = true;
-                }
-                PlayerEvent::Eof => {
-                    hit_eof = true;
-                    repaint = true;
-                }
-                PlayerEvent::Failed(err) => {
-                    failed_error = Some(err);
-                }
-                PlayerEvent::Stopped => {}
-            }
-        }
-        raw_pos_secs = (player.position_us.load(Ordering::Relaxed) as f64 / 1_000_000.0)
-            .clamp(0.0, state.replay_scrub.duration_secs.max(0.0));
-        state.replay_scrub.is_paused = player.is_paused_shared.load(Ordering::Relaxed);
-        state.replay_scrub.is_eof = player.is_eof_shared.load(Ordering::Relaxed);
-    }
-
-    let (eff_start, eff_end) = state.replay_scrub.effective_markers();
-    if hit_eof && !state.replay_scrub.is_seeking {
-        state.replay_scrub.loop_to_start();
-        repaint = true;
-    } else if !state.replay_scrub.is_seeking {
-        let waiting_for_loop_seek = state
-            .replay_scrub
-            .pending_loop_seek_until
-            .is_some_and(|until| std::time::Instant::now() < until);
-        if waiting_for_loop_seek {
-            if raw_pos_secs < eff_end - 0.05 {
-                state.replay_scrub.pending_loop_seek_until = None;
-                state.replay_scrub.current_position_secs = raw_pos_secs;
-            }
-        } else {
-            state.replay_scrub.pending_loop_seek_until = None;
-            if !state.replay_scrub.is_paused {
-                state.replay_scrub.current_position_secs = raw_pos_secs;
-                if eff_end > eff_start + 0.05 && state.replay_scrub.current_position_secs >= eff_end
-                {
-                    state.replay_scrub.loop_to_start();
-                    repaint = true;
-                }
-            }
-        }
-    }
-
-    if let Some(err) = failed_error {
+    let polled = poll_scrub_player(&mut state.replay_scrub);
+    repaint |= polled.repaint;
+    repaint |= sync_scrub_playhead(
+        &mut state.replay_scrub,
+        PlayheadSample {
+            raw_pos_secs: polled.raw_pos_secs,
+            hit_eof: polled.hit_eof,
+        },
+    );
+    if let Some(err) = polled.failed_error {
         state.replay_scrub.close();
         state.sync_local_audio_volume();
         state.error(format!("Replay scrub preview error: {err}"));
         return true;
     }
-
-    if let Some(color_image) = latest_image {
-        match &mut state.replay_scrub.texture {
-            Some(tex) => tex.set(color_image, egui::TextureOptions::LINEAR),
-            None => {
-                state.replay_scrub.texture = Some(ctx.load_texture(
-                    "replay_scrub_preview",
-                    color_image,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-        }
+    if let Some(image) = polled.latest_image {
+        upload_scrub_texture(&mut state.replay_scrub, ctx, image);
         repaint = true;
     }
+    let action = show_scrub_viewport(state, ctx);
+    repaint |= apply_scrub_action(state, action);
+    request_active_scrub_repaint(&state.replay_scrub, ctx);
+    repaint
+}
 
+fn close_for_steam_deck(state: &mut AppState) {
+    state.replay.scrub_open_requested = false;
+    if state.replay_scrub.is_open() || state.replay_scrub.loading {
+        state.replay_scrub.close();
+        state.sync_local_audio_volume();
+    }
+}
+
+fn process_scrub_open_and_snapshot(state: &mut AppState, ctx: &egui::Context) -> bool {
+    let mut repaint = false;
+    if state.replay.scrub_open_requested {
+        state.replay.scrub_open_requested = false;
+        if !state.replay_scrub.is_open()
+            && !state.replay_scrub.loading
+            && state.replay.request_scrub_preview()
+        {
+            state.replay_scrub.open_pending();
+            repaint = true;
+        }
+    }
+    let Some(snapshot_res) = state.replay.take_scrub_snapshot() else {
+        return repaint;
+    };
+    match snapshot_res {
+        Ok(snapshot) if snapshot.duration_secs >= crate::replay::MIN_SCRUB_DURATION_SECS => {
+            if state.replay_scrub.loading || state.replay_scrub.is_open() {
+                let playback = ScrubPlaybackConfig {
+                    master_volume: state.hardware.master_volume,
+                    scaler_filter: state.scaler_filter.clone(),
+                    color_range: state.color_range.clone(),
+                };
+                state
+                    .replay_scrub
+                    .start_with_snapshot(snapshot, playback, ctx);
+                state.sync_local_audio_volume();
+                repaint = true;
+            }
+        }
+        _ => {
+            // Fewer than 5 seconds or snapshot unavailable: silently ignore without opening view or notifying user
+            state.replay_scrub.close();
+            state.sync_local_audio_volume();
+        }
+    }
+    repaint
+}
+
+fn poll_scrub_player(scrub: &mut ReplayScrubState) -> ScrubPollResult {
+    let mut result = ScrubPollResult {
+        raw_pos_secs: scrub.current_position_secs,
+        ..Default::default()
+    };
+    let Some(player) = scrub.player.as_ref() else {
+        return result;
+    };
+    while let Ok(image) = player.rgba_rx.try_recv() {
+        result.latest_image = Some(image);
+    }
+    let events: Vec<PlayerEvent> = std::iter::from_fn(|| player.event_rx.try_recv().ok()).collect();
+    let pos_us = player.position_us.load(Ordering::Relaxed);
+    let paused = player.is_paused_shared.load(Ordering::Relaxed);
+    let eof = player.is_eof_shared.load(Ordering::Relaxed);
+
+    events
+        .into_iter()
+        .for_each(|event| handle_player_event(scrub, event, &mut result));
+    result.raw_pos_secs = (pos_us as f64 / 1_000_000.0).clamp(0.0, scrub.duration_secs.max(0.0));
+    scrub.is_paused = paused;
+    scrub.is_eof = eof;
+    result
+}
+
+fn handle_player_event(
+    scrub: &mut ReplayScrubState,
+    event: PlayerEvent,
+    result: &mut ScrubPollResult,
+) {
+    match event {
+        PlayerEvent::Started {
+            width,
+            height,
+            duration_secs,
+            ..
+        } => {
+            if width > 0 && height > 0 {
+                scrub.video_size = (width, height);
+            }
+            if duration_secs > 0.0 {
+                scrub.duration_secs = duration_secs;
+            }
+            result.repaint = true;
+        }
+        PlayerEvent::Eof => {
+            result.hit_eof = true;
+            result.repaint = true;
+        }
+        PlayerEvent::Failed(err) => result.failed_error = Some(err),
+        PlayerEvent::Stopped => {}
+    }
+}
+
+fn sync_scrub_playhead(scrub: &mut ReplayScrubState, sample: PlayheadSample) -> bool {
+    if scrub.is_seeking {
+        return false;
+    }
+    if sample.hit_eof {
+        scrub.loop_to_start();
+        return true;
+    }
+    let (eff_start, eff_end) = scrub.effective_markers();
+    let waiting_for_loop_seek = scrub
+        .pending_loop_seek_until
+        .is_some_and(|until| std::time::Instant::now() < until);
+    if waiting_for_loop_seek {
+        if sample.raw_pos_secs < eff_end - 0.05 {
+            scrub.pending_loop_seek_until = None;
+            scrub.current_position_secs = sample.raw_pos_secs;
+        }
+        return false;
+    }
+    scrub.pending_loop_seek_until = None;
+    if scrub.is_paused {
+        return false;
+    }
+    scrub.current_position_secs = sample.raw_pos_secs;
+    if eff_end > eff_start + 0.05 && scrub.current_position_secs >= eff_end {
+        scrub.loop_to_start();
+        return true;
+    }
+    false
+}
+
+fn upload_scrub_texture(
+    scrub: &mut ReplayScrubState,
+    ctx: &egui::Context,
+    color_image: egui::ColorImage,
+) {
+    match &mut scrub.texture {
+        Some(tex) => tex.set(color_image, egui::TextureOptions::LINEAR),
+        None => {
+            scrub.texture = Some(ctx.load_texture(
+                "replay_scrub_preview",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+}
+
+fn show_scrub_viewport(state: &mut AppState, ctx: &egui::Context) -> ScrubAction {
     let size = crate::ui::scaling::fit_window(
         SCRUB_WINDOW_SIZE,
         crate::ui::scaling::monitor_size(ctx, &state.ui.scale),
     )
     .size;
-
     let mut action = ScrubAction::None;
-
     ctx.show_viewport_immediate(
         crate::ui::scaling::viewport_id("replay_scrub_window", ctx, size),
         egui::ViewportBuilder::default()
@@ -855,61 +1108,76 @@ pub fn draw_replay_scrub_window(state: &mut AppState, ctx: &egui::Context) -> bo
             }
         },
     );
+    action
+}
 
+fn apply_scrub_action(state: &mut AppState, action: ScrubAction) -> bool {
     match action {
-        ScrubAction::None => {}
+        ScrubAction::None => false,
         ScrubAction::Cancel => {
             state.replay_scrub.close();
             state.sync_local_audio_volume();
-            repaint = true;
+            true
         }
         ScrubAction::Save => {
-            let (start_secs, end_secs) = state.replay_scrub.effective_markers();
-            let snapshot_opt = state.replay_scrub.snapshot.take();
-            state.replay_scrub.close();
-            state.sync_local_audio_volume();
-            if let Some(snapshot) = snapshot_opt {
-                if let Err(e) = state.replay.save_trimmed(snapshot, start_secs, end_secs) {
-                    state.error(format!("Replay save failed: {e}"));
-                }
-            }
-            repaint = true;
+            save_scrub_clip(state);
+            true
         }
     }
+}
 
-    if state.replay_scrub.is_open()
-        && (state.replay_scrub.loading
-            || !state.replay_scrub.is_paused
-            || state.replay_scrub.is_seeking)
-    {
+fn save_scrub_clip(state: &mut AppState) {
+    let (start_secs, end_secs) = state.replay_scrub.effective_markers();
+    let snapshot_opt = state.replay_scrub.snapshot.take();
+    state.replay_scrub.close();
+    state.sync_local_audio_volume();
+    let Some(snapshot) = snapshot_opt else {
+        return;
+    };
+    if let Err(e) = state.replay.save_trimmed(snapshot, start_secs, end_secs) {
+        state.error(format!("Replay save failed: {e}"));
+    }
+}
+
+fn request_active_scrub_repaint(scrub: &ReplayScrubState, ctx: &egui::Context) {
+    if scrub.is_open() && (scrub.loading || !scrub.is_paused || scrub.is_seeking) {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
-
-    repaint
 }
 
 fn draw_scrub_viewport_contents(scrub: &mut ReplayScrubState, ctx: &egui::Context) -> ScrubAction {
-    let mut action = ScrubAction::None;
-
-    // Keyboard shortcuts within the scrub player window
-    if !ctx.wants_keyboard_input() {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            return ScrubAction::Cancel;
-        }
-        if !scrub.loading {
-            if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::P)) {
-                scrub.toggle_pause();
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                scrub.seek_to(scrub.current_position_secs - SKIP_STEP_SECS);
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                scrub.seek_to(scrub.current_position_secs + SKIP_STEP_SECS);
-            }
-        }
+    if handle_scrub_shortcuts(scrub, ctx) == ScrubAction::Cancel {
+        return ScrubAction::Cancel;
     }
+    draw_scrub_header_panel(scrub, ctx);
+    let action = draw_scrub_controls_panel(scrub, ctx);
+    draw_scrub_video_panel(scrub, ctx);
+    action
+}
 
-    // --- Top Header Panel ---
+fn handle_scrub_shortcuts(scrub: &mut ReplayScrubState, ctx: &egui::Context) -> ScrubAction {
+    if ctx.wants_keyboard_input() {
+        return ScrubAction::None;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return ScrubAction::Cancel;
+    }
+    if scrub.loading {
+        return ScrubAction::None;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::P)) {
+        scrub.toggle_pause();
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+        scrub.seek_to(scrub.current_position_secs - SKIP_STEP_SECS);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+        scrub.seek_to(scrub.current_position_secs + SKIP_STEP_SECS);
+    }
+    ScrubAction::None
+}
+
+fn draw_scrub_header_panel(scrub: &ReplayScrubState, ctx: &egui::Context) {
     egui::TopBottomPanel::top("replay_scrub_header")
         .frame(
             egui::Frame::none()
@@ -942,8 +1210,10 @@ fn draw_scrub_viewport_contents(scrub: &mut ReplayScrubState, ctx: &egui::Contex
                 }
             });
         });
+}
 
-    // --- Bottom Controls Panel ---
+fn draw_scrub_controls_panel(scrub: &mut ReplayScrubState, ctx: &egui::Context) -> ScrubAction {
+    let mut action = ScrubAction::None;
     egui::TopBottomPanel::bottom("replay_scrub_controls")
         .frame(
             egui::Frame::none()
@@ -953,218 +1223,218 @@ fn draw_scrub_viewport_contents(scrub: &mut ReplayScrubState, ctx: &egui::Contex
         )
         .show(ctx, |ui| {
             ui.set_enabled(!scrub.loading);
-
-            let duration = scrub.duration_secs.max(0.1);
             let (eff_start, eff_end) = scrub.effective_markers();
-            let clip_duration = (eff_end - eff_start).max(0.0);
-
-            // 1. Single Scrub Bar with Markers & Playhead
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format_time_tenths(scrub.current_position_secs))
-                        .monospace()
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-
-                let avail_bar_w = (ui.available_width() - 68.0).max(120.0);
-                draw_timeline_marker_bar(ui, scrub, avail_bar_w, duration, eff_start, eff_end);
-
-                ui.label(
-                    RichText::new(format_time_tenths(duration))
-                        .monospace()
-                        .size(12.0)
-                        .color(Color32::from_rgb(165, 165, 175)),
-                );
-            });
-
+            let range = TimelineRange {
+                duration: scrub.duration_secs.max(0.1),
+                eff_start,
+                eff_end,
+            };
+            draw_scrub_timeline_row(ui, scrub, range);
             ui.add_space(6.0);
-
-            // 2. Marker Readout Row
-            ui.horizontal(|ui| {
-                let start_label = match scrub.start_marker_secs {
-                    Some(s) => format!("Start: {}", format_time_tenths(s)),
-                    None => "Start: 00:00.0".to_string(),
-                };
-                let end_label = match scrub.end_marker_secs {
-                    Some(e) => format!("End: {}", format_time_tenths(e)),
-                    None => format!("End: {}", format_time_tenths(duration)),
-                };
-                ui.label(
-                    RichText::new(start_label)
-                        .monospace()
-                        .size(11.0)
-                        .color(if scrub.start_marker_secs.is_some() {
-                            Color32::from_rgb(90, 230, 145)
-                        } else {
-                            Color32::from_rgb(145, 145, 155)
-                        }),
-                );
-                ui.label(
-                    RichText::new("·")
-                        .monospace()
-                        .size(11.0)
-                        .color(Color32::from_rgb(100, 100, 110)),
-                );
-                ui.label(
-                    RichText::new(end_label)
-                        .monospace()
-                        .size(11.0)
-                        .color(if scrub.end_marker_secs.is_some() {
-                            Color32::from_rgb(255, 185, 80)
-                        } else {
-                            Color32::from_rgb(145, 145, 155)
-                        }),
-                );
-                ui.label(
-                    RichText::new("·")
-                        .monospace()
-                        .size(11.0)
-                        .color(Color32::from_rgb(100, 100, 110)),
-                );
-                ui.label(
-                    RichText::new(format!("Selected Clip: {:.1}s", clip_duration))
-                        .monospace()
-                        .size(11.0)
-                        .strong()
-                        .color(Color32::from_rgb(130, 195, 255)),
-                );
-            });
-
+            draw_marker_readout_row(ui, scrub, range);
             ui.add_space(8.0);
-
-            // 3. Play/Pause, Start/End Marker, and Cancel/Save Buttons Row
-            ui.horizontal(|ui| {
-                // Play / Pause
-                let play_label = if scrub.is_paused || scrub.is_eof {
-                    "▶ Play"
-                } else {
-                    "⏸ Pause"
-                };
-                let play_btn = egui::Button::new(
-                    RichText::new(play_label)
-                        .monospace()
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(38, 78, 122))
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(80, 140, 205)))
-                .rounding(egui::Rounding::ZERO);
-                if ui
-                    .add_sized([86.0, 28.0], play_btn)
-                    .on_hover_text("Play or pause preview (Space / P)")
-                    .clicked()
-                {
-                    scrub.toggle_pause();
-                }
-
-                ui.add_space(12.0);
-
-                // Start Marker
-                let start_btn = egui::Button::new(
-                    RichText::new("Start Marker")
-                        .monospace()
-                        .size(11.5)
-                        .strong()
-                        .color(Color32::from_rgb(175, 250, 200)),
-                )
-                .fill(Color32::from_rgb(24, 66, 40))
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(65, 165, 100)))
-                .rounding(egui::Rounding::ZERO);
-                if ui
-                    .add_sized([116.0, 28.0], start_btn)
-                    .on_hover_text("Set the clip Start marker at the current cursor position")
-                    .clicked()
-                {
-                    scrub.place_start_here();
-                }
-
-                // End Marker
-                let end_btn = egui::Button::new(
-                    RichText::new("End Marker")
-                        .monospace()
-                        .size(11.5)
-                        .strong()
-                        .color(Color32::from_rgb(255, 220, 160)),
-                )
-                .fill(Color32::from_rgb(78, 52, 20))
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(185, 125, 45)))
-                .rounding(egui::Rounding::ZERO);
-                if ui
-                    .add_sized([116.0, 28.0], end_btn)
-                    .on_hover_text("Set the clip End marker at the current cursor position")
-                    .clicked()
-                {
-                    scrub.place_end_here();
-                }
-
-                if scrub.start_marker_secs.is_some() || scrub.end_marker_secs.is_some() {
-                    let reset_btn = egui::Button::new(
-                        RichText::new("Reset")
-                            .monospace()
-                            .size(11.0)
-                            .color(Color32::from_rgb(200, 200, 205)),
-                    )
-                    .fill(Color32::from_rgb(44, 44, 48))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(76, 76, 84)))
-                    .rounding(egui::Rounding::ZERO);
-                    if ui
-                        .add_sized([58.0, 28.0], reset_btn)
-                        .on_hover_text("Clear Start and End markers (select entire replay buffer)")
-                        .clicked()
-                    {
-                        scrub.clear_markers();
-                    }
-                }
-
-                // Right-aligned Cancel and Save buttons
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let save_btn = egui::Button::new(
-                        RichText::new("💾 Save")
-                            .monospace()
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::from_rgb(220, 255, 225)),
-                    )
-                    .fill(Color32::from_rgb(28, 92, 46))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(65, 180, 95)))
-                    .rounding(egui::Rounding::ZERO);
-                    if ui
-                        .add_sized([100.0, 28.0], save_btn)
-                        .on_hover_text(
-                            "Cut the replay buffer from Start to End marker and save to the Michadame replay folder",
-                        )
-                        .clicked()
-                    {
-                        action = ScrubAction::Save;
-                    }
-
-                    ui.add_space(6.0);
-
-                    let cancel_btn = egui::Button::new(
-                        RichText::new("Cancel")
-                            .monospace()
-                            .size(12.0)
-                            .strong()
-                            .color(Color32::from_rgb(255, 205, 205)),
-                    )
-                    .fill(Color32::from_rgb(82, 26, 26))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(145, 55, 55)))
-                    .rounding(egui::Rounding::ZERO);
-                    if ui
-                        .add_sized([88.0, 28.0], cancel_btn)
-                        .on_hover_text("Discard snapshot, close scrub player, and return to application (Esc)")
-                        .clicked()
-                    {
-                        action = ScrubAction::Cancel;
-                    }
-                });
-            });
+            action = draw_scrub_buttons_row(ui, scrub);
         });
+    action
+}
 
-    // --- Central Video Preview Panel ---
+fn draw_scrub_timeline_row(ui: &mut egui::Ui, scrub: &mut ReplayScrubState, range: TimelineRange) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format_time_tenths(scrub.current_position_secs))
+                .monospace()
+                .size(12.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
+        let spec = TimelineBarSpec {
+            bar_width: (ui.available_width() - 68.0).max(120.0),
+            range,
+        };
+        draw_timeline_marker_bar(ui, scrub, spec);
+        ui.label(
+            RichText::new(format_time_tenths(range.duration))
+                .monospace()
+                .size(12.0)
+                .color(Color32::from_rgb(165, 165, 175)),
+        );
+    });
+}
+
+fn mono_11(text: impl Into<String>, color: Color32) -> RichText {
+    RichText::new(text.into())
+        .monospace()
+        .size(11.0)
+        .color(color)
+}
+
+fn draw_marker_readout_row(ui: &mut egui::Ui, scrub: &ReplayScrubState, range: TimelineRange) {
+    let start_label = scrub.start_marker_secs.map_or_else(
+        || "Start: 00:00.0".to_string(),
+        |s| format!("Start: {}", format_time_tenths(s)),
+    );
+    let end_label = scrub.end_marker_secs.map_or_else(
+        || format!("End: {}", format_time_tenths(range.duration)),
+        |e| format!("End: {}", format_time_tenths(e)),
+    );
+    let muted = Color32::from_rgb(145, 145, 155);
+    let start_col = if scrub.start_marker_secs.is_some() {
+        Color32::from_rgb(90, 230, 145)
+    } else {
+        muted
+    };
+    let end_col = if scrub.end_marker_secs.is_some() {
+        Color32::from_rgb(255, 185, 80)
+    } else {
+        muted
+    };
+    let clip_duration = (range.eff_end - range.eff_start).max(0.0);
+    let dot_col = Color32::from_rgb(100, 100, 110);
+
+    ui.horizontal(|ui| {
+        ui.label(mono_11(start_label, start_col));
+        ui.label(mono_11("·", dot_col));
+        ui.label(mono_11(end_label, end_col));
+        ui.label(mono_11("·", dot_col));
+        ui.label(
+            mono_11(
+                format!("Selected Clip: {:.1}s", clip_duration),
+                Color32::from_rgb(130, 195, 255),
+            )
+            .strong(),
+        );
+    });
+}
+
+fn add_styled_scrub_button(ui: &mut egui::Ui, spec: ScrubButtonSpec) -> bool {
+    let mut text = RichText::new(spec.label)
+        .monospace()
+        .size(spec.font_size)
+        .color(spec.text_color);
+    if spec.strong {
+        text = text.strong();
+    }
+    let btn = egui::Button::new(text)
+        .fill(spec.fill)
+        .stroke(egui::Stroke::new(1.0_f32, spec.border))
+        .rounding(egui::Rounding::ZERO);
+    ui.add_sized(spec.size, btn)
+        .on_hover_text(spec.tooltip)
+        .clicked()
+}
+
+const START_MARKER_BTN: ScrubButtonSpec = ScrubButtonSpec {
+    label: "Start Marker",
+    tooltip: "Set the clip Start marker at the current cursor position",
+    size: [116.0, 28.0],
+    font_size: 11.5,
+    strong: true,
+    text_color: Color32::from_rgb(175, 250, 200),
+    fill: Color32::from_rgb(24, 66, 40),
+    border: Color32::from_rgb(65, 165, 100),
+};
+
+const END_MARKER_BTN: ScrubButtonSpec = ScrubButtonSpec {
+    label: "End Marker",
+    tooltip: "Set the clip End marker at the current cursor position",
+    size: [116.0, 28.0],
+    font_size: 11.5,
+    strong: true,
+    text_color: Color32::from_rgb(255, 220, 160),
+    fill: Color32::from_rgb(78, 52, 20),
+    border: Color32::from_rgb(185, 125, 45),
+};
+
+const RESET_MARKERS_BTN: ScrubButtonSpec = ScrubButtonSpec {
+    label: "Reset",
+    tooltip: "Clear Start and End markers (select entire replay buffer)",
+    size: [58.0, 28.0],
+    font_size: 11.0,
+    strong: false,
+    text_color: Color32::from_rgb(200, 200, 205),
+    fill: Color32::from_rgb(44, 44, 48),
+    border: Color32::from_rgb(76, 76, 84),
+};
+
+const SAVE_CLIP_BTN: ScrubButtonSpec = ScrubButtonSpec {
+    label: "💾 Save",
+    tooltip:
+        "Cut the replay buffer from Start to End marker and save to the Michadame replay folder",
+    size: [100.0, 28.0],
+    font_size: 12.5,
+    strong: true,
+    text_color: Color32::from_rgb(220, 255, 225),
+    fill: Color32::from_rgb(28, 92, 46),
+    border: Color32::from_rgb(65, 180, 95),
+};
+
+const CANCEL_CLIP_BTN: ScrubButtonSpec = ScrubButtonSpec {
+    label: "Cancel",
+    tooltip: "Discard snapshot, close scrub player, and return to application (Esc)",
+    size: [88.0, 28.0],
+    font_size: 12.0,
+    strong: true,
+    text_color: Color32::from_rgb(255, 205, 205),
+    fill: Color32::from_rgb(82, 26, 26),
+    border: Color32::from_rgb(145, 55, 55),
+};
+
+fn draw_scrub_buttons_row(ui: &mut egui::Ui, scrub: &mut ReplayScrubState) -> ScrubAction {
+    let mut action = ScrubAction::None;
+    ui.horizontal(|ui| {
+        let play_spec = ScrubButtonSpec {
+            label: if scrub.is_paused || scrub.is_eof {
+                "▶ Play"
+            } else {
+                "⏸ Pause"
+            },
+            tooltip: "Play or pause preview (Space / P)",
+            size: [86.0, 28.0],
+            font_size: 12.0,
+            strong: true,
+            text_color: Color32::WHITE,
+            fill: Color32::from_rgb(38, 78, 122),
+            border: Color32::from_rgb(80, 140, 205),
+        };
+        if add_styled_scrub_button(ui, play_spec) {
+            scrub.toggle_pause();
+        }
+        ui.add_space(12.0);
+        draw_marker_action_buttons(ui, scrub);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            action = draw_save_cancel_buttons(ui);
+        });
+    });
+    action
+}
+
+fn draw_marker_action_buttons(ui: &mut egui::Ui, scrub: &mut ReplayScrubState) {
+    if add_styled_scrub_button(ui, START_MARKER_BTN) {
+        scrub.place_start_here();
+    }
+    if add_styled_scrub_button(ui, END_MARKER_BTN) {
+        scrub.place_end_here();
+    }
+    if (scrub.start_marker_secs.is_some() || scrub.end_marker_secs.is_some())
+        && add_styled_scrub_button(ui, RESET_MARKERS_BTN)
+    {
+        scrub.clear_markers();
+    }
+}
+
+fn draw_save_cancel_buttons(ui: &mut egui::Ui) -> ScrubAction {
+    let mut action = ScrubAction::None;
+    if add_styled_scrub_button(ui, SAVE_CLIP_BTN) {
+        action = ScrubAction::Save;
+    }
+    ui.add_space(6.0);
+    if add_styled_scrub_button(ui, CANCEL_CLIP_BTN) {
+        action = ScrubAction::Cancel;
+    }
+    action
+}
+
+fn draw_scrub_video_panel(scrub: &mut ReplayScrubState, ctx: &egui::Context) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::none()
@@ -1172,78 +1442,90 @@ fn draw_scrub_viewport_contents(scrub: &mut ReplayScrubState, ctx: &egui::Contex
                 .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
         )
         .show(ctx, |ui| {
-            let avail = ui.available_size();
             if scrub.loading {
-                ui.centered_and_justified(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("Preparing replay buffer snapshot preview…")
-                                .monospace()
-                                .size(13.0)
-                                .color(Color32::from_rgb(190, 190, 200)),
-                        );
-                    });
-                });
-                return;
-            }
-
-            let (vw, vh) = (
-                scrub.video_size.0.max(1) as f32,
-                scrub.video_size.1.max(1) as f32,
-            );
-            let scale = (avail.x / vw).min(avail.y / vh).max(0.01);
-            let draw_size = egui::vec2(vw * scale, vh * scale);
-            let (outer_rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click());
-            if resp.clicked() {
-                scrub.toggle_pause();
-            }
-
-            let video_rect = egui::Rect::from_center_size(outer_rect.center(), draw_size);
-            let painter = ui.painter();
-            painter.rect_filled(video_rect, 0.0, Color32::BLACK);
-
-            if let Some(ref tex) = scrub.texture {
-                painter.image(
-                    tex.id(),
-                    video_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                draw_scrub_loading_overlay(ui);
             } else {
-                painter.text(
-                    video_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Loading video frame…",
-                    egui::FontId::monospace(12.0),
-                    Color32::from_rgb(140, 140, 150),
-                );
+                draw_scrub_video_frame(ui, scrub);
             }
+        });
+}
 
-            painter.rect_stroke(
-                video_rect,
-                0.0,
-                egui::Stroke::new(1.0_f32, Color32::from_rgb(55, 55, 62)),
+fn draw_scrub_loading_overlay(ui: &mut egui::Ui) {
+    ui.centered_and_justified(|ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new("Preparing replay buffer snapshot preview…")
+                    .monospace()
+                    .size(13.0)
+                    .color(Color32::from_rgb(190, 190, 200)),
             );
         });
+    });
+}
 
-    action
+fn draw_scrub_video_frame(ui: &mut egui::Ui, scrub: &mut ReplayScrubState) {
+    let avail = ui.available_size();
+    let (vw, vh) = (
+        scrub.video_size.0.max(1) as f32,
+        scrub.video_size.1.max(1) as f32,
+    );
+    let scale = (avail.x / vw).min(avail.y / vh).max(0.01);
+    let draw_size = egui::vec2(vw * scale, vh * scale);
+    let (outer_rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click());
+    if resp.clicked() {
+        scrub.toggle_pause();
+    }
+
+    let video_rect = egui::Rect::from_center_size(outer_rect.center(), draw_size);
+    let painter = ui.painter();
+    painter.rect_filled(video_rect, 0.0, Color32::BLACK);
+    if let Some(ref tex) = scrub.texture {
+        painter.image(
+            tex.id(),
+            video_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            video_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Loading video frame…",
+            egui::FontId::monospace(12.0),
+            Color32::from_rgb(140, 140, 150),
+        );
+    }
+    painter.rect_stroke(
+        video_rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(55, 55, 62)),
+    );
 }
 
 fn draw_timeline_marker_bar(
     ui: &mut egui::Ui,
     scrub: &mut ReplayScrubState,
-    bar_width: f32,
-    duration: f64,
-    eff_start: f64,
-    eff_end: f64,
+    spec: TimelineBarSpec,
 ) {
-    let bar_height = 22.0;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(bar_width, bar_height),
+        egui::vec2(spec.bar_width, 22.0),
         egui::Sense::click_and_drag(),
     );
+    let area = TimelineDragArea {
+        rect,
+        duration: spec.range.duration,
+    };
+    handle_timeline_drag_input(ui, scrub, area, &response);
+    paint_timeline_bar(ui.painter(), scrub, rect, spec.range);
+}
 
+fn handle_timeline_drag_input(
+    ui: &egui::Ui,
+    scrub: &mut ReplayScrubState,
+    area: TimelineDragArea,
+    response: &egui::Response,
+) {
     if response.drag_started() {
         scrub.is_seeking = true;
         scrub.was_playing_before_scrub = !scrub.is_paused && !scrub.is_eof;
@@ -1251,28 +1533,62 @@ fn draw_timeline_marker_bar(
             let _ = player.command_sender.send(PlayerCommand::Pause);
         }
     }
-    if (response.clicked() || response.dragged()) && rect.width() > 1.0 {
+    if (response.clicked() || response.dragged()) && area.rect.width() > 1.0 {
         if let Some(pos) = response.interact_pointer_pos() {
-            let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
-            scrub.seek_to(frac * duration);
+            let frac = ((pos.x - area.rect.left()) / area.rect.width()).clamp(0.0, 1.0) as f64;
+            scrub.seek_to(frac * area.duration);
             ui.ctx().request_repaint();
         }
     }
     if response.drag_stopped() {
         scrub.is_seeking = false;
-        if scrub.was_playing_before_scrub {
-            let (_, eff_end) = scrub.effective_markers();
-            if scrub.current_position_secs >= eff_end - 0.02 {
-                scrub.loop_to_start();
-            } else if let Some(ref player) = scrub.player {
-                player.is_paused_shared.store(false, Ordering::Relaxed);
-                let _ = player.command_sender.send(PlayerCommand::Play);
-            }
-        }
+        resume_after_timeline_drag(scrub);
         ui.ctx().request_repaint();
     }
+}
 
-    let painter = ui.painter();
+fn resume_after_timeline_drag(scrub: &mut ReplayScrubState) {
+    if !scrub.was_playing_before_scrub {
+        return;
+    }
+    let (_, eff_end) = scrub.effective_markers();
+    if scrub.current_position_secs >= eff_end - 0.02 {
+        scrub.loop_to_start();
+    } else if let Some(ref player) = scrub.player {
+        player.is_paused_shared.store(false, Ordering::Relaxed);
+        let _ = player.command_sender.send(PlayerCommand::Play);
+    }
+}
+
+fn timeline_x_for_sec(rect: egui::Rect, sec: f64, range: TimelineRange) -> f32 {
+    let frac = (sec / range.duration).clamp(0.0, 1.0) as f32;
+    rect.left() + frac * rect.width()
+}
+
+fn paint_timeline_bar(
+    painter: &egui::Painter,
+    scrub: &ReplayScrubState,
+    rect: egui::Rect,
+    range: TimelineRange,
+) {
+    let start_x = timeline_x_for_sec(rect, range.eff_start, range);
+    let end_x = timeline_x_for_sec(rect, range.eff_end, range);
+    paint_timeline_track(painter, rect, start_x..=end_x);
+    paint_timeline_markers(painter, scrub, rect, start_x..=end_x);
+
+    let cur_x = timeline_x_for_sec(rect, scrub.current_position_secs, range);
+    painter.vline(
+        cur_x,
+        rect.top()..=rect.bottom(),
+        egui::Stroke::new(2.0_f32, Color32::WHITE),
+    );
+}
+
+fn paint_timeline_track(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    selection_x: std::ops::RangeInclusive<f32>,
+) {
     let track_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left(), rect.top() + 6.0),
         egui::pos2(rect.right(), rect.bottom() - 2.0),
@@ -1283,15 +1599,7 @@ fn draw_timeline_marker_bar(
         2.0,
         egui::Stroke::new(1.0_f32, Color32::from_rgb(60, 60, 68)),
     );
-
-    let x_for_sec = |sec: f64| -> f32 {
-        let frac = (sec / duration).clamp(0.0, 1.0) as f32;
-        rect.left() + frac * rect.width()
-    };
-
-    // Highlighted selection range between Start and End markers
-    let start_x = x_for_sec(eff_start);
-    let end_x = x_for_sec(eff_end);
+    let (start_x, end_x) = (*selection_x.start(), *selection_x.end());
     if end_x > start_x {
         let sel_rect = egui::Rect::from_min_max(
             egui::pos2(start_x, track_rect.top()),
@@ -1303,56 +1611,67 @@ fn draw_timeline_marker_bar(
             Color32::from_rgba_unmultiplied(45, 135, 200, 110),
         );
     }
+}
 
-    // Start Marker Flag & Vertical Line
+fn paint_timeline_markers(
+    painter: &egui::Painter,
+    scrub: &ReplayScrubState,
+    rect: egui::Rect,
+    selection_x: std::ops::RangeInclusive<f32>,
+) {
     let start_color = if scrub.start_marker_secs.is_some() {
         Color32::from_rgb(75, 235, 135)
     } else {
         Color32::from_rgb(80, 130, 100)
     };
-    painter.vline(
-        start_x,
-        rect.top()..=rect.bottom(),
-        egui::Stroke::new(2.0_f32, start_color),
-    );
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            egui::pos2(start_x, rect.top()),
-            egui::pos2((start_x + 8.0).min(rect.right()), rect.top()),
-            egui::pos2(start_x, rect.top() + 8.0),
-        ],
-        start_color,
-        egui::Stroke::NONE,
-    ));
-
-    // End Marker Flag & Vertical Line
     let end_color = if scrub.end_marker_secs.is_some() {
         Color32::from_rgb(255, 175, 65)
     } else {
         Color32::from_rgb(145, 115, 75)
     };
-    painter.vline(
-        end_x,
-        rect.top()..=rect.bottom(),
-        egui::Stroke::new(2.0_f32, end_color),
+    paint_marker_flag(
+        painter,
+        rect,
+        MarkerFlagSpec {
+            x: *selection_x.start(),
+            color: start_color,
+            side: MarkerSide::Start,
+        },
     );
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            egui::pos2(end_x, rect.top()),
-            egui::pos2(end_x, rect.top() + 8.0),
-            egui::pos2((end_x - 8.0).max(rect.left()), rect.top()),
+    paint_marker_flag(
+        painter,
+        rect,
+        MarkerFlagSpec {
+            x: *selection_x.end(),
+            color: end_color,
+            side: MarkerSide::End,
+        },
+    );
+}
+
+fn paint_marker_flag(painter: &egui::Painter, rect: egui::Rect, flag: MarkerFlagSpec) {
+    painter.vline(
+        flag.x,
+        rect.top()..=rect.bottom(),
+        egui::Stroke::new(2.0_f32, flag.color),
+    );
+    let tri = match flag.side {
+        MarkerSide::Start => vec![
+            egui::pos2(flag.x, rect.top()),
+            egui::pos2((flag.x + 8.0).min(rect.right()), rect.top()),
+            egui::pos2(flag.x, rect.top() + 8.0),
         ],
-        end_color,
+        MarkerSide::End => vec![
+            egui::pos2(flag.x, rect.top()),
+            egui::pos2(flag.x, rect.top() + 8.0),
+            egui::pos2((flag.x - 8.0).max(rect.left()), rect.top()),
+        ],
+    };
+    painter.add(egui::Shape::convex_polygon(
+        tri,
+        flag.color,
         egui::Stroke::NONE,
     ));
-
-    // Current Playhead Cursor Line
-    let cur_x = x_for_sec(scrub.current_position_secs);
-    painter.vline(
-        cur_x,
-        rect.top()..=rect.bottom(),
-        egui::Stroke::new(2.0_f32, Color32::WHITE),
-    );
 }
 
 #[cfg(test)]
@@ -1476,17 +1795,22 @@ mod tests {
 
         state.replay_scrub.start_with_snapshot(
             snapshot,
-            0.0,
-            Arc::new(AtomicU8::new(0)),
-            Arc::new(AtomicU8::new(0)),
+            ScrubPlaybackConfig {
+                master_volume: 0.0,
+                scaler_filter: Arc::new(AtomicU8::new(0)),
+                color_range: Arc::new(AtomicU8::new(0)),
+            },
             &ctx,
         );
 
         // Wait briefly for the player thread to emit its event and invoke `request_repaint`.
-        if let Some(ref mut player) = state.replay_scrub.player {
-            if let Some(handle) = player.player_thread.take() {
-                let _ = handle.join();
-            }
+        if let Some(handle) = state
+            .replay_scrub
+            .player
+            .as_mut()
+            .and_then(|p| p.player_thread.take())
+        {
+            let _ = handle.join();
         }
 
         let mut root_input = egui::RawInput::default();
@@ -1520,10 +1844,8 @@ mod tests {
 
     #[test]
     fn scrub_frame_converter_caches_swscale_context_and_supports_yuv_and_nv12() {
-        use ffmpeg_next::format::Pixel;
-
         let mut converter = ScrubFrameConverter::default();
-        let rate = crate::replay::config::Rate::new(60, 1);
+        let rate = crate::replay::config::Rate::from_fps(60);
 
         // 1. Repeated 640x360 YUV420P frames reuse the exact same swscale::Context (reinit_count == 1)
         let w = 640u32;

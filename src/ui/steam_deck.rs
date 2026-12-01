@@ -2,13 +2,13 @@
 use crate::app::AppState;
 use crate::devices::filter_type::CrtFilter;
 use crate::steam_deck::{self, Settings, Source, Tab};
+use crate::ui::file_picker::{FilePicker, FilePickerConfig, FilePickerMode};
 use crate::{config, ui};
 use eframe::egui;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-pub fn draw(state: &mut AppState, ctx: &egui::Context) -> bool {
-    let was_running = state.ui.video_window_open;
-    steam_deck::shortcuts(state, ctx);
+fn poll_deck_pickers(state: &mut AppState) {
     let selected_pitch = state
         .steam_deck
         .as_ref()
@@ -33,33 +33,33 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) -> bool {
             state.error(error.to_string());
         }
     }
-    let tab = state.steam_deck.as_ref().unwrap().tab;
-    let launching = state.ui.video_window_open
-        && state.gamescope_hook.is_some()
-        && state.latest_frame.is_none();
-    state.ui.control_window_open = tab == Tab::Settings;
-    if tab != Tab::Game {
-        state.dict.popup = None;
-        state.steam_deck.as_mut().unwrap().pinned_dictionary = false;
-        if let Some(renderer) = &state.crt_renderer {
-            renderer.lock().unwrap().popup_primitives.clear();
-        }
-        state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
-        ctx.set_cursor_icon(egui::CursorIcon::Default);
+}
+
+fn clear_game_overlay_state(state: &mut AppState, ctx: &egui::Context) {
+    state.dict.popup = None;
+    state.steam_deck.as_mut().unwrap().pinned_dictionary = false;
+    if let Some(renderer) = &state.crt_renderer {
+        renderer.lock().unwrap().popup_primitives.clear();
     }
-    if (tab != Tab::Game || launching) && state.ui.video_window_open {
-        // Render/capture the live game first, then cover it with the active tab.
-        // This keeps replay and OCR capture running without creating another window.
-        let rect = ctx.available_rect();
-        let mut background = egui::Ui::new(
-            ctx.clone(),
-            egui::LayerId::background(),
-            egui::Id::new("deck_background_game"),
-            rect,
-            rect,
-        );
-        ui::draw_video_player(state, &mut background, ctx);
-    }
+    state.ui.set_cursor_grab(ctx, egui::CursorGrab::None);
+    ctx.set_cursor_icon(egui::CursorIcon::Default);
+}
+
+fn render_background_game(state: &mut AppState, ctx: &egui::Context) {
+    // Render/capture the live game first, then cover it with the active tab.
+    // This keeps replay and OCR capture running without creating another window.
+    let rect = ctx.available_rect();
+    let mut background = egui::Ui::new(
+        ctx.clone(),
+        egui::LayerId::background(),
+        egui::Id::new("deck_background_game"),
+        rect,
+        rect,
+    );
+    ui::draw_video_player(state, &mut background, ctx);
+}
+
+fn draw_active_tab(state: &mut AppState, ctx: &egui::Context, tab: Tab, launching: bool) {
     match tab {
         Tab::Bank => ui::bank::draw_contents(state, ctx),
         Tab::Game if !state.ui.video_window_open || launching => {
@@ -83,9 +83,9 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) -> bool {
             });
         }
     }
-    if !was_running && state.ui.video_window_open {
-        state.steam_deck.as_mut().unwrap().tab = Tab::Game;
-    }
+}
+
+fn update_file_picker_and_tag(state: &mut AppState, ctx: &egui::Context) {
     if let Some(picker) = state.steam_deck.as_mut().unwrap().file_picker.as_mut() {
         if picker.show(ctx) {
             state.steam_deck.as_mut().unwrap().file_picker = None;
@@ -97,23 +97,33 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) -> bool {
     if state.bank.current_tag != state.bank.saved_current_tag && !ctx.wants_keyboard_input() {
         ui::bank::commit_tag_setting(state);
     }
+}
+
+pub fn draw(state: &mut AppState, ctx: &egui::Context) -> bool {
+    let was_running = state.ui.video_window_open;
+    steam_deck::shortcuts(state, ctx);
+    poll_deck_pickers(state);
+
+    let tab = state.steam_deck.as_ref().unwrap().tab;
+    let launching = state.ui.video_window_open
+        && state.gamescope_hook.is_some()
+        && state.latest_frame.is_none();
+    state.ui.control_window_open = tab == Tab::Settings;
+    if tab != Tab::Game {
+        clear_game_overlay_state(state, ctx);
+    }
+    if (tab != Tab::Game || launching) && state.ui.video_window_open {
+        render_background_game(state, ctx);
+    }
+    draw_active_tab(state, ctx, tab, launching);
+    if !was_running && state.ui.video_window_open {
+        state.steam_deck.as_mut().unwrap().tab = Tab::Game;
+    }
+    update_file_picker_and_tag(state, ctx);
     false
 }
 
-fn launcher(state: &mut AppState, ui: &mut egui::Ui) {
-    if state.ui.video_window_open && state.gamescope_hook.is_some() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spinner();
-            if ui.button("Back to launcher").clicked() {
-                state.stop_stream(ui.ctx());
-            }
-        });
-        return;
-    }
-    ui.heading("Michadame · Steam Deck");
-    ui.label(
-        "Choose a game. Use L4 / R4 to move through Word bank, Main game and each settings tab.",
-    );
+fn draw_source_selector(state: &mut AppState, ui: &mut egui::Ui) -> Source {
     let mut source = state.steam_deck.as_ref().unwrap().source;
     ui.horizontal_wrapped(|ui| {
         for (value, label) in [
@@ -125,15 +135,10 @@ fn launcher(state: &mut AppState, ui: &mut egui::Ui) {
         }
     });
     steam_deck::change_source(state, source);
-    if source != Source::Steam {
-        state.retro_pc_system = if source == Source::Pc88 {
-            crate::pc88::RetroPcSystem::Pc88
-        } else {
-            crate::pc88::RetroPcSystem::Pc98
-        };
-        ui::pc98::draw_pc98_tab(ui, state);
-        return;
-    }
+    source
+}
+
+fn draw_steam_game_picker(state: &mut AppState, ui: &mut egui::Ui) {
     let selected = state
         .steam_games
         .iter()
@@ -161,6 +166,9 @@ fn launcher(state: &mut AppState, ui: &mut egui::Ui) {
     if state.steam_games.is_empty() {
         ui.label("No installed Steam games found. Mount your Steam library and refresh.");
     }
+}
+
+fn draw_steam_launch_actions(state: &mut AppState, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
@@ -177,6 +185,85 @@ fn launcher(state: &mut AppState, ui: &mut egui::Ui) {
     });
 }
 
+fn launcher(state: &mut AppState, ui: &mut egui::Ui) {
+    if state.ui.video_window_open && state.gamescope_hook.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            if ui.button("Back to launcher").clicked() {
+                state.stop_stream(ui.ctx());
+            }
+        });
+        return;
+    }
+    ui.heading("Michadame · Steam Deck");
+    ui.label(
+        "Choose a game. Use L4 / R4 to move through Word bank, Main game and each settings tab.",
+    );
+    let source = draw_source_selector(state, ui);
+    if source != Source::Steam {
+        state.retro_pc_system = if source == Source::Pc88 {
+            crate::pc88::RetroPcSystem::Pc88
+        } else {
+            crate::pc88::RetroPcSystem::Pc98
+        };
+        ui::pc98::draw_pc98_tab(ui, state);
+        return;
+    }
+    draw_steam_game_picker(state, ui);
+    draw_steam_launch_actions(state, ui);
+}
+
+fn draw_audio_settings(state: &mut AppState, ui: &mut egui::Ui) -> bool {
+    let mut changed = ui
+        .add(egui::Slider::new(&mut state.hardware.master_volume, 0.0..=1.0).text("Game volume"))
+        .changed();
+    if changed {
+        state.set_master_volume(state.hardware.master_volume);
+    }
+    changed |= crate::replay::ui::draw_audio_filter_contents(&mut state.replay, ui);
+    changed
+}
+
+fn draw_controls_help(ui: &mut egui::Ui) {
+    ui.heading("Rear buttons (Steam Input)");
+    for line in [
+        "L4   Ctrl+Shift+Left — previous tab",
+        "R4   Ctrl+Shift+Right — next tab",
+        "L5   Ctrl+Alt+Space — hook / unhook cursor",
+        "R5   H — open / close whiteboard",
+    ] {
+        ui.label(line);
+    }
+    ui.label("Keep the regular controls mapped to the game. Use the touchscreen for Michadame and tap an OCR word to open its dictionary popup.");
+    ui.label("Configure the four rear bindings in the Steam Input layouts used by Michadame and the launched game.");
+}
+
+fn draw_settings_tab_contents(state: &mut AppState, ui: &mut egui::Ui, selected: Settings) -> bool {
+    let mut changed = false;
+    match selected {
+        Settings::Primary => primary(state, ui),
+        Settings::Setup => setup(state, ui),
+        Settings::Shaders => changed |= ui::filters::draw_shaders_tab(ui, state),
+        Settings::Geometry => changed |= ui::filters::draw_geometry_bezel_tab(ui, state),
+        Settings::Effects => changed |= ui::filters::draw_special_fx_tab(ui, state),
+        Settings::Replay => {
+            changed |= crate::replay::ui::draw_replay_buffer_group(
+                &mut state.replay,
+                ui,
+                crate::replay::ui::ReplayGroupOptions {
+                    streaming: state.ui.video_window_open,
+                    steam_deck: true,
+                },
+            );
+        }
+        Settings::Audio => changed |= draw_audio_settings(state, ui),
+        Settings::Ocr => ui::controls::draw_ocr_dict_tab(ui, state, &mut changed),
+        Settings::RetroPc => changed |= ui::pc98::draw_pc98_tab(ui, state),
+        Settings::Controls => draw_controls_help(ui),
+    }
+    changed
+}
+
 fn settings(state: &mut AppState, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         let deck = state.steam_deck.as_mut().unwrap();
@@ -186,62 +273,14 @@ fn settings(state: &mut AppState, ui: &mut egui::Ui) {
     });
     ui.separator();
     let selected_settings = state.steam_deck.as_ref().unwrap().settings;
-    egui::ScrollArea::both().id_source(("deck_settings_scroll", selected_settings as u8)).auto_shrink([false,false]).show(ui, |ui| {
-    let mut changed = false;
-    match selected_settings {
-        Settings::Primary => primary(state, ui),
-        Settings::Setup => setup(state, ui),
-        Settings::Shaders => {
-            changed |= ui::filters::draw_shaders_tab(ui, state);
-        }
-        Settings::Geometry => {
-            changed |= ui::filters::draw_geometry_bezel_tab(ui, state);
-        }
-        Settings::Effects => {
-            changed |= ui::filters::draw_special_fx_tab(ui, state);
-        }
-        Settings::Replay => {
-            changed |= crate::replay::ui::draw_replay_buffer_group(
-                &mut state.replay,
-                ui,
-                state.ui.video_window_open,
-                true,
-            );
-        }
-        Settings::Audio => {
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut state.hardware.master_volume, 0.0..=1.0)
-                        .text("Game volume"),
-                )
-                .changed();
-            if changed {
-                state.set_master_volume(state.hardware.master_volume);
+    egui::ScrollArea::both()
+        .id_source(("deck_settings_scroll", selected_settings as u8))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if draw_settings_tab_contents(state, ui, selected_settings) {
+                config::save_config(state);
             }
-            changed |= crate::replay::ui::draw_audio_filter_contents(&mut state.replay, ui);
-        }
-        Settings::Ocr => ui::controls::draw_ocr_dict_tab(ui, state, &mut changed),
-        Settings::RetroPc => {
-            changed |= ui::pc98::draw_pc98_tab(ui, state);
-        }
-        Settings::Controls => {
-            ui.heading("Rear buttons (Steam Input)");
-            for line in [
-                "L4   Ctrl+Shift+Left — previous tab",
-                "R4   Ctrl+Shift+Right — next tab",
-                "L5   Ctrl+Alt+Space — hook / unhook cursor",
-                "R5   H — open / close whiteboard",
-            ] {
-                ui.label(line);
-            }
-            ui.label("Keep the regular controls mapped to the game. Use the touchscreen for Michadame and tap an OCR word to open its dictionary popup.");
-            ui.label("Configure the four rear bindings in the Steam Input layouts used by Michadame and the launched game.");
-        }
-    }
-    if changed {
-        config::save_config(state);
-    }
-    });
+        });
 }
 
 pub(crate) fn import_presets(state: &mut AppState, path: &std::path::Path) -> anyhow::Result<()> {
@@ -278,15 +317,7 @@ pub(crate) fn import_presets(state: &mut AppState, path: &std::path::Path) -> an
     Ok(())
 }
 
-fn setup(state: &mut AppState, ui: &mut egui::Ui) {
-    ui.heading("Mining bank");
-    ui::bank::draw_tag_setting(ui, state);
-    if ui.button("Save mining tag").clicked() {
-        ui::bank::commit_tag_setting(state);
-    }
-    ui.label("This tag is applied to newly mined words. Leave it empty to mine without a tag.");
-    ui.separator();
-    ui.heading("Presets");
+fn draw_preset_profile_selector(state: &mut AppState, ui: &mut egui::Ui) {
     ui.add_enabled_ui(!state.ui.video_window_open, |ui| {
         let mut source = state.steam_deck.as_ref().unwrap().source;
         ui.horizontal_wrapped(|ui| {
@@ -317,6 +348,27 @@ fn setup(state: &mut AppState, ui: &mut egui::Ui) {
             config::save_config(state);
         }
     }
+}
+
+fn open_preset_import_picker(state: &mut AppState) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let deck = state.steam_deck.as_mut().unwrap();
+    deck.preset_picker = Some(rx);
+    deck.file_picker = Some(FilePicker::new(
+        FilePickerConfig {
+            title: "Import presets from TOML".to_string(),
+            initial: PathBuf::new(),
+            mode: FilePickerMode::File {
+                extension: Some("toml"),
+            },
+        },
+        move |path| {
+            let _ = tx.send(path);
+        },
+    ));
+}
+
+fn draw_preset_save_and_import(state: &mut AppState, ui: &mut egui::Ui) {
     ui.add_sized(
         [ui.available_width().min(320.0), 40.0],
         egui::TextEdit::singleline(&mut state.steam_deck.as_mut().unwrap().preset_name)
@@ -339,19 +391,21 @@ fn setup(state: &mut AppState, ui: &mut egui::Ui) {
         }
     }
     if ui.button("Import presets from Michadame config…").clicked() {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let deck = state.steam_deck.as_mut().unwrap();
-        deck.preset_picker = Some(rx);
-        deck.file_picker = Some(ui::file_picker::FilePicker::new(
-            "Import presets from TOML",
-            std::path::Path::new(""),
-            false,
-            Some("toml"),
-            move |path| {
-                let _ = tx.send(path);
-            },
-        ));
+        open_preset_import_picker(state);
     }
+}
+
+fn setup(state: &mut AppState, ui: &mut egui::Ui) {
+    ui.heading("Mining bank");
+    ui::bank::draw_tag_setting(ui, state);
+    if ui.button("Save mining tag").clicked() {
+        ui::bank::commit_tag_setting(state);
+    }
+    ui.label("This tag is applied to newly mined words. Leave it empty to mine without a tag.");
+    ui.separator();
+    ui.heading("Presets");
+    draw_preset_profile_selector(state, ui);
+    draw_preset_save_and_import(state, ui);
 }
 
 fn toggle(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
@@ -363,19 +417,31 @@ fn toggle(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     .clicked()
 }
 
-fn primary(state: &mut AppState, ui: &mut egui::Ui) {
+fn toggle_crt_filter(state: &mut AppState, current: CrtFilter) {
+    let next = if current != CrtFilter::Off {
+        CrtFilter::Off
+    } else if state.selected_crt_filter != CrtFilter::Off {
+        state.selected_crt_filter
+    } else {
+        CrtFilter::Lottes
+    };
+    state.crt_filter.store(next as u8, Ordering::Relaxed);
+}
+
+fn toggle_replay_buffer(state: &mut AppState) {
+    if state.replay.runtime.is_some() {
+        state.replay.disable();
+    } else if let Err(error) = state.replay.enable() {
+        state.error(format!("Could not enable replay: {error}"));
+    }
+}
+
+fn draw_primary_toggles(state: &mut AppState, ui: &mut egui::Ui) -> bool {
     let mut changed = false;
     ui.columns(2, |cols| {
         let current = CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed));
         if toggle(&mut cols[0], "CRT", current != CrtFilter::Off) {
-            let next = if current != CrtFilter::Off {
-                CrtFilter::Off
-            } else if state.selected_crt_filter != CrtFilter::Off {
-                state.selected_crt_filter
-            } else {
-                CrtFilter::Lottes
-            };
-            state.crt_filter.store(next as u8, Ordering::Relaxed);
+            toggle_crt_filter(state, current);
             changed = true;
         }
         if toggle(&mut cols[1], "OCR boxes", !state.ocr.hide_overlay) {
@@ -386,20 +452,20 @@ fn primary(state: &mut AppState, ui: &mut egui::Ui) {
             state.toggle_lights_off_night_mode();
             changed = true;
         }
+        let replay_enabled = state.ui.video_window_open || state.replay.runtime.is_some();
         if cols[1]
-            .add_enabled_ui(
-                state.ui.video_window_open || state.replay.runtime.is_some(),
-                |ui| toggle(ui, "Replay buffer", state.replay.runtime.is_some()),
-            )
+            .add_enabled_ui(replay_enabled, |ui| {
+                toggle(ui, "Replay buffer", state.replay.runtime.is_some())
+            })
             .inner
         {
-            if state.replay.runtime.is_some() {
-                state.replay.disable();
-            } else if let Err(error) = state.replay.enable() {
-                state.error(format!("Could not enable replay: {error}"));
-            }
+            toggle_replay_buffer(state);
         }
     });
+    changed
+}
+
+fn draw_primary_actions(state: &mut AppState, ui: &mut egui::Ui) {
     if ui
         .add_enabled(
             state.replay.runtime.is_some(),
@@ -422,6 +488,11 @@ fn primary(state: &mut AppState, ui: &mut egui::Ui) {
         state.stop_stream(ui.ctx());
         state.steam_deck.as_mut().unwrap().tab = Tab::Game;
     }
+}
+
+fn primary(state: &mut AppState, ui: &mut egui::Ui) {
+    let changed = draw_primary_toggles(state, ui);
+    draw_primary_actions(state, ui);
     if changed {
         config::save_config(state);
     }

@@ -11,7 +11,10 @@ pub mod ffi;
 pub mod psn;
 pub mod session;
 
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicU8},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -19,10 +22,12 @@ use serde::{Deserialize, Serialize};
 
 pub use controller::{
     is_supported_ps5_controller_vid_pid, DualSenseBridgeHandle, DualSenseMonitor,
-    Ps5DualSenseStatus, PS5_CONTROLLER_REQUIRED_ERROR,
+    Ps5DualSenseStatus, UsbDeviceId, PS5_CONTROLLER_REQUIRED_ERROR,
 };
-pub use ffi::{DiscoveredHostInfo, PsnRemoteDeviceInfo, RegisteredConsoleData};
-pub use psn::StoredPsnToken;
+pub use ffi::{
+    DiscoveredHostInfo, LocalRegistrationRequest, PsnRemoteDeviceInfo, RegisteredConsoleData,
+};
+pub use psn::{PsnRedirectExchangeRequest, StoredPsnToken};
 pub use session::{Ps5AudioTelemetry, Ps5Command, Ps5SessionEvent, Ps5SessionParams};
 
 pub const PS5_MIN_BITRATE_KBPS: u32 = 2_000;
@@ -318,6 +323,20 @@ pub type PsnDevicesTaskResult = Result<(Vec<PsnRemoteDeviceInfo>, Option<StoredP
 pub type RegistTaskResult = Result<(String, String, String, RegisteredConsoleData), String>;
 pub type WakeupTaskResult = Result<String, String>;
 
+#[derive(Clone, Debug)]
+pub struct PsnAutoRegistTarget {
+    pub psn_duid_hex: String,
+    pub device_name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConsoleRegistrationMeta {
+    pub host: String,
+    pub psn_duid_hex: String,
+    pub console_pin: String,
+}
+
+#[derive(Default)]
 pub struct Ps5State {
     pub config: Ps5Config,
 
@@ -387,60 +406,247 @@ pub struct Ps5State {
     pub wakeup_rx: Option<Receiver<WakeupTaskResult>>,
 }
 
-impl Default for Ps5State {
-    fn default() -> Self {
-        Self {
-            config: Ps5Config::default(),
-            is_active: false,
-            is_connecting: false,
-            active_session_fps: None,
-            connected_console_id: String::new(),
-            connected_console_name: String::new(),
-            status_message: String::new(),
-            resolution: (1920, 1080),
-            cant_display_warning: false,
-            auto_login_pin_attempted: false,
-            command_tx: None,
-            event_rx: None,
-            stop_requested: None,
-            worker_thread: None,
-            audio_telemetry: Arc::new(Ps5AudioTelemetry::default()),
-            controller_monitor: None,
-            controller_status: Ps5DualSenseStatus::default(),
-            controller_disconnect_warned: false,
-            #[cfg(test)]
-            test_controller_override: None,
-            keyboard_prompt_open: false,
-            keyboard_text: String::new(),
-            keyboard_needs_focus: false,
-            login_pin_prompt_open: false,
-            login_pin_input: String::new(),
-            login_pin_incorrect: false,
-            login_pin_needs_focus: false,
-            discovered_consoles: Vec::new(),
-            discovery_in_progress: false,
-            discovery_rx: None,
-            discovery_auto_triggered: false,
-            psn_token: None,
-            psn_login_client_duid: String::new(),
-            psn_login_url: String::new(),
-            psn_redirect_input: String::new(),
-            psn_auth_in_progress: false,
-            psn_auth_rx: None,
-            psn_devices: Vec::new(),
-            psn_devices_in_progress: false,
-            psn_devices_rx: None,
-            regist_host_input: String::new(),
-            regist_broadcast: false,
-            regist_pin_input: String::new(),
-            regist_console_pin_input: String::new(),
-            regist_in_progress: false,
-            regist_rx: None,
-            manual_nickname_input: String::new(),
-            manual_host_input: String::new(),
-            wakeup_in_progress: false,
-            wakeup_rx: None,
+struct ValidatedLocalRegistration {
+    display_host: String,
+    request: LocalRegistrationRequest,
+    console_pin_str: String,
+}
+
+struct AutoRegistJob {
+    console_name: String,
+    duid: String,
+    token: StoredPsnToken,
+    account_id: [u8; 8],
+}
+
+struct AutoRegistChannels {
+    frame_tx: Sender<Arc<crate::video::types::RawFrame>>,
+    command_rx: Receiver<Ps5Command>,
+    event_tx: Sender<Ps5SessionEvent>,
+}
+
+struct WakeupTarget {
+    host: String,
+    regist_key: [u8; 16],
+    display_name: String,
+}
+
+struct NormalizedRegistration {
+    nickname: String,
+    host: String,
+    duid: String,
+    mac: String,
+    mac_nonzero: bool,
+    regist_key_hex: String,
+    rp_key_hex: String,
+    pin_saved: Option<String>,
+}
+
+fn parse_registration_pin(input: &str) -> Result<u32, String> {
+    let digits: String = input.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() != 8 {
+        return Err(
+            "Enter the 8-digit PIN from PS5 Settings → System → Remote Play → Link Device."
+                .to_string(),
+        );
+    }
+    digits
+        .parse()
+        .map_err(|_| "Invalid 8-digit registration PIN.".to_string())
+}
+
+fn parse_optional_console_pin(input: &str) -> Result<(String, u32), String> {
+    let digits: String = input.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return Ok((digits, 0));
+    }
+    let parsed = digits
+        .parse()
+        .map_err(|_| "Invalid 4-digit console login PIN.".to_string())?;
+    Ok((digits, parsed))
+}
+
+fn build_auto_regist_params(job: &AutoRegistJob, ch: AutoRegistChannels) -> Ps5SessionParams {
+    Ps5SessionParams {
+        console_name: job.console_name.clone(),
+        host: String::new(),
+        regist_key: None,
+        morning: None,
+        psn_duid_hex: job.duid.clone(),
+        psn_token: Some(job.token.clone()),
+        psn_account_id: Some(job.account_id),
+        console_login_pin: None,
+        mode: Ps5ConnectionMode::PsnRemote,
+        auto_regist_only: true,
+        width: 1280,
+        height: 720,
+        max_fps: 30,
+        bitrate_kbps: 6000,
+        codec: Ps5Codec::H264,
+        enable_keyboard: false,
+        enable_dualsense_haptics: false,
+        allow_hwdec: false,
+        scaler_filter: Arc::new(AtomicU8::new(0)),
+        color_range: Arc::new(AtomicU8::new(0)),
+        master_volume: 0.0,
+        peak_amplitude: Arc::new(AtomicU64::new(0)),
+        audio_latency_ms: Arc::new(AtomicU64::new(0)),
+        audio_telemetry: Arc::new(Ps5AudioTelemetry::default()),
+        queue_drops: Arc::new(AtomicU64::new(0)),
+        replay_audio: Arc::new(crate::replay::AudioTap::default()),
+        frame_tx: ch.frame_tx,
+        command_rx: ch.command_rx,
+        event_tx: ch.event_tx,
+        stop_requested: Arc::new(AtomicBool::new(false)),
+        request_repaint: Arc::new(|| {}),
+        controller_handle: None,
+    }
+}
+
+fn collect_auto_regist_result(ev_rx: &Receiver<Ps5SessionEvent>, duid: String) -> RegistTaskResult {
+    let mut reg_data: Option<RegisteredConsoleData> = None;
+    let mut err_msg: Option<String> = None;
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            Ps5SessionEvent::AutoRegistSucceeded(d) => reg_data = Some(d),
+            Ps5SessionEvent::Failed(e) => err_msg = Some(e),
+            _ => {}
         }
+    }
+    if let Some(data) = reg_data {
+        Ok((String::new(), duid, String::new(), data))
+    } else {
+        Err(err_msg.unwrap_or_else(|| {
+            "PSN auto-registration did not receive credentials from the PS5.".to_string()
+        }))
+    }
+}
+
+fn run_auto_regist_worker(job: AutoRegistJob) -> RegistTaskResult {
+    let (event_tx, ev_rx) = crossbeam_channel::unbounded();
+    let (_cmd_tx, command_rx) = crossbeam_channel::bounded(4);
+    let (frame_tx, _frame_rx) = crossbeam_channel::bounded(1);
+    let params = build_auto_regist_params(
+        &job,
+        AutoRegistChannels {
+            frame_tx,
+            command_rx,
+            event_tx,
+        },
+    );
+    session::run_ps5_session_worker(params);
+    collect_auto_regist_result(&ev_rx, job.duid)
+}
+
+fn normalize_registration(
+    meta: &ConsoleRegistrationMeta,
+    data: &RegisteredConsoleData,
+) -> NormalizedRegistration {
+    let nickname = if !data.server_nickname.trim().is_empty() {
+        data.server_nickname.trim().to_string()
+    } else {
+        "PlayStation 5".to_string()
+    };
+    let pin_saved = if !meta.console_pin.trim().is_empty() {
+        Some(meta.console_pin.trim().to_string())
+    } else if data.console_pin != 0 {
+        Some(format!("{:04}", data.console_pin))
+    } else {
+        None
+    };
+    NormalizedRegistration {
+        nickname,
+        host: meta.host.trim().to_string(),
+        duid: meta.psn_duid_hex.trim().to_string(),
+        mac: ffi::format_mac(&data.server_mac),
+        mac_nonzero: data.server_mac.iter().any(|&b| b != 0),
+        regist_key_hex: psn::hex_encode(&data.rp_regist_key),
+        rp_key_hex: psn::hex_encode(&data.rp_key),
+        pin_saved,
+    }
+}
+
+fn find_matching_console_index(
+    consoles: &[Ps5ConsoleEntry],
+    reg: &NormalizedRegistration,
+) -> Option<usize> {
+    consoles.iter().position(|c| {
+        (reg.mac_nonzero && !c.mac.is_empty() && c.mac.eq_ignore_ascii_case(&reg.mac))
+            || (!reg.duid.is_empty()
+                && !c.psn_duid_hex.is_empty()
+                && c.psn_duid_hex.eq_ignore_ascii_case(&reg.duid))
+            || (!reg.host.is_empty()
+                && !c.host.is_empty()
+                && c.host.eq_ignore_ascii_case(&reg.host))
+            || (!reg.nickname.is_empty()
+                && c.nickname.eq_ignore_ascii_case(&reg.nickname)
+                && c.regist_key_hex.is_empty())
+    })
+}
+
+fn apply_registration_to_entry(entry: &mut Ps5ConsoleEntry, reg: &NormalizedRegistration) {
+    if !reg.nickname.is_empty() {
+        entry.nickname = reg.nickname.clone();
+    }
+    if !reg.host.is_empty() {
+        entry.host = reg.host.clone();
+    }
+    if reg.mac_nonzero {
+        entry.mac = reg.mac.clone();
+    }
+    entry.regist_key_hex = reg.regist_key_hex.clone();
+    entry.rp_key_hex = reg.rp_key_hex.clone();
+    if !reg.duid.is_empty() {
+        entry.psn_duid_hex = reg.duid.clone();
+    }
+    if let Some(ref pin) = reg.pin_saved {
+        entry.console_pin = pin.clone();
+    }
+}
+
+fn build_new_console_entry(
+    reg: &NormalizedRegistration,
+    data: &RegisteredConsoleData,
+    next_index: usize,
+) -> Ps5ConsoleEntry {
+    let id = if reg.mac_nonzero {
+        format!("mac:{}", psn::hex_encode(&data.server_mac))
+    } else if !reg.duid.is_empty() {
+        format!("psn:{}", reg.duid)
+    } else if !reg.host.is_empty() {
+        format!("host:{}", reg.host)
+    } else {
+        format!("ps5:{next_index}")
+    };
+    Ps5ConsoleEntry {
+        id,
+        nickname: reg.nickname.clone(),
+        host: reg.host.clone(),
+        mac: if reg.mac_nonzero {
+            reg.mac.clone()
+        } else {
+            String::new()
+        },
+        regist_key_hex: reg.regist_key_hex.clone(),
+        rp_key_hex: reg.rp_key_hex.clone(),
+        psn_duid_hex: reg.duid.clone(),
+        console_pin: reg.pin_saved.clone().unwrap_or_default(),
+        preferred_mode: Ps5ConnectionMode::Auto,
+    }
+}
+
+fn build_psn_console_entry(dev: &PsnRemoteDeviceInfo, duid: &str) -> Ps5ConsoleEntry {
+    let nickname = if dev.device_name.trim().is_empty() {
+        "PlayStation 5 (PSN)".to_string()
+    } else {
+        dev.device_name.trim().to_string()
+    };
+    Ps5ConsoleEntry {
+        id: format!("psn:{duid}"),
+        nickname,
+        psn_duid_hex: duid.to_string(),
+        preferred_mode: Ps5ConnectionMode::Auto,
+        ..Ps5ConsoleEntry::default()
     }
 }
 
@@ -574,8 +780,11 @@ impl Ps5State {
         let _ = thread::Builder::new()
             .name("ps5-psn-auth".to_string())
             .spawn(move || {
-                let res =
-                    psn::exchange_redirect_code(&redirect_input, &duid).map_err(|e| e.to_string());
+                let req = PsnRedirectExchangeRequest {
+                    raw_input: redirect_input,
+                    client_duid: duid,
+                };
+                let res = psn::exchange_redirect_code(&req).map_err(|e| e.to_string());
                 let _ = tx.send(res);
                 if let Some(cb) = request_repaint {
                     cb();
@@ -651,10 +860,7 @@ impl Ps5State {
             });
     }
 
-    pub fn start_local_registration(
-        &mut self,
-        request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), String> {
+    fn validate_local_registration(&self) -> Result<ValidatedLocalRegistration, String> {
         if self.regist_in_progress {
             return Err("Console registration is already in progress.".to_string());
         }
@@ -665,63 +871,54 @@ impl Ps5State {
                     .to_string(),
             );
         }
+        let psn_account_id = self.effective_psn_account_id().ok_or_else(|| {
+            "PSN Account-ID (8-byte Base64) is required. Sign in to PSN or paste your Account-ID."
+                .to_string()
+        })?;
+        let regist_pin = parse_registration_pin(&self.regist_pin_input)?;
+        let (console_pin_str, console_pin) =
+            parse_optional_console_pin(&self.regist_console_pin_input)?;
         let host_for_call = if host.is_empty() {
             "255.255.255.255".to_string()
         } else {
             host.clone()
         };
+        Ok(ValidatedLocalRegistration {
+            display_host: host,
+            request: LocalRegistrationRequest {
+                host: host_for_call,
+                broadcast: self.regist_broadcast,
+                psn_account_id,
+                regist_pin,
+                console_pin,
+            },
+            console_pin_str,
+        })
+    }
 
-        let account_id = self.effective_psn_account_id().ok_or_else(|| {
-            "PSN Account-ID (8-byte Base64) is required. Sign in to PSN or paste your Account-ID."
-                .to_string()
-        })?;
-
-        let pin_digits: String = self
-            .regist_pin_input
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        if pin_digits.len() != 8 {
-            return Err(
-                "Enter the 8-digit PIN from PS5 Settings → System → Remote Play → Link Device."
-                    .to_string(),
-            );
-        }
-        let pin: u32 = pin_digits
-            .parse()
-            .map_err(|_| "Invalid 8-digit registration PIN.".to_string())?;
-
-        let console_pin_str: String = self
-            .regist_console_pin_input
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        let console_pin: u32 = if console_pin_str.is_empty() {
-            0
-        } else {
-            console_pin_str
-                .parse()
-                .map_err(|_| "Invalid 4-digit console login PIN.".to_string())?
-        };
-        let broadcast = self.regist_broadcast;
-
+    pub fn start_local_registration(
+        &mut self,
+        request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(), String> {
+        let validated = self.validate_local_registration()?;
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.regist_in_progress = true;
         self.regist_rx = Some(rx);
-        self.status_message = format!("Registering PS5 at {host_for_call}...");
+        self.status_message = format!("Registering PS5 at {}...", validated.request.host);
 
         let _ = thread::Builder::new()
             .name("ps5-local-regist".to_string())
             .spawn(move || {
-                let res = ffi::register_local_ps5(
-                    &host_for_call,
-                    broadcast,
-                    &account_id,
-                    pin,
-                    console_pin,
-                )
-                .map(|data| (host, String::new(), console_pin_str, data))
-                .map_err(|e| e.to_string());
+                let res = ffi::register_local_ps5(&validated.request)
+                    .map(|data| {
+                        (
+                            validated.display_host,
+                            String::new(),
+                            validated.console_pin_str,
+                            data,
+                        )
+                    })
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(res);
                 if let Some(cb) = request_repaint {
                     cb();
@@ -730,12 +927,10 @@ impl Ps5State {
         Ok(())
     }
 
-    pub fn start_psn_auto_registration(
-        &mut self,
-        psn_duid_hex: &str,
-        device_name: &str,
-        request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), String> {
+    fn validate_auto_regist_job(
+        &self,
+        target: PsnAutoRegistTarget,
+    ) -> Result<AutoRegistJob, String> {
         if self.regist_in_progress {
             return Err("Console registration is already in progress.".to_string());
         }
@@ -746,86 +941,38 @@ impl Ps5State {
         let account_id = self
             .effective_psn_account_id()
             .ok_or_else(|| "PSN Account-ID missing. Sign in to PSN again.".to_string())?;
-        let duid = psn_duid_hex.trim().to_string();
+        let duid = target.psn_duid_hex.trim().to_string();
         if duid.is_empty() {
             return Err("Selected PSN device is missing its device UID.".to_string());
         }
-        let console_name = if device_name.trim().is_empty() {
+        let console_name = if target.device_name.trim().is_empty() {
             "PlayStation 5".to_string()
         } else {
-            device_name.trim().to_string()
+            target.device_name.trim().to_string()
         };
+        Ok(AutoRegistJob {
+            console_name,
+            duid,
+            token,
+            account_id,
+        })
+    }
 
+    pub fn start_psn_auto_registration(
+        &mut self,
+        target: PsnAutoRegistTarget,
+        request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(), String> {
+        let job = self.validate_auto_regist_job(target)?;
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.regist_in_progress = true;
         self.regist_rx = Some(rx);
-        self.status_message = format!("Auto-registering {console_name} via PSN...");
+        self.status_message = format!("Auto-registering {} via PSN...", job.console_name);
 
         let _ = thread::Builder::new()
             .name("ps5-psn-autoregist".to_string())
             .spawn(move || {
-                let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-                let (_cmd_tx, cmd_rx) = crossbeam_channel::bounded(4);
-                let (frame_tx, _frame_rx) = crossbeam_channel::bounded(1);
-                let stop_flag = Arc::new(AtomicBool::new(false));
-                let noop_repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-
-                let params = Ps5SessionParams {
-                    console_name: console_name.clone(),
-                    host: String::new(),
-                    regist_key: None,
-                    morning: None,
-                    psn_duid_hex: duid.clone(),
-                    psn_token: Some(token),
-                    psn_account_id: Some(account_id),
-                    console_login_pin: None,
-                    mode: Ps5ConnectionMode::PsnRemote,
-                    auto_regist_only: true,
-                    width: 1280,
-                    height: 720,
-                    max_fps: 30,
-                    bitrate_kbps: 6000,
-                    codec: Ps5Codec::H264,
-                    enable_keyboard: false,
-                    enable_dualsense_haptics: false,
-                    allow_hwdec: false,
-                    scaler_filter: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-                    color_range: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-                    master_volume: 0.0,
-                    peak_amplitude: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    audio_latency_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    audio_telemetry: Arc::new(Ps5AudioTelemetry::default()),
-                    queue_drops: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    replay_audio: Arc::new(crate::replay::AudioTap::default()),
-                    frame_tx,
-                    command_rx: cmd_rx,
-                    event_tx: ev_tx,
-                    stop_requested: stop_flag,
-                    request_repaint: noop_repaint,
-                    controller_handle: None,
-                };
-
-                session::run_ps5_session_worker(params);
-
-                let mut reg_data: Option<RegisteredConsoleData> = None;
-                let mut err_msg: Option<String> = None;
-                while let Ok(ev) = ev_rx.try_recv() {
-                    match ev {
-                        Ps5SessionEvent::AutoRegistSucceeded(d) => reg_data = Some(d),
-                        Ps5SessionEvent::Failed(e) => err_msg = Some(e),
-                        _ => {}
-                    }
-                }
-
-                let res = if let Some(d) = reg_data {
-                    Ok((String::new(), duid, String::new(), d))
-                } else {
-                    Err(err_msg.unwrap_or_else(|| {
-                        "PSN auto-registration did not receive credentials from the PS5."
-                            .to_string()
-                    }))
-                };
-                let _ = tx.send(res);
+                let _ = tx.send(run_auto_regist_worker(job));
                 if let Some(cb) = request_repaint {
                     cb();
                 }
@@ -833,11 +980,7 @@ impl Ps5State {
         Ok(())
     }
 
-    pub fn start_wakeup(
-        &mut self,
-        console_id: &str,
-        request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), String> {
+    fn validate_wakeup_target(&self, console_id: &str) -> Result<WakeupTarget, String> {
         if self.wakeup_in_progress {
             return Err("Wakeup request is already in progress.".to_string());
         }
@@ -846,9 +989,7 @@ impl Ps5State {
             .consoles
             .iter()
             .find(|c| c.id == console_id)
-            .ok_or_else(|| "Select a saved PS5 console first.".to_string())?
-            .clone();
-
+            .ok_or_else(|| "Select a saved PS5 console first.".to_string())?;
         let host = console.host.trim().to_string();
         if host.is_empty() {
             return Err("This PS5 does not have a local LAN IP address saved.".to_string());
@@ -856,18 +997,29 @@ impl Ps5State {
         let regist_key = console.regist_key_bytes().ok_or_else(|| {
             "Register this PS5 first before sending a Wake-Up packet.".to_string()
         })?;
-        let display = console.display_name();
+        Ok(WakeupTarget {
+            host,
+            regist_key,
+            display_name: console.display_name(),
+        })
+    }
 
+    pub fn start_wakeup(
+        &mut self,
+        console_id: &str,
+        request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(), String> {
+        let target = self.validate_wakeup_target(console_id)?;
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.wakeup_in_progress = true;
         self.wakeup_rx = Some(rx);
-        self.status_message = format!("Sending Wake-Up packet to {display}...");
+        self.status_message = format!("Sending Wake-Up packet to {}...", target.display_name);
 
         let _ = thread::Builder::new()
             .name("ps5-wakeup".to_string())
             .spawn(move || {
-                let res = ffi::send_wakeup(&host, &regist_key)
-                    .map(|()| format!("Wake-Up packet sent to {display}."))
+                let res = ffi::send_wakeup(&target.host, &target.regist_key)
+                    .map(|()| format!("Wake-Up packet sent to {}.", target.display_name))
                     .map_err(|e| e.to_string());
                 let _ = tx.send(res);
                 if let Some(cb) = request_repaint {
@@ -879,133 +1031,55 @@ impl Ps5State {
 
     pub fn upsert_registered_console(
         &mut self,
-        host: &str,
-        psn_duid_hex: &str,
-        console_pin: &str,
+        meta: &ConsoleRegistrationMeta,
         data: &RegisteredConsoleData,
     ) -> String {
-        let mac = ffi::format_mac(&data.server_mac);
-        let mac_nonzero = data.server_mac.iter().any(|&b| b != 0);
-        let regist_key_hex = psn::hex_encode(&data.rp_regist_key);
-        let rp_key_hex = psn::hex_encode(&data.rp_key);
-        let nickname = if !data.server_nickname.trim().is_empty() {
-            data.server_nickname.trim().to_string()
-        } else {
-            "PlayStation 5".to_string()
-        };
-        let clean_host = host.trim();
-        let clean_duid = psn_duid_hex.trim();
-
-        // Match existing entry by MAC, PSN DUID, host IP, or exact nickname
-        let existing_idx = self.config.consoles.iter().position(|c| {
-            (mac_nonzero && !c.mac.is_empty() && c.mac.eq_ignore_ascii_case(&mac))
-                || (!clean_duid.is_empty()
-                    && !c.psn_duid_hex.is_empty()
-                    && c.psn_duid_hex.eq_ignore_ascii_case(clean_duid))
-                || (!clean_host.is_empty()
-                    && !c.host.is_empty()
-                    && c.host.eq_ignore_ascii_case(clean_host))
-                || (!nickname.is_empty()
-                    && c.nickname.eq_ignore_ascii_case(&nickname)
-                    && c.regist_key_hex.is_empty())
-        });
-
-        let id = if let Some(idx) = existing_idx {
+        let reg = normalize_registration(meta, data);
+        let id = if let Some(idx) = find_matching_console_index(&self.config.consoles, &reg) {
             let entry = &mut self.config.consoles[idx];
-            if !nickname.is_empty() {
-                entry.nickname = nickname;
-            }
-            if !clean_host.is_empty() {
-                entry.host = clean_host.to_string();
-            }
-            if mac_nonzero {
-                entry.mac = mac;
-            }
-            entry.regist_key_hex = regist_key_hex;
-            entry.rp_key_hex = rp_key_hex;
-            if !clean_duid.is_empty() {
-                entry.psn_duid_hex = clean_duid.to_string();
-            }
-            if !console_pin.trim().is_empty() {
-                entry.console_pin = console_pin.trim().to_string();
-            } else if data.console_pin != 0 {
-                entry.console_pin = format!("{:04}", data.console_pin);
-            }
+            apply_registration_to_entry(entry, &reg);
             entry.id.clone()
         } else {
-            let new_id = if mac_nonzero {
-                format!("mac:{}", psn::hex_encode(&data.server_mac))
-            } else if !clean_duid.is_empty() {
-                format!("psn:{clean_duid}")
-            } else if !clean_host.is_empty() {
-                format!("host:{clean_host}")
-            } else {
-                format!("ps5:{}", self.config.consoles.len() + 1)
-            };
-            let pin_saved = if !console_pin.trim().is_empty() {
-                console_pin.trim().to_string()
-            } else if data.console_pin != 0 {
-                format!("{:04}", data.console_pin)
-            } else {
-                String::new()
-            };
-            self.config.consoles.push(Ps5ConsoleEntry {
-                id: new_id.clone(),
-                nickname,
-                host: clean_host.to_string(),
-                mac: if mac_nonzero { mac } else { String::new() },
-                regist_key_hex,
-                rp_key_hex,
-                psn_duid_hex: clean_duid.to_string(),
-                console_pin: pin_saved,
-                preferred_mode: Ps5ConnectionMode::Auto,
-            });
-            new_id
+            let entry = build_new_console_entry(&reg, data, self.config.consoles.len() + 1);
+            let id = entry.id.clone();
+            self.config.consoles.push(entry);
+            id
         };
-
         self.config.selected_console_id = id.clone();
         id
     }
 
+    fn upsert_single_psn_device(&mut self, dev: &PsnRemoteDeviceInfo) {
+        let duid = dev.device_uid_hex.trim();
+        if duid.is_empty() {
+            return;
+        }
+        let dev_name = dev.device_name.trim();
+        let existing = self.config.consoles.iter().position(|c| {
+            c.psn_duid_hex.eq_ignore_ascii_case(duid)
+                || (!dev_name.is_empty()
+                    && c.nickname.eq_ignore_ascii_case(dev_name)
+                    && c.psn_duid_hex.is_empty())
+        });
+        if let Some(idx) = existing {
+            let entry = &mut self.config.consoles[idx];
+            entry.psn_duid_hex = duid.to_string();
+            if entry.nickname.trim().is_empty() && !dev_name.is_empty() {
+                entry.nickname = dev_name.to_string();
+            }
+            return;
+        }
+        let entry = build_psn_console_entry(dev, duid);
+        let id = entry.id.clone();
+        self.config.consoles.push(entry);
+        if self.config.selected_console_id.is_empty() {
+            self.config.selected_console_id = id;
+        }
+    }
+
     pub fn upsert_psn_devices_into_consoles(&mut self, devices: &[PsnRemoteDeviceInfo]) {
         for dev in devices {
-            let duid = dev.device_uid_hex.trim();
-            if duid.is_empty() {
-                continue;
-            }
-            let existing = self.config.consoles.iter().position(|c| {
-                c.psn_duid_hex.eq_ignore_ascii_case(duid)
-                    || (!dev.device_name.trim().is_empty()
-                        && c.nickname.eq_ignore_ascii_case(dev.device_name.trim())
-                        && c.psn_duid_hex.is_empty())
-            });
-            if let Some(idx) = existing {
-                let entry = &mut self.config.consoles[idx];
-                entry.psn_duid_hex = duid.to_string();
-                if entry.nickname.trim().is_empty() && !dev.device_name.trim().is_empty() {
-                    entry.nickname = dev.device_name.trim().to_string();
-                }
-            } else {
-                let id = format!("psn:{duid}");
-                self.config.consoles.push(Ps5ConsoleEntry {
-                    id: id.clone(),
-                    nickname: if dev.device_name.trim().is_empty() {
-                        "PlayStation 5 (PSN)".to_string()
-                    } else {
-                        dev.device_name.trim().to_string()
-                    },
-                    host: String::new(),
-                    mac: String::new(),
-                    regist_key_hex: String::new(),
-                    rp_key_hex: String::new(),
-                    psn_duid_hex: duid.to_string(),
-                    console_pin: String::new(),
-                    preferred_mode: Ps5ConnectionMode::Auto,
-                });
-                if self.config.selected_console_id.is_empty() {
-                    self.config.selected_console_id = id;
-                }
-            }
+            self.upsert_single_psn_device(dev);
         }
     }
 
@@ -1043,30 +1117,25 @@ impl Ps5State {
         } else {
             self.manual_nickname_input.trim().to_string()
         };
-        let id = format!("host:{host}");
-        if let Some(existing) = self
+        let id = if let Some(existing) = self
             .config
             .consoles
             .iter_mut()
             .find(|c| c.host.eq_ignore_ascii_case(&host))
         {
             existing.nickname = nickname;
-            self.config.selected_console_id = existing.id.clone();
-            self.manual_host_input.clear();
-            self.manual_nickname_input.clear();
-            return Ok(existing.id.clone());
-        }
-        self.config.consoles.push(Ps5ConsoleEntry {
-            id: id.clone(),
-            nickname,
-            host,
-            mac: String::new(),
-            regist_key_hex: String::new(),
-            rp_key_hex: String::new(),
-            psn_duid_hex: String::new(),
-            console_pin: String::new(),
-            preferred_mode: Ps5ConnectionMode::Auto,
-        });
+            existing.id.clone()
+        } else {
+            let id = format!("host:{host}");
+            self.config.consoles.push(Ps5ConsoleEntry {
+                id: id.clone(),
+                nickname,
+                host,
+                preferred_mode: Ps5ConnectionMode::Auto,
+                ..Ps5ConsoleEntry::default()
+            });
+            id
+        };
         self.config.selected_console_id = id.clone();
         self.manual_host_input.clear();
         self.manual_nickname_input.clear();
@@ -1092,27 +1161,29 @@ mod tests {
 
     #[test]
     fn ps5_config_toml_roundtrip_without_value_after_table() {
-        let mut cfg = Ps5Config::default();
-        cfg.selected_console_id = "mac:aabbccddeeff".to_string();
-        cfg.resolution = Ps5Resolution::P1080;
-        cfg.fps = Ps5Fps::Fps60;
-        cfg.bitrate_kbps = 25_000;
-        cfg.codec = Ps5Codec::H265;
-        cfg.connection_mode = Ps5ConnectionMode::Auto;
-        cfg.auto_go_home_on_cant_display = true;
-        cfg.psn_account_id_b64 = "AAAAAAAAAAA=".to_string();
-        cfg.consoles.push(Ps5ConsoleEntry {
-            id: "mac:aabbccddeeff".to_string(),
-            nickname: "Living Room PS5 Pro".to_string(),
-            host: "192.168.1.55".to_string(),
-            mac: "aa:bb:cc:dd:ee:ff".to_string(),
-            regist_key_hex: "31323334353637380000000000000000".to_string(),
-            rp_key_hex: "00112233445566778899aabbccddeeff".to_string(),
-            psn_duid_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-            console_pin: "1234".to_string(),
-            preferred_mode: Ps5ConnectionMode::Auto,
-        });
+        let cfg = Ps5Config {
+            selected_console_id: "mac:aabbccddeeff".to_string(),
+            resolution: Ps5Resolution::P1080,
+            fps: Ps5Fps::Fps60,
+            bitrate_kbps: 25_000,
+            codec: Ps5Codec::H265,
+            connection_mode: Ps5ConnectionMode::Auto,
+            auto_go_home_on_cant_display: true,
+            psn_account_id_b64: "AAAAAAAAAAA=".to_string(),
+            consoles: vec![Ps5ConsoleEntry {
+                id: "mac:aabbccddeeff".to_string(),
+                nickname: "Living Room PS5 Pro".to_string(),
+                host: "192.168.1.55".to_string(),
+                mac: "aa:bb:cc:dd:ee:ff".to_string(),
+                regist_key_hex: "31323334353637380000000000000000".to_string(),
+                rp_key_hex: "00112233445566778899aabbccddeeff".to_string(),
+                psn_duid_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string(),
+                console_pin: "1234".to_string(),
+                preferred_mode: Ps5ConnectionMode::Auto,
+            }],
+            ..Ps5Config::default()
+        };
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("ps5_cfg.toml");
@@ -1122,12 +1193,14 @@ mod tests {
         assert_eq!(cfg, parsed);
 
         // Also test full MichadameConfig round-trip with populated Ps5Config + ps5_profile
-        let mut full = crate::config::MichadameConfig::default();
-        full.ps5 = cfg.clone();
         let mut ps5_prof = crate::config::default_ps5_profile();
         ps5_prof.crt_filter = Some(2);
         ps5_prof.brightness = Some(1.15);
-        full.ps5_profile = Some(ps5_prof.clone());
+        let full = crate::config::MichadameConfig {
+            ps5: cfg.clone(),
+            ps5_profile: Some(ps5_prof),
+            ..crate::config::MichadameConfig::default()
+        };
         let full_path = tmp.path().join("michadame_ps5.toml");
         confy::store_path(&full_path, &full)
             .expect("MichadameConfig with PS5 consoles must serialize without ValueAfterTable");
@@ -1210,18 +1283,22 @@ mod tests {
 
     #[test]
     fn dualsense_vid_pid_filter_is_strictly_ps5_only() {
+        let id = |vendor_id, product_id| UsbDeviceId {
+            vendor_id,
+            product_id,
+        };
         // DualSense & DualSense Edge MUST pass
-        assert!(is_supported_ps5_controller_vid_pid(0x054c, 0x0ce6));
-        assert!(is_supported_ps5_controller_vid_pid(0x054c, 0x0df2));
+        assert!(is_supported_ps5_controller_vid_pid(id(0x054c, 0x0ce6)));
+        assert!(is_supported_ps5_controller_vid_pid(id(0x054c, 0x0df2)));
 
         // DualShock 4, Xbox, Nintendo, Valve Steam Virtual, zero MUST be rejected
-        assert!(!is_supported_ps5_controller_vid_pid(0x054c, 0x05c4)); // DS4 v1
-        assert!(!is_supported_ps5_controller_vid_pid(0x054c, 0x09cc)); // DS4 v2
-        assert!(!is_supported_ps5_controller_vid_pid(0x045e, 0x02ea)); // Xbox One
-        assert!(!is_supported_ps5_controller_vid_pid(0x045e, 0x0b12)); // Xbox Series
-        assert!(!is_supported_ps5_controller_vid_pid(0x057e, 0x2009)); // Switch Pro
-        assert!(!is_supported_ps5_controller_vid_pid(0x28de, 0x11ff)); // Steam Virtual
-        assert!(!is_supported_ps5_controller_vid_pid(0x0000, 0x0000));
+        assert!(!is_supported_ps5_controller_vid_pid(id(0x054c, 0x05c4))); // DS4 v1
+        assert!(!is_supported_ps5_controller_vid_pid(id(0x054c, 0x09cc))); // DS4 v2
+        assert!(!is_supported_ps5_controller_vid_pid(id(0x045e, 0x02ea))); // Xbox One
+        assert!(!is_supported_ps5_controller_vid_pid(id(0x045e, 0x0b12))); // Xbox Series
+        assert!(!is_supported_ps5_controller_vid_pid(id(0x057e, 0x2009))); // Switch Pro
+        assert!(!is_supported_ps5_controller_vid_pid(id(0x28de, 0x11ff))); // Steam Virtual
+        assert!(!is_supported_ps5_controller_vid_pid(id(0x0000, 0x0000)));
     }
 
     #[test]
@@ -1300,7 +1377,13 @@ mod tests {
             rp_key_type: 2,
             console_pin: 4321,
         };
-        let id = state.upsert_registered_console("192.168.1.42", "", "", &data);
+        let id = state.upsert_registered_console(
+            &ConsoleRegistrationMeta {
+                host: "192.168.1.42".to_string(),
+                ..Default::default()
+            },
+            &data,
+        );
         assert_eq!(state.config.consoles.len(), 1);
         assert_eq!(state.config.selected_console_id, id);
         assert!(state.config.consoles[0].has_local_registration());
@@ -1346,10 +1429,7 @@ mod tests {
         let status = monitor.status();
         // If connected on this machine it must be a Sony DualSense / Edge; otherwise disconnected.
         if status.connected {
-            assert!(is_supported_ps5_controller_vid_pid(
-                status.vendor_id,
-                status.product_id
-            ));
+            assert!(is_supported_ps5_controller_vid_pid(status.usb_id()));
         }
         drop(monitor);
     }

@@ -88,9 +88,12 @@ pub fn auto_ui_scale(monitor_physical_px: egui::Vec2) -> f32 {
     ((scale * 100.0).round() / 100.0).clamp(MIN_AUTO_SCALE, MAX_AUTO_SCALE)
 }
 
-/// Applies the UI scale to the egui context. Call once per frame from the root viewport.
-pub fn apply_ui_scale(ctx: &egui::Context, state: &mut UiScaleState) {
-    let current_zoom = ctx.zoom_factor();
+/// Updates monitor-derived auto scale and compensated monitor point size for the current frame.
+fn update_monitor_metrics(
+    ctx: &egui::Context,
+    state: &mut UiScaleState,
+    current_zoom: f32,
+) -> Option<egui::Vec2> {
     // egui-winit gathers `monitor_size` with the zoom factor of the *previous* frame
     // (a newly requested zoom only takes effect when the next frame begins), so convert
     // back to physical pixels using that zoom rather than the current one.
@@ -107,18 +110,30 @@ pub fn apply_ui_scale(ctx: &egui::Context, state: &mut UiScaleState) {
     if let Some(monitor_points) = monitor_points {
         let ppp = measured_zoom * native_ppp.unwrap_or(1.0);
         state.auto = Some(auto_ui_scale(monitor_points * ppp));
-        if current_zoom > 0.0 {
-            state.monitor_size_points = Some(monitor_points * (measured_zoom / current_zoom));
+        state.monitor_size_points = if current_zoom > 0.0 {
+            Some(monitor_points * (measured_zoom / current_zoom))
         } else {
-            state.monitor_size_points = Some(monitor_points);
-        }
+            Some(monitor_points)
+        };
     }
+    monitor_points
+}
 
-    let target = match state.manual {
+/// Computes the target UI zoom factor from manual override or measured automatic scale.
+fn target_ui_scale(state: &UiScaleState) -> Option<f32> {
+    match state.manual {
         Some(manual) => Some(sanitize_manual_scale(manual)),
         // No monitor information yet: keep whatever zoom is active.
         None => state.auto,
-    };
+    }
+}
+
+/// Applies the UI scale to the egui context. Call once per frame from the root viewport.
+pub fn apply_ui_scale(ctx: &egui::Context, state: &mut UiScaleState) {
+    let current_zoom = ctx.zoom_factor();
+    let monitor_points = update_monitor_metrics(ctx, state, current_zoom);
+    let target = target_ui_scale(state);
+
     let requested_change = target.is_some_and(|target| (current_zoom - target).abs() > 0.001);
     if let (true, Some(target)) = (requested_change, target) {
         ctx.set_zoom_factor(target);

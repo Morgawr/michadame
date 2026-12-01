@@ -149,51 +149,65 @@ impl Default for VideoFormat {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedFormatSelection {
+    format_index: usize,
+    resolution: Option<(u32, u32)>,
+    framerate: Option<u32>,
+}
+
+fn resolve_saved_format_selection(
+    formats: &[VideoFormat],
+    cfg: &MichadameConfig,
+) -> Option<SavedFormatSelection> {
+    let active_profile = cfg.profiles.get(&cfg.active_profile);
+    let saved_fourcc = active_profile.and_then(|p| p.video_format_fourcc.as_deref())?;
+    let format_index = formats.iter().position(|f| f.fourcc == saved_fourcc)?;
+
+    let saved_res = active_profile
+        .and_then(|p| p.video_resolution)
+        .or(cfg.video_resolution);
+    let matched_res = saved_res.and_then(|(w, h)| {
+        formats[format_index]
+            .resolutions
+            .iter()
+            .find(|r| r.width == w && r.height == h)
+    });
+
+    let resolution = matched_res.map(|r| (r.width, r.height));
+    let saved_fps = active_profile
+        .and_then(|p| p.video_framerate)
+        .or(cfg.video_framerate);
+    let framerate = matched_res
+        .zip(saved_fps)
+        .filter(|(res_info, fps)| res_info.framerates.contains(fps))
+        .map(|(_, fps)| fps);
+
+    Some(SavedFormatSelection {
+        format_index,
+        resolution,
+        framerate,
+    })
+}
+
 pub fn apply_saved_format_config(state: &mut AppState, cfg: &MichadameConfig) {
-    if let Ok(formats) =
+    let Ok(formats) =
         crate::devices::video::find_video_formats(&state.hardware.selected_video_device)
-    {
-        state.hardware.supported_formats = formats;
+    else {
+        return;
+    };
+    state.hardware.supported_formats = formats;
 
-        let active_profile = cfg.profiles.get(&cfg.active_profile);
-        let saved_fourcc = active_profile.and_then(|p| p.video_format_fourcc.as_ref());
-        let saved_res = active_profile
-            .and_then(|p| p.video_resolution)
-            .or(cfg.video_resolution);
-        let saved_fps = active_profile
-            .and_then(|p| p.video_framerate)
-            .or(cfg.video_framerate);
-
-        if let Some(saved_fourcc) = saved_fourcc {
-            if let Some(idx) = state
-                .hardware
-                .supported_formats
-                .iter()
-                .position(|f| f.fourcc == *saved_fourcc)
-            {
-                state.hardware.selected_format_index = idx;
-                if let Some(saved_res) = saved_res {
-                    if state.hardware.supported_formats[idx]
-                        .resolutions
-                        .iter()
-                        .any(|r| r.width == saved_res.0 && r.height == saved_res.1)
-                    {
-                        state.hardware.selected_resolution = saved_res;
-                        if let Some(saved_fps) = saved_fps {
-                            if let Some(res_info) = state.hardware.supported_formats[idx]
-                                .resolutions
-                                .iter()
-                                .find(|r| r.width == saved_res.0 && r.height == saved_res.1)
-                            {
-                                if res_info.framerates.contains(&saved_fps) {
-                                    state.hardware.selected_framerate = saved_fps;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let Some(selection) = resolve_saved_format_selection(&state.hardware.supported_formats, cfg)
+    else {
+        return;
+    };
+    state.hardware.selected_format_index = selection.format_index;
+    if let Some(res) = selection.resolution {
+        state.hardware.selected_resolution = res;
+    }
+    if let Some(fps) = selection.framerate {
+        state.hardware.selected_framerate = fps;
     }
 }
 

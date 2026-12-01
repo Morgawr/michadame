@@ -5,207 +5,236 @@ pub mod persistence;
 pub use models::*;
 pub use persistence::*;
 
+use std::collections::BTreeMap;
+
+fn populate_legacy_crt_fields(profile: &mut Profile, legacy: &LegacyConfig) {
+    profile.video_format_fourcc = legacy.video_format_fourcc.clone();
+    profile.crt_filter = legacy.crt_filter;
+    profile.scaler_filter = legacy.scaler_filter;
+    profile.color_range = legacy.color_range;
+    profile.pixelate_filter_enabled = legacy.pixelate_filter_enabled;
+    profile.selected_crt_filter = legacy.selected_crt_filter;
+    profile.crt_hard_scan = legacy.crt_hard_scan;
+    profile.crt_warp_x = legacy.crt_warp_x;
+    profile.crt_warp_y = legacy.crt_warp_y;
+    profile.crt_shadow_mask = legacy.crt_shadow_mask;
+    profile.crt_brightboost = legacy.crt_brightboost;
+    profile.crt_hard_bloom_pix = legacy.crt_hard_bloom_pix;
+    profile.crt_hard_bloom_scan = legacy.crt_hard_bloom_scan;
+    profile.crt_bloom_amount = legacy.crt_bloom_amount;
+    profile.crt_shape = legacy.crt_shape;
+    profile.crt_hard_pix = legacy.crt_hard_pix;
+}
+
+fn populate_legacy_frame_and_glass_fields(profile: &mut Profile, legacy: &LegacyConfig) {
+    profile.use_magenta_background = legacy.use_magenta_background;
+    profile.retro_pc_frame = legacy.retro_pc_frame;
+    profile.retro_pc_frame_dark_mode = legacy.retro_pc_frame_dark_mode;
+    profile.retro_pc_ambient_glow = legacy.retro_pc_ambient_glow;
+    profile.retro_software_mouse = legacy.retro_software_mouse;
+    profile.lights_off_night_mode = legacy.lights_off_night_mode;
+    profile.realistic_light_switch = legacy.realistic_light_switch;
+    profile.night_mode_glow_intensity = legacy.night_mode_glow_intensity;
+    profile.crt_glass_enabled = legacy.crt_glass_enabled;
+    profile.crt_glass_intensity = legacy.crt_glass_intensity;
+    profile.crt_glass_glossiness = legacy.crt_glass_glossiness;
+    profile.crt_glass_ceiling_light_enabled = legacy.crt_glass_ceiling_light_enabled;
+    profile.crt_glass_photographer_enabled = legacy.crt_glass_photographer_enabled;
+    profile.crt_glass_photographer_intensity = legacy.crt_glass_photographer_intensity;
+    profile.crt_glass_flash_enabled = legacy.crt_glass_flash_enabled;
+    profile.crt_glass_flash_intensity = legacy.crt_glass_flash_intensity;
+}
+
+fn populate_legacy_video_fields(profile: &mut Profile, legacy: &LegacyConfig) {
+    profile.horizontal_stretch = legacy.horizontal_stretch;
+    profile.median_filter_enabled = legacy.median_filter_enabled;
+    profile.median_mix = legacy.median_mix;
+    profile.deinterlace_filter_enabled = legacy.deinterlace_filter_enabled;
+    profile.deinterlace_mode = legacy.deinterlace_mode;
+    profile.deinterlace_blend = legacy.deinterlace_blend;
+    profile.deinterlace_motion_threshold = legacy.deinterlace_motion_threshold;
+    profile.deinterlace_line_spacing = legacy.deinterlace_line_spacing;
+    profile.deinterlace_spatial_mix = legacy.deinterlace_spatial_mix;
+    profile.vibrance = legacy.vibrance;
+    profile.brightness = legacy.brightness;
+    profile.gamma = legacy.gamma;
+    profile.overscan_x = legacy.overscan_x;
+    profile.overscan_y = legacy.overscan_y;
+    profile.underscan_x = legacy.underscan_x;
+    profile.underscan_y = legacy.underscan_y;
+    profile.video_resolution = legacy.video_resolution;
+    profile.video_framerate = legacy.video_framerate;
+}
+
+fn populate_legacy_halo_fields(profile: &mut Profile, legacy: &LegacyConfig) {
+    profile.halo_brightboost = legacy.halo_brightboost;
+    profile.halo_brightboost1 = legacy.halo_brightboost1;
+    profile.halo_beam_min = legacy.halo_beam_min;
+    profile.halo_beam_max = legacy.halo_beam_max;
+    profile.halo_beam_size = legacy.halo_beam_size;
+    profile.halo_h_sharp = legacy.halo_h_sharp;
+    profile.halo_glow = legacy.halo_glow;
+    profile.halo_bloom = legacy.halo_bloom;
+    profile.halo_halation = legacy.halo_halation;
+    profile.halo_shadow_mask = legacy.halo_shadow_mask;
+    profile.halo_masksize = legacy.halo_masksize;
+    profile.halo_maskstr = legacy.halo_maskstr;
+    profile.halo_mcut = legacy.halo_mcut;
+    profile.halo_slotmask = legacy.halo_slotmask;
+    profile.halo_slotmask1 = legacy.halo_slotmask1;
+    profile.halo_double_slot = legacy.halo_double_slot;
+    profile.halo_smoothmask = legacy.halo_smoothmask;
+    profile.halo_zoom = legacy.halo_zoom;
+    profile.halo_intensity = legacy.halo_intensity;
+    profile.halo_corner_size = legacy.halo_corner_size;
+    profile.halo_curvature = legacy.halo_curvature;
+}
+
+fn populate_legacy_cathode_and_audio_fields(profile: &mut Profile, legacy: &LegacyConfig) {
+    profile.cathode_interference_enabled = legacy.cathode_interference_enabled;
+    profile.cathode_intensity = legacy.cathode_intensity;
+    profile.cathode_frequency = legacy.cathode_frequency;
+    profile.cathode_randomization = legacy.cathode_randomization;
+    profile.cathode_electricity_glow = legacy.cathode_electricity_glow;
+    profile.cathode_flicker_depth = legacy.cathode_flicker_depth;
+    profile.cathode_interference = legacy.cathode_interference;
+    profile.cathode_lightbulb_effect = legacy.cathode_lightbulb_effect;
+    profile.audio_source = legacy.audio_source.clone();
+    profile.audio_buffer_size = legacy.audio_buffer_size;
+    profile.audio_sample_rate = legacy.audio_sample_rate;
+    profile.audio_sample_format = legacy.audio_sample_format.clone();
+    profile.audio_filter = Some(legacy.replay.audio_filter.clone());
+    profile.master_volume = legacy.master_volume;
+    profile.popup_under_crt = legacy.popup_under_crt;
+}
+
+fn build_legacy_profile(legacy: &LegacyConfig) -> Profile {
+    let mut profile = Profile::default();
+    populate_legacy_crt_fields(&mut profile, legacy);
+    populate_legacy_frame_and_glass_fields(&mut profile, legacy);
+    populate_legacy_video_fields(&mut profile, legacy);
+    populate_legacy_halo_fields(&mut profile, legacy);
+    populate_legacy_cathode_and_audio_fields(&mut profile, legacy);
+    profile
+}
+
+fn resolve_legacy_profiles(legacy: &mut LegacyConfig) -> (BTreeMap<String, Profile>, String) {
+    let mut profiles = std::mem::take(&mut legacy.profiles);
+    let mut active_profile = std::mem::take(&mut legacy.active_profile);
+    if profiles.is_empty() {
+        profiles.insert("Default".to_string(), build_legacy_profile(legacy));
+        active_profile = "Default".to_string();
+    }
+    (profiles, active_profile)
+}
+
+fn resolve_legacy_halo_presets(
+    legacy: &mut LegacyConfig,
+) -> (BTreeMap<String, crate::app::models::HaloSettings>, String) {
+    let mut presets = std::mem::take(&mut legacy.halo_presets);
+    for (name, preset) in crate::app::models::HaloSettings::builtin_presets() {
+        presets.entry(name).or_insert(preset);
+    }
+    for preset in presets.values_mut() {
+        *preset = preset.sanitized();
+    }
+    let active = if presets.contains_key(&legacy.active_halo_preset) {
+        std::mem::take(&mut legacy.active_halo_preset)
+    } else {
+        crate::app::models::HALO_DEFAULT_PRESET.to_string()
+    };
+    (presets, active)
+}
+
+fn resolve_legacy_beam_presets(
+    legacy: &mut LegacyConfig,
+) -> (BTreeMap<String, crate::app::models::BeamMaskPreset>, String) {
+    let mut presets = std::mem::take(&mut legacy.beam_presets);
+    for (name, preset) in crate::app::models::BeamMaskPreset::builtin_presets() {
+        presets.entry(name).or_insert(preset);
+    }
+    for preset in presets.values_mut() {
+        *preset = preset.sanitized();
+    }
+    let active = if presets.contains_key(&legacy.active_beam_preset) {
+        std::mem::take(&mut legacy.active_beam_preset)
+    } else {
+        crate::app::models::BEAM_DEFAULT_PRESET.to_string()
+    };
+    (presets, active)
+}
+
+fn migrate_legacy_hardware_and_audio(cfg: &mut MichadameConfig, legacy: &mut LegacyConfig) {
+    cfg.replay = std::mem::take(&mut legacy.replay);
+    cfg.video_device = legacy.video_device.take();
+    cfg.usb_device = legacy.usb_device.take();
+    cfg.video_resolution = legacy.video_resolution;
+    cfg.video_framerate = legacy.video_framerate;
+    cfg.video_hwdec = legacy.video_hwdec;
+    cfg.reset_usb_on_startup = legacy.reset_usb_on_startup;
+    cfg.has_shown_first_run_warning = legacy.has_shown_first_run_warning;
+    cfg.audio_source = legacy.audio_source.take();
+    cfg.audio_buffer_size = legacy.audio_buffer_size;
+    cfg.audio_sample_rate = legacy.audio_sample_rate;
+    cfg.audio_sample_format = legacy.audio_sample_format.take();
+    cfg.master_volume = legacy.master_volume;
+}
+
+fn migrate_legacy_ocr_and_ui(cfg: &mut MichadameConfig, legacy: &mut LegacyConfig) {
+    cfg.ocr_backend = legacy.ocr_backend;
+    cfg.ocr_sticky_distance = legacy.ocr_sticky_distance;
+    cfg.ocr_hide_overlay = legacy.ocr_hide_overlay;
+    cfg.ocr_timeout_seconds = legacy.ocr_timeout_seconds;
+    cfg.ocr_constant_scanning = legacy.ocr_constant_scanning;
+    cfg.ocr_scan_interval_secs = legacy.ocr_scan_interval_secs;
+    cfg.ocr_max_dropoff_secs = legacy.ocr_max_dropoff_secs;
+    cfg.ocr_jitter_tolerance = legacy.ocr_jitter_tolerance;
+    cfg.default_halo = legacy.default_halo.take();
+    cfg.default_beam = legacy.default_beam.take();
+    cfg.default_cathode_interference = legacy.default_cathode_interference.take();
+    cfg.bank_current_tag = legacy.bank_current_tag.take();
+    cfg.bank_compact_mode = legacy.bank_compact_mode;
+    cfg.ui_scale = legacy.ui_scale;
+    cfg.popup_under_crt = legacy.popup_under_crt;
+    cfg.retro_pc_system = legacy.retro_pc_system;
+    cfg.gamescope_launcher_script = legacy.gamescope_launcher_script.take();
+    cfg.selected_steam_game = legacy.selected_steam_game.take();
+}
+
+fn migrate_legacy_subconfigs(cfg: &mut MichadameConfig, legacy: &mut LegacyConfig) {
+    cfg.twitch = std::mem::take(&mut legacy.twitch);
+    cfg.mic = std::mem::take(&mut legacy.mic);
+    cfg.webcam = std::mem::take(&mut legacy.webcam);
+    cfg.pc98 = std::mem::take(&mut legacy.pc98);
+    cfg.pc88 = std::mem::take(&mut legacy.pc88);
+    cfg.ps5 = std::mem::take(&mut legacy.ps5);
+    cfg.video_profile = legacy.video_profile.take();
+    cfg.gamescope_profile = legacy.gamescope_profile.take();
+    cfg.pc98_profile = legacy.pc98_profile.take();
+    cfg.pc88_profile = legacy.pc88_profile.take();
+    cfg.ps5_profile = legacy.ps5_profile.take();
+    let mut audio_reactive = std::mem::take(&mut legacy.audio_reactive);
+    audio_reactive.ensure_builtin_presets();
+    cfg.audio_reactive = audio_reactive;
+}
+
 impl From<LegacyConfig> for MichadameConfig {
-    fn from(legacy: LegacyConfig) -> Self {
-        let mut profiles = legacy.profiles;
-        let mut active_profile = legacy.active_profile;
+    fn from(mut legacy: LegacyConfig) -> Self {
+        let (profiles, active_profile) = resolve_legacy_profiles(&mut legacy);
+        let (halo_presets, active_halo_preset) = resolve_legacy_halo_presets(&mut legacy);
+        let (beam_presets, active_beam_preset) = resolve_legacy_beam_presets(&mut legacy);
 
-        if profiles.is_empty() {
-            let legacy_profile = Profile {
-                video_format_fourcc: legacy.video_format_fourcc,
-                crt_filter: legacy.crt_filter,
-                scaler_filter: legacy.scaler_filter,
-                color_range: legacy.color_range,
-                pixelate_filter_enabled: legacy.pixelate_filter_enabled,
-                crt_hard_scan: legacy.crt_hard_scan,
-                crt_warp_x: legacy.crt_warp_x,
-                crt_warp_y: legacy.crt_warp_y,
-                crt_shadow_mask: legacy.crt_shadow_mask,
-                crt_brightboost: legacy.crt_brightboost,
-                crt_hard_bloom_pix: legacy.crt_hard_bloom_pix,
-                crt_hard_bloom_scan: legacy.crt_hard_bloom_scan,
-                crt_bloom_amount: legacy.crt_bloom_amount,
-                crt_shape: legacy.crt_shape,
-                crt_hard_pix: legacy.crt_hard_pix,
-                use_magenta_background: legacy.use_magenta_background,
-                retro_pc_frame: legacy.retro_pc_frame,
-                retro_pc_frame_dark_mode: legacy.retro_pc_frame_dark_mode,
-                retro_pc_ambient_glow: legacy.retro_pc_ambient_glow,
-                retro_software_mouse: legacy.retro_software_mouse,
-                lights_off_night_mode: legacy.lights_off_night_mode,
-                realistic_light_switch: legacy.realistic_light_switch,
-                night_mode_glow_intensity: legacy.night_mode_glow_intensity,
-                crt_glass_enabled: legacy.crt_glass_enabled,
-                crt_glass_intensity: legacy.crt_glass_intensity,
-                crt_glass_glossiness: legacy.crt_glass_glossiness,
-                crt_glass_ceiling_light_enabled: legacy.crt_glass_ceiling_light_enabled,
-                crt_glass_photographer_enabled: legacy.crt_glass_photographer_enabled,
-                crt_glass_photographer_intensity: legacy.crt_glass_photographer_intensity,
-                crt_glass_flash_enabled: legacy.crt_glass_flash_enabled,
-                crt_glass_flash_intensity: legacy.crt_glass_flash_intensity,
-                horizontal_stretch: legacy.horizontal_stretch,
-                fsr1_sharpness: None,
-                median_filter_enabled: legacy.median_filter_enabled,
-                median_mix: legacy.median_mix,
-                deinterlace_filter_enabled: legacy.deinterlace_filter_enabled,
-                deinterlace_mode: legacy.deinterlace_mode,
-                deinterlace_blend: legacy.deinterlace_blend,
-                deinterlace_motion_threshold: legacy.deinterlace_motion_threshold,
-                deinterlace_line_spacing: legacy.deinterlace_line_spacing,
-                deinterlace_spatial_mix: legacy.deinterlace_spatial_mix,
-                vibrance: legacy.vibrance,
-                brightness: legacy.brightness,
-                gamma: legacy.gamma,
-                overscan_x: legacy.overscan_x,
-                overscan_y: legacy.overscan_y,
-                underscan_x: legacy.underscan_x,
-                underscan_y: legacy.underscan_y,
-                border_crop_left: None,
-                border_crop_right: None,
-                border_crop_top: None,
-                border_crop_bottom: None,
-                selected_crt_filter: legacy.selected_crt_filter,
-                active_halo_preset: None,
-                active_beam_preset: None,
-                halo_brightboost: legacy.halo_brightboost,
-                halo_brightboost1: legacy.halo_brightboost1,
-                halo_beam_min: legacy.halo_beam_min,
-                halo_beam_max: legacy.halo_beam_max,
-                halo_beam_size: legacy.halo_beam_size,
-                halo_h_sharp: legacy.halo_h_sharp,
-                halo_glow: legacy.halo_glow,
-                halo_bloom: legacy.halo_bloom,
-                halo_halation: legacy.halo_halation,
-                halo_shadow_mask: legacy.halo_shadow_mask,
-                halo_masksize: legacy.halo_masksize,
-                halo_maskstr: legacy.halo_maskstr,
-                halo_mcut: legacy.halo_mcut,
-                halo_slotmask: legacy.halo_slotmask,
-                halo_slotmask1: legacy.halo_slotmask1,
-                halo_double_slot: legacy.halo_double_slot,
-                halo_smoothmask: legacy.halo_smoothmask,
-                halo_zoom: legacy.halo_zoom,
-                halo_intensity: legacy.halo_intensity,
-                halo_corner_size: legacy.halo_corner_size,
-                halo_curvature: legacy.halo_curvature,
-                beam_frames_per_hz: None,
-                beam_target_hz: None,
-                beam_gamma: None,
-                beam_gain_vs_blur: None,
-                beam_fps_divisor: None,
-                beam_lcd_anti_retention: None,
-                beam_lcd_inversion_compensation_slew: None,
-                beam_scan_direction: None,
-                beam_splitscreen: None,
-                beam_splitscreen_x: None,
-                beam_splitscreen_y: None,
-                beam_splitscreen_border_px: None,
-                beam_splitscreen_match_brightness: None,
-                cathode_interference_enabled: legacy.cathode_interference_enabled,
-                cathode_intensity: legacy.cathode_intensity,
-                cathode_frequency: legacy.cathode_frequency,
-                cathode_randomization: legacy.cathode_randomization,
-                cathode_electricity_glow: legacy.cathode_electricity_glow,
-                cathode_flicker_depth: legacy.cathode_flicker_depth,
-                cathode_interference: legacy.cathode_interference,
-                cathode_lightbulb_effect: legacy.cathode_lightbulb_effect,
-                video_resolution: legacy.video_resolution,
-                video_framerate: legacy.video_framerate,
-                fft_filter_enabled: None,
-                fft_mask_save_name: None,
-                audio_source: legacy.audio_source.clone(),
-                audio_buffer_size: legacy.audio_buffer_size,
-                audio_sample_rate: legacy.audio_sample_rate,
-                audio_sample_format: legacy.audio_sample_format.clone(),
-                audio_filter: Some(legacy.replay.audio_filter.clone()),
-                master_volume: legacy.master_volume,
-                popup_under_crt: legacy.popup_under_crt,
-            };
-            profiles.insert("Default".to_string(), legacy_profile);
-            active_profile = "Default".to_string();
-        }
-
-        let mut halo_presets = legacy.halo_presets;
-        for (name, preset) in crate::app::models::HaloSettings::builtin_presets() {
-            halo_presets.entry(name).or_insert(preset);
-        }
-        for preset in halo_presets.values_mut() {
-            *preset = preset.sanitized();
-        }
-        let active_halo_preset = if halo_presets.contains_key(&legacy.active_halo_preset) {
-            legacy.active_halo_preset
-        } else {
-            crate::app::models::HALO_DEFAULT_PRESET.to_string()
-        };
-
-        let mut beam_presets = legacy.beam_presets;
-        for (name, preset) in crate::app::models::BeamMaskPreset::builtin_presets() {
-            beam_presets.entry(name).or_insert(preset);
-        }
-        for preset in beam_presets.values_mut() {
-            *preset = preset.sanitized();
-        }
-        let active_beam_preset = if beam_presets.contains_key(&legacy.active_beam_preset) {
-            legacy.active_beam_preset
-        } else {
-            crate::app::models::BEAM_DEFAULT_PRESET.to_string()
-        };
-
-        MichadameConfig {
-            replay: legacy.replay,
-            video_device: legacy.video_device,
-            usb_device: legacy.usb_device,
-            video_resolution: legacy.video_resolution,
-            video_framerate: legacy.video_framerate,
-            video_hwdec: legacy.video_hwdec,
-            reset_usb_on_startup: legacy.reset_usb_on_startup,
-            has_shown_first_run_warning: legacy.has_shown_first_run_warning,
-            audio_source: legacy.audio_source,
-            audio_buffer_size: legacy.audio_buffer_size,
-            audio_sample_rate: legacy.audio_sample_rate,
-            audio_sample_format: legacy.audio_sample_format,
-            master_volume: legacy.master_volume,
-            active_profile,
-            active_halo_preset,
-            active_beam_preset,
-            ocr_backend: legacy.ocr_backend,
-            ocr_sticky_distance: legacy.ocr_sticky_distance,
-            ocr_hide_overlay: legacy.ocr_hide_overlay,
-            ocr_timeout_seconds: legacy.ocr_timeout_seconds,
-            ocr_constant_scanning: legacy.ocr_constant_scanning,
-            ocr_scan_interval_secs: legacy.ocr_scan_interval_secs,
-            ocr_max_dropoff_secs: legacy.ocr_max_dropoff_secs,
-            ocr_jitter_tolerance: legacy.ocr_jitter_tolerance,
-            default_halo: legacy.default_halo,
-            default_beam: legacy.default_beam,
-            default_cathode_interference: legacy.default_cathode_interference,
-            bank_current_tag: legacy.bank_current_tag,
-            bank_compact_mode: legacy.bank_compact_mode,
-            ui_scale: legacy.ui_scale,
-            popup_under_crt: legacy.popup_under_crt,
-            retro_pc_system: legacy.retro_pc_system,
-            gamescope_launcher_script: legacy.gamescope_launcher_script,
-            selected_steam_game: legacy.selected_steam_game,
-            twitch: legacy.twitch,
-            mic: legacy.mic,
-            webcam: legacy.webcam,
-            pc98: legacy.pc98,
-            pc88: legacy.pc88,
-            ps5: legacy.ps5,
-            video_profile: legacy.video_profile,
-            gamescope_profile: legacy.gamescope_profile,
-            pc98_profile: legacy.pc98_profile,
-            pc88_profile: legacy.pc88_profile,
-            ps5_profile: legacy.ps5_profile,
-            audio_reactive: {
-                let mut ar = legacy.audio_reactive;
-                ar.ensure_builtin_presets();
-                ar
-            },
-            halo_presets,
-            beam_presets,
-            profiles,
-        }
+        let mut cfg = MichadameConfig::blank();
+        cfg.profiles = profiles;
+        cfg.active_profile = active_profile;
+        cfg.halo_presets = halo_presets;
+        cfg.active_halo_preset = active_halo_preset;
+        cfg.beam_presets = beam_presets;
+        cfg.active_beam_preset = active_beam_preset;
+        migrate_legacy_hardware_and_audio(&mut cfg, &mut legacy);
+        migrate_legacy_ocr_and_ui(&mut cfg, &mut legacy);
+        migrate_legacy_subconfigs(&mut cfg, &mut legacy);
+        cfg
     }
 }
 
@@ -605,16 +634,26 @@ mod tests {
         apply_config(&mut state, &loaded);
         let snapshot = state.mic.config.voice_changer.clone();
 
-        let mut hdmi_profile = Profile::default();
-        hdmi_profile.crt_hard_scan = Some(-8.0);
-        let mut video_profile = Profile::default();
-        video_profile.crt_hard_scan = Some(-10.0);
-        let mut gamescope_profile = Profile::default();
-        gamescope_profile.crt_hard_scan = Some(-6.0);
-        let mut pc98_profile = Profile::default();
-        pc98_profile.crt_hard_scan = Some(-12.0);
-        let mut pc88_profile = Profile::default();
-        pc88_profile.crt_hard_scan = Some(-14.0);
+        let hdmi_profile = Profile {
+            crt_hard_scan: Some(-8.0),
+            ..Default::default()
+        };
+        let video_profile = Profile {
+            crt_hard_scan: Some(-10.0),
+            ..Default::default()
+        };
+        let gamescope_profile = Profile {
+            crt_hard_scan: Some(-6.0),
+            ..Default::default()
+        };
+        let pc98_profile = Profile {
+            crt_hard_scan: Some(-12.0),
+            ..Default::default()
+        };
+        let pc88_profile = Profile {
+            crt_hard_scan: Some(-14.0),
+            ..Default::default()
+        };
 
         for profile in [
             &hdmi_profile,

@@ -15,13 +15,28 @@ pub const GAMESCOPE_FRAME_SIZE: usize =
 pub const PW_DUMP_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GamescopeNodeInfo {
     pub node_id: u32,
     pub width: u32,
     pub height: u32,
 }
 
-fn extract_format_dimensions(fmt: &serde_json::Value) -> Option<(u32, u32)> {
+impl GamescopeNodeInfo {
+    pub fn dimensions(&self) -> FrameDimensions {
+        FrameDimensions {
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+fn extract_format_dimensions(fmt: &serde_json::Value) -> Option<FrameDimensions> {
     let (w, h) = fmt["size"]["width"]
         .as_u64()
         .zip(fmt["size"]["height"].as_u64())
@@ -31,9 +46,29 @@ fn extract_format_dimensions(fmt: &serde_json::Value) -> Option<(u32, u32)> {
                 .zip(fmt["size"]["default"]["height"].as_u64())
         })?;
     if w > 0 && h > 0 && w <= 16384 && h <= 16384 {
-        Some((w as u32, h as u32))
+        Some(FrameDimensions {
+            width: w as u32,
+            height: h as u32,
+        })
     } else {
         None
+    }
+}
+
+fn is_gamescope_video_node(node: &serde_json::Value) -> bool {
+    let props = &node["info"]["props"];
+    props["node.name"].as_str() == Some("gamescope")
+        || (props["application.name"].as_str() == Some("gamescope")
+            && props["media.class"]
+                .as_str()
+                .is_none_or(|c| c.contains("Video")))
+}
+
+fn node_info_from_dims(node_id: u32, dims: FrameDimensions) -> GamescopeNodeInfo {
+    GamescopeNodeInfo {
+        node_id,
+        width: dims.width,
+        height: dims.height,
     }
 }
 
@@ -46,48 +81,66 @@ pub fn parse_gamescope_node_info(json_bytes: &[u8]) -> Option<GamescopeNodeInfo>
     let mut fallback_enum_match: Option<GamescopeNodeInfo> = None;
     let mut active_format_match: Option<GamescopeNodeInfo> = None;
 
-    for node in nodes {
-        let props = &node["info"]["props"];
-        let is_gamescope = props["node.name"].as_str() == Some("gamescope")
-            || (props["application.name"].as_str() == Some("gamescope")
-                && props["media.class"]
-                    .as_str()
-                    .map_or(true, |c| c.contains("Video")));
-        if !is_gamescope {
-            continue;
-        }
-
+    for node in nodes.iter().filter(|node| is_gamescope_video_node(node)) {
         let node_id = node["id"].as_u64().unwrap_or(0) as u32;
         let params = &node["info"]["params"];
 
-        // Prefer actively negotiated `Format` over `EnumFormat`
-        if let Some(formats) = params["Format"].as_array() {
-            for fmt in formats {
-                if let Some((width, height)) = extract_format_dimensions(fmt) {
-                    active_format_match = Some(GamescopeNodeInfo {
-                        node_id,
-                        width,
-                        height,
-                    });
-                }
-            }
+        if let Some(dims) = params["Format"].as_array().and_then(|formats| {
+            formats
+                .iter()
+                .filter_map(extract_format_dimensions)
+                .next_back()
+        }) {
+            active_format_match = Some(node_info_from_dims(node_id, dims));
         }
 
-        if let Some(formats) = params["EnumFormat"].as_array() {
-            for fmt in formats {
-                if let Some((width, height)) = extract_format_dimensions(fmt) {
-                    fallback_enum_match = Some(GamescopeNodeInfo {
-                        node_id,
-                        width,
-                        height,
-                    });
-                    break;
-                }
-            }
+        if let Some(dims) = params["EnumFormat"]
+            .as_array()
+            .and_then(|formats| formats.iter().find_map(extract_format_dimensions))
+        {
+            fallback_enum_match = Some(node_info_from_dims(node_id, dims));
         }
     }
 
     active_format_match.or(fallback_enum_match)
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_for_pw_dump_output(
+    child: &mut Child,
+    rx: &crossbeam_channel::Receiver<std::io::Result<Vec<u8>>>,
+    stop_signal: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop_signal.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            terminate_child(child);
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            tracing::debug!("pw-dump timed out after {:?}", timeout);
+            terminate_child(child);
+            return None;
+        }
+        let wait_slice = (deadline - now).min(Duration::from_millis(20));
+        match rx.recv_timeout(wait_slice) {
+            Ok(Ok(bytes)) => {
+                let _ = child.wait();
+                return Some(bytes);
+            }
+            Ok(Err(_)) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                let _ = child.wait();
+                return None;
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 /// Runs `pw-dump` with a bounded timeout and cancellation check so a hung PipeWire daemon
@@ -96,7 +149,7 @@ pub fn run_pw_dump_with_timeout(
     stop_signal: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
-    if stop_signal.map_or(false, |s| s.load(Ordering::Relaxed)) {
+    if stop_signal.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return None;
     }
 
@@ -114,35 +167,7 @@ pub fn run_pw_dump_with_timeout(
         let _ = tx.send(res);
     });
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        if stop_signal.map_or(false, |s| s.load(Ordering::Relaxed)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-
-        let now = Instant::now();
-        if now >= deadline {
-            tracing::debug!("pw-dump timed out after {:?}", timeout);
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-
-        let wait_slice = (deadline - now).min(Duration::from_millis(20));
-        match rx.recv_timeout(wait_slice) {
-            Ok(Ok(bytes)) => {
-                let _ = child.wait();
-                return Some(bytes);
-            }
-            Ok(Err(_)) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                let _ = child.wait();
-                return None;
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-        }
-    }
+    wait_for_pw_dump_output(&mut child, &rx, stop_signal, timeout)
 }
 
 pub fn get_gamescope_node_info_with_timeout(
@@ -170,9 +195,9 @@ pub fn detect_gamescope_resolution() -> (u32, u32) {
         .unwrap_or((GAMESCOPE_WIDTH, GAMESCOPE_HEIGHT))
 }
 
-pub fn rgba_frame_byte_size(width: u32, height: u32) -> Option<usize> {
-    (width as usize)
-        .checked_mul(height as usize)?
+pub fn rgba_frame_byte_size(dimensions: FrameDimensions) -> Option<usize> {
+    (dimensions.width as usize)
+        .checked_mul(dimensions.height as usize)?
         .checked_mul(4)
         .filter(|&sz| sz > 0)
 }
@@ -242,14 +267,274 @@ impl GamescopeVideoHandle {
 
     pub fn stop(&mut self) {
         self.stop_requested.store(true, Ordering::Relaxed);
-        if let Ok(mut lock) = self.child_process.lock() {
-            if let Some(mut child) = lock.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        kill_stored_child(&self.child_process);
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+struct VideoWorkerContext {
+    stop_requested: Arc<AtomicBool>,
+    child_process: Arc<Mutex<Option<Child>>>,
+    current_width: Arc<AtomicU32>,
+    current_height: Arc<AtomicU32>,
+    frame_sender: crossbeam_channel::Sender<Arc<RawFrame>>,
+    request_repaint: Arc<dyn Fn() + Send + Sync>,
+    color_range: Arc<std::sync::atomic::AtomicU8>,
+}
+
+struct ResolutionWatcherConfig {
+    stop_global: Arc<AtomicBool>,
+    pipe_stop: Arc<AtomicBool>,
+    resolution_changed: Arc<AtomicBool>,
+    child_process: Arc<Mutex<Option<Child>>>,
+    expected: FrameDimensions,
+}
+
+struct FramePumpSession {
+    dimensions: FrameDimensions,
+    frame_size: usize,
+    resolution_changed: Arc<AtomicBool>,
+}
+
+enum PipeStep {
+    Continue,
+    RetryWithBackoff,
+    Stop,
+}
+
+fn kill_stored_child(child_process: &Mutex<Option<Child>>) {
+    let Ok(mut lock) = child_process.lock() else {
+        return;
+    };
+    if let Some(mut child) = lock.take() {
+        terminate_child(&mut child);
+    }
+}
+
+fn kill_active_child_only(child_process: &Mutex<Option<Child>>) {
+    let Ok(mut lock) = child_process.lock() else {
+        return;
+    };
+    if let Some(ref mut child) = *lock {
+        let _ = child.kill();
+    }
+}
+
+fn spawn_gst_pipeline(
+    node_info: &GamescopeNodeInfo,
+) -> std::io::Result<Option<(Child, std::process::ChildStdout)>> {
+    let args = build_gst_pipeline_args(node_info);
+    let mut cmd = Command::new("gst-launch-1.0");
+    cmd.args(&args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::inherit());
+
+    let mut child = cmd.spawn()?;
+    match child.stdout.take() {
+        Some(stdout) => Ok(Some((child, stdout))),
+        None => {
+            terminate_child(&mut child);
+            Ok(None)
+        }
+    }
+}
+
+fn check_resolution_change(config: &ResolutionWatcherConfig) -> bool {
+    let Some(new_info) =
+        get_gamescope_node_info_with_timeout(Some(&config.pipe_stop), Duration::from_millis(250))
+    else {
+        return false;
+    };
+    if new_info.dimensions() == config.expected {
+        return false;
+    }
+    tracing::info!(
+        "Gamescope resolution changed from {}x{} to {}x{}; reconnecting pipeline",
+        config.expected.width,
+        config.expected.height,
+        new_info.width,
+        new_info.height
+    );
+    config.resolution_changed.store(true, Ordering::Release);
+    kill_active_child_only(&config.child_process);
+    true
+}
+
+fn spawn_resolution_watcher(config: ResolutionWatcherConfig) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("gamescope-res-check".to_string())
+        .spawn(move || {
+            while !config.stop_global.load(Ordering::Relaxed)
+                && !config.pipe_stop.load(Ordering::Relaxed)
+            {
+                if !sleep_cancelable(&config.pipe_stop, Duration::from_secs(2))
+                    || config.stop_global.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                if check_resolution_change(&config) {
+                    break;
+                }
+            }
+        })
+        .ok()
+}
+
+fn build_raw_frame(
+    dimensions: FrameDimensions,
+    data: Vec<u8>,
+    color_range: ColorRange,
+) -> Arc<RawFrame> {
+    Arc::new(RawFrame {
+        captured_at: crate::replay::now_us(),
+        rate: crate::replay::config::Rate {
+            num: GAMESCOPE_FPS,
+            den: 1,
+        },
+        width: dimensions.width,
+        height: dimensions.height,
+        data,
+        format: ffmpeg_next::format::Pixel::RGBA,
+        color_range,
+    })
+}
+
+fn read_and_dispatch_frame(
+    ctx: &VideoWorkerContext,
+    stdout: &mut std::process::ChildStdout,
+    session: &FramePumpSession,
+) -> bool {
+    let mut frame_data = checkout_frame_buffer(session.frame_size);
+    if let Err(e) = stdout.read_exact(&mut frame_data) {
+        recycle_frame_buffer(frame_data);
+        tracing::debug!("Gamescope video stream ended or read failed: {e}");
+        return false;
+    }
+    if session.resolution_changed.load(Ordering::Acquire) {
+        recycle_frame_buffer(frame_data);
+        return false;
+    }
+    let color_range = ColorRange::from_u8(ctx.color_range.load(Ordering::Relaxed));
+    let raw_frame = build_raw_frame(session.dimensions, frame_data, color_range);
+    if ctx.frame_sender.send(raw_frame).is_err() {
+        return false;
+    }
+    (ctx.request_repaint)();
+    true
+}
+
+fn finish_video_session(
+    ctx: &VideoWorkerContext,
+    pipe_stop: &AtomicBool,
+    resolution_changed: &AtomicBool,
+    watcher_handle: Option<JoinHandle<()>>,
+) -> PipeStep {
+    pipe_stop.store(true, Ordering::Relaxed);
+    kill_stored_child(&ctx.child_process);
+    if let Some(handle) = watcher_handle {
+        let _ = handle.join();
+    }
+    if ctx.stop_requested.load(Ordering::Relaxed) {
+        return PipeStep::Stop;
+    }
+    if !resolution_changed.load(Ordering::Acquire)
+        && !sleep_cancelable(&ctx.stop_requested, Duration::from_millis(300))
+    {
+        return PipeStep::Stop;
+    }
+    PipeStep::Continue
+}
+
+fn launch_gst_session_stdout(
+    ctx: &VideoWorkerContext,
+    node_info: &GamescopeNodeInfo,
+) -> std::result::Result<std::process::ChildStdout, PipeStep> {
+    let dimensions = node_info.dimensions();
+    ctx.current_width.store(dimensions.width, Ordering::Release);
+    ctx.current_height
+        .store(dimensions.height, Ordering::Release);
+    tracing::info!(
+        "Launching GStreamer pipewiresrc for gamescope node {} ({}x{} RGBA @ {GAMESCOPE_FPS}fps)...",
+        node_info.node_id,
+        dimensions.width,
+        dimensions.height
+    );
+    let (child, stdout) = match spawn_gst_pipeline(node_info) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Err(PipeStep::Continue),
+        Err(e) => {
+            tracing::warn!("Failed to spawn gst-launch-1.0 for gamescope: {e}");
+            return Err(PipeStep::RetryWithBackoff);
+        }
+    };
+    if let Ok(mut lock) = ctx.child_process.lock() {
+        *lock = Some(child);
+    }
+    Ok(stdout)
+}
+
+fn run_video_session(
+    ctx: &VideoWorkerContext,
+    node_info: GamescopeNodeInfo,
+    frame_size: usize,
+) -> PipeStep {
+    let mut stdout = match launch_gst_session_stdout(ctx, &node_info) {
+        Ok(stdout) => stdout,
+        Err(step) => return step,
+    };
+    let dimensions = node_info.dimensions();
+    let pipe_stop = Arc::new(AtomicBool::new(false));
+    let resolution_changed = Arc::new(AtomicBool::new(false));
+    let watcher_handle = spawn_resolution_watcher(ResolutionWatcherConfig {
+        stop_global: Arc::clone(&ctx.stop_requested),
+        pipe_stop: Arc::clone(&pipe_stop),
+        resolution_changed: Arc::clone(&resolution_changed),
+        child_process: Arc::clone(&ctx.child_process),
+        expected: dimensions,
+    });
+    let session = FramePumpSession {
+        dimensions,
+        frame_size,
+        resolution_changed: Arc::clone(&resolution_changed),
+    };
+    while !ctx.stop_requested.load(Ordering::Relaxed)
+        && !resolution_changed.load(Ordering::Acquire)
+        && read_and_dispatch_frame(ctx, &mut stdout, &session)
+    {}
+    finish_video_session(ctx, &pipe_stop, &resolution_changed, watcher_handle)
+}
+
+fn run_video_worker_loop(ctx: VideoWorkerContext) {
+    let mut backoff = Duration::from_millis(200);
+    while !ctx.stop_requested.load(Ordering::Relaxed) {
+        let Some(node_info) =
+            get_gamescope_node_info_with_timeout(Some(&ctx.stop_requested), PW_DUMP_TIMEOUT)
+        else {
+            if !sleep_cancelable(&ctx.stop_requested, backoff) {
+                break;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(1));
+            continue;
+        };
+
+        let Some(frame_size) = rgba_frame_byte_size(node_info.dimensions()) else {
+            if !sleep_cancelable(&ctx.stop_requested, backoff) {
+                break;
+            }
+            continue;
+        };
+
+        match run_video_session(&ctx, node_info, frame_size) {
+            PipeStep::Continue => backoff = Duration::from_millis(200),
+            PipeStep::RetryWithBackoff => {
+                if !sleep_cancelable(&ctx.stop_requested, backoff) {
+                    break;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+            PipeStep::Stop => break,
         }
     }
 }
@@ -264,180 +549,19 @@ pub fn start_gamescope_video(
     let current_width = Arc::new(AtomicU32::new(GAMESCOPE_WIDTH));
     let current_height = Arc::new(AtomicU32::new(GAMESCOPE_HEIGHT));
 
-    let stop_clone = stop_requested.clone();
-    let child_process_clone = child_process.clone();
-    let width_clone = current_width.clone();
-    let height_clone = current_height.clone();
+    let worker_ctx = VideoWorkerContext {
+        stop_requested: Arc::clone(&stop_requested),
+        child_process: Arc::clone(&child_process),
+        current_width: Arc::clone(&current_width),
+        current_height: Arc::clone(&current_height),
+        frame_sender,
+        request_repaint,
+        color_range,
+    };
 
     let thread_handle = thread::Builder::new()
         .name("gamescope-video-pipe".to_string())
-        .spawn(move || {
-            let mut backoff = Duration::from_millis(200);
-
-            while !stop_clone.load(Ordering::Relaxed) {
-                let Some(node_info) =
-                    get_gamescope_node_info_with_timeout(Some(&stop_clone), PW_DUMP_TIMEOUT)
-                else {
-                    if !sleep_cancelable(&stop_clone, backoff) {
-                        break;
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(1));
-                    continue;
-                };
-
-                let width = node_info.width;
-                let height = node_info.height;
-                let Some(frame_size) = rgba_frame_byte_size(width, height) else {
-                    if !sleep_cancelable(&stop_clone, backoff) {
-                        break;
-                    }
-                    continue;
-                };
-
-                width_clone.store(width, Ordering::Release);
-                height_clone.store(height, Ordering::Release);
-
-                tracing::info!(
-                    "Launching GStreamer pipewiresrc for gamescope node {} ({width}x{height} RGBA @ {GAMESCOPE_FPS}fps)...",
-                    node_info.node_id
-                );
-
-                let args = build_gst_pipeline_args(&node_info);
-                let mut cmd = Command::new("gst-launch-1.0");
-                cmd.args(&args);
-                cmd.stdout(Stdio::piped());
-                cmd.stderr(Stdio::inherit());
-
-                let mut child = match cmd.spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!("Failed to spawn gst-launch-1.0 for gamescope: {e}");
-                        if !sleep_cancelable(&stop_clone, backoff) {
-                            break;
-                        }
-                        backoff = (backoff * 2).min(Duration::from_secs(2));
-                        continue;
-                    }
-                };
-
-                let mut stdout = match child.stdout.take() {
-                    Some(s) => s,
-                    None => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        continue;
-                    }
-                };
-
-                if let Ok(mut lock) = child_process_clone.lock() {
-                    *lock = Some(child);
-                }
-
-                backoff = Duration::from_millis(200);
-                let pipe_stop = Arc::new(AtomicBool::new(false));
-                let resolution_changed = Arc::new(AtomicBool::new(false));
-
-                let watcher_handle = {
-                    let stop_global = Arc::clone(&stop_clone);
-                    let pipe_stop_bg = Arc::clone(&pipe_stop);
-                    let res_changed_bg = Arc::clone(&resolution_changed);
-                    let child_bg = Arc::clone(&child_process_clone);
-                    thread::Builder::new()
-                        .name("gamescope-res-check".to_string())
-                        .spawn(move || {
-                            while !stop_global.load(Ordering::Relaxed)
-                                && !pipe_stop_bg.load(Ordering::Relaxed)
-                            {
-                                if !sleep_cancelable(&pipe_stop_bg, Duration::from_secs(2))
-                                    || stop_global.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                if let Some(new_info) = get_gamescope_node_info_with_timeout(
-                                    Some(&pipe_stop_bg),
-                                    Duration::from_millis(250),
-                                ) {
-                                    if (new_info.width, new_info.height) != (width, height) {
-                                        tracing::info!(
-                                            "Gamescope resolution changed from {}x{} to {}x{}; reconnecting pipeline",
-                                            width,
-                                            height,
-                                            new_info.width,
-                                            new_info.height
-                                        );
-                                        res_changed_bg.store(true, Ordering::Release);
-                                        if let Ok(mut lock) = child_bg.lock() {
-                                            if let Some(ref mut c) = *lock {
-                                                let _ = c.kill();
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        })
-                        .ok()
-                };
-
-                while !stop_clone.load(Ordering::Relaxed)
-                    && !resolution_changed.load(Ordering::Acquire)
-                {
-                    let mut frame_data = checkout_frame_buffer(frame_size);
-                    match stdout.read_exact(&mut frame_data) {
-                        Ok(()) => {
-                            if resolution_changed.load(Ordering::Acquire) {
-                                recycle_frame_buffer(frame_data);
-                                break;
-                            }
-                            let raw_frame = Arc::new(RawFrame {
-                                captured_at: crate::replay::now_us(),
-                                rate: crate::replay::config::Rate {
-                                    num: GAMESCOPE_FPS,
-                                    den: 1,
-                                },
-                                width,
-                                height,
-                                data: frame_data,
-                                format: ffmpeg_next::format::Pixel::RGBA,
-                                color_range: ColorRange::from_u8(
-                                    color_range.load(Ordering::Relaxed),
-                                ),
-                            });
-
-                            if frame_sender.send(raw_frame).is_err() {
-                                break;
-                            }
-                            request_repaint();
-                        }
-                        Err(e) => {
-                            recycle_frame_buffer(frame_data);
-                            tracing::debug!("Gamescope video stream ended or read failed: {e}");
-                            break;
-                        }
-                    }
-                }
-
-                pipe_stop.store(true, Ordering::Relaxed);
-                if let Ok(mut lock) = child_process_clone.lock() {
-                    if let Some(mut c) = lock.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                }
-                if let Some(handle) = watcher_handle {
-                    let _ = handle.join();
-                }
-
-                if stop_clone.load(Ordering::Relaxed) {
-                    break;
-                }
-                if !resolution_changed.load(Ordering::Acquire)
-                    && !sleep_cancelable(&stop_clone, Duration::from_millis(300))
-                {
-                    break;
-                }
-            }
-        })
+        .spawn(move || run_video_worker_loop(worker_ctx))
         .context("Failed to spawn gamescope video worker thread")?;
 
     Ok(GamescopeVideoHandle {
@@ -536,7 +660,7 @@ mod tests {
             }
         );
         assert_eq!(
-            rgba_frame_byte_size(info_720p.width, info_720p.height),
+            rgba_frame_byte_size(info_720p.dimensions()),
             Some(1280 * 720 * 4)
         );
 
@@ -575,7 +699,7 @@ mod tests {
             }
         );
         assert_eq!(
-            rgba_frame_byte_size(info_1080p.width, info_1080p.height),
+            rgba_frame_byte_size(info_1080p.dimensions()),
             Some(1920 * 1080 * 4)
         );
     }

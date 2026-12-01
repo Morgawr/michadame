@@ -9,8 +9,8 @@ pub use init::init_app_state;
 pub use models::*;
 use std::collections::BTreeMap;
 use std::sync::{
-    atomic::{AtomicU64, AtomicU8, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+    Arc,
 };
 use std::time::Instant;
 
@@ -19,262 +19,49 @@ pub fn init_app_state_with_logo(
     steam_deck: bool,
     logo_rgba: Option<(u32, u32, Vec<u8>)>,
 ) -> AppState {
-    let Some((logo_w, logo_h, logo_bytes)) = logo_rgba else {
+    let Some((width, height, bytes)) = logo_rgba else {
         return init_app_state(cc, steam_deck);
     };
-
-    let mut state = AppState::default();
-    if steam_deck {
-        state.steam_deck = Some(crate::steam_deck::SteamDeckState::default());
-    }
-
-    let ctx_clone = cc.egui_ctx.clone();
-    crate::ui::setup_style(&ctx_clone);
-    if !steam_deck {
-        ctx_clone.options_mut(|o| o.zoom_with_keyboard = false);
-    }
-
-    let logo_color_image =
-        egui::ColorImage::from_rgba_unmultiplied([logo_w as usize, logo_h as usize], &logo_bytes);
-    let logo_texture = cc
-        .egui_ctx
-        .load_texture("logo", logo_color_image, Default::default());
-    state.logo_texture = Some(logo_texture);
-
-    let config_path = config::configuration_path(&state).ok();
-    match config_path
-        .as_ref()
-        .ok_or_else(|| "Could not locate configuration".to_string())
-        .and_then(|path| {
-            confy::load_path::<config::MichadameConfig>(path).map_err(|e| e.to_string())
-        }) {
-        Ok(loaded_cfg) => {
-            if let Some(ref path) = config_path {
-                config::persistence::create_rotating_backup(path);
-            }
-            config::apply_config(&mut state, &loaded_cfg);
-        }
-        Err(e) => {
-            let err_msg = e.to_string();
-            tracing::error!("Failed to load configuration: {}", err_msg);
-            if let Some(ref path) = config_path {
-                if let Some(quarantine) = config::persistence::quarantine_corrupted_config(path) {
-                    state.config_quarantine_path = Some(quarantine);
-                }
-            }
-            state.config_load_error = Some(err_msg);
-            let default_cfg = config::MichadameConfig::default();
-            config::apply_config(&mut state, &default_cfg);
-        }
-    }
-
-    if steam_deck {
-        crate::steam_deck::configure(&mut state, &cc.egui_ctx);
-    } else if let Some(manual) = state.ui.scale.manual {
-        cc.egui_ctx
-            .set_zoom_factor(crate::ui::scaling::sanitize_manual_scale(manual));
-    }
-
-    if let Ok(pitch_guard) = state.dict.pitch_db.lock() {
-        if let Some(ref pitch_db) = *pitch_guard {
-            let backfilled = state.bank.backfill_pitches(pitch_db);
-            if backfilled > 0 {
-                tracing::info!(
-                    "Backfilled pitch accents for {} existing mined words on startup",
-                    backfilled
-                );
-            }
-        }
-    }
-
-    crate::gamescope::steam::restore_steam_launch_wrappers();
-    state.steam_games = crate::gamescope::steam::scan_steam_games();
-    if let Some(ref selected) = state.selected_steam_game {
-        if !state.steam_games.iter().any(|g| &g.appid == selected) {
-            state.selected_steam_game = None;
-        }
-    }
-
-    let egui_ctx = cc.egui_ctx.clone();
-    state.ocr.start_worker(Some(egui_ctx.clone()));
-    if !steam_deck {
-        state.ps5.load_saved_psn_token();
-        let ps5_repaint_ctx = cc.egui_ctx.clone();
-        state.ps5.ensure_controller_monitor(Some(Arc::new(move || {
-            ps5_repaint_ctx.request_repaint();
-        })));
-
-        let (tx, rx) = crossbeam_channel::unbounded();
-        state.device_scan_receiver = Some(rx);
-        std::thread::spawn(move || {
-            let video_result = crate::devices::video::find_video_devices();
-            let audio_result = crate::devices::audio::find_audio_devices();
-            let usb_result = crate::devices::usb::find_usb_devices();
-
-            let result: crate::devices::DeviceScanResult = (|| {
-                let video_devices = video_result?;
-                let audio_sources = audio_result?;
-                let usb_devices = usb_result?;
-                Ok((video_devices, audio_sources, usb_devices))
-            })();
-
-            if let Err(e) = &result {
-                tracing::error!("Device scan failed: {:?}", e);
-            };
-            let _ = tx.send(result);
-            egui_ctx.request_repaint();
-        });
-    }
-
-    let video_texture = {
-        let tex_manager = cc.egui_ctx.tex_manager();
-        let tex_id = tex_manager.write().alloc(
-            "video_stream".to_string(),
-            egui::ImageData::Color(egui::ColorImage::new([1, 1], egui::Color32::BLACK).into()),
-            egui::TextureOptions::LINEAR,
-        );
-        egui::TextureHandle::new(tex_manager, tex_id)
-    };
-    state.video_texture = Some(video_texture);
-
-    if let Some(gl) = cc.gl.as_ref() {
-        state.crt_renderer = Some(Arc::new(Mutex::new(
-            crate::video::gpu::CrtFilterRenderer::new(gl),
-        )));
-        state.fft_filter = Some(Arc::new(Mutex::new(crate::video::gpu::FftFilter::new(gl))));
-    }
-
-    state
+    init::init_app_state_internal(
+        cc,
+        init::StartupLogo::Rgba {
+            width,
+            height,
+            bytes,
+        },
+        init::InitOptions {
+            steam_deck,
+            init_ps5_desktop: true,
+        },
+    )
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        let replay = crate::replay::Replay::default();
-        let mut twitch = crate::twitch::TwitchState::default();
-        twitch.audio_tap = Some(replay.audio.clone());
-        let (v4l2_format_probe_tx, v4l2_format_probe_rx) = crossbeam_channel::unbounded();
-        Self {
+macro_rules! blank_app_state {
+    ($replay:expr, $twitch:expr, $v4l2_tx:expr, $v4l2_rx:expr, $now:expr) => {
+        AppState {
             steam_deck: None,
-            replay,
-            hardware: HardwareState {
-                video_queue_drops: Arc::new(AtomicU64::new(0)),
-                audio_peak_amplitude: Arc::new(AtomicU64::new(0)),
-                audio_latency_ms: Arc::new(AtomicU64::new(0)),
-                audio_buffer_size: 1024,
-                audio_sample_rate: 48000,
-                audio_sample_format: "S16LE".to_string(),
-                master_volume: 1.0,
-                live_audio_peak: 0.0,
-                live_audio_db_peak: 0.0,
-                live_mic_peak: 0.0,
-                video_devices: Vec::new(),
-                usb_devices: Vec::new(),
-                selected_usb_device: None,
-                selected_video_device: String::new(),
-                audio_sources: Vec::new(),
-                selected_audio_source_name: None,
-                active_audio_stream: None,
-                supported_formats: Vec::new(),
-                selected_format_index: 0,
-                selected_resolution: (0, 0),
-                selected_framerate: 0,
-                video_hwdec: true,
-            },
-            ui: UiState {
-                debug_open: false,
-                is_fullscreen: false,
-                reset_usb_on_startup: false,
-                show_first_run_dialog: false,
-                show_quit_dialog: false,
-                show_stop_stream_dialog: false,
-                video_window_open: false,
-                control_window_open: true,
-                studio_window_open: false,
-                dismissed_config_error: false,
-                active_settings_tab: crate::app::models::SettingsTab::default(),
-                config_save_pending: false,
-                config_save_deadline: None,
-                in_egui_frame: false,
-                any_pointer_down: false,
-                is_window_focused: true,
-                last_cursor_grab: None,
-                last_cursor_visible: None,
-                file_dialog_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                scale: Default::default(),
-            },
-            crt: CrtSettings {
-                hard_scan: -8.0,
-                warp_x: 0.031,
-                warp_y: 0.041,
-                shadow_mask: 3.0,
-                brightboost: 1.0,
-                hard_bloom_pix: -1.5,
-                hard_bloom_scan: -2.0,
-                bloom_amount: 0.15,
-                shape: 2.0,
-                hard_pix: -3.0,
-            },
-            halo: crate::app::models::HaloSettings::default(),
-            halo_defaults: crate::app::models::HaloSettings::default(),
-            halo_presets: crate::app::models::HaloSettings::builtin_presets(),
-            active_halo_preset: crate::app::models::HALO_DEFAULT_PRESET.to_string(),
+            replay: $replay,
+            hardware: HardwareState::default(),
+            ui: UiState::default(),
+            crt: CrtSettings::default(),
+            halo: HaloSettings::default(),
+            halo_defaults: HaloSettings::default(),
+            halo_presets: BTreeMap::new(),
+            active_halo_preset: String::new(),
             new_halo_preset_name: String::new(),
-            beam: crate::app::models::BeamSettings::default(),
-            beam_defaults: crate::app::models::BeamSettings::default(),
-            beam_presets: crate::app::models::BeamMaskPreset::builtin_presets(),
-            active_beam_preset: crate::app::models::BEAM_DEFAULT_PRESET.to_string(),
+            beam: BeamSettings::default(),
+            beam_defaults: BeamSettings::default(),
+            beam_presets: BTreeMap::new(),
+            active_beam_preset: String::new(),
             new_beam_preset_name: String::new(),
-            beam_lockstep: crate::app::models::BeamLockstepState::default(),
-            ps5_framegen_pacer: crate::app::models::Ps5FrameGenPacer::default(),
-            cathode_interference: crate::app::models::CathodeInterferenceSettings::default(),
-            cathode_interference_defaults: crate::app::models::CathodeInterferenceSettings::default(
-            ),
-            audio_reactive: crate::app::models::AudioReactiveConfig::default(),
-            audio_reactive_runtime: crate::app::models::AudioReactiveRuntime::default(),
+            beam_lockstep: BeamLockstepState::default(),
+            ps5_framegen_pacer: Ps5FrameGenPacer::default(),
+            cathode_interference: CathodeInterferenceSettings::default(),
+            cathode_interference_defaults: CathodeInterferenceSettings::default(),
+            audio_reactive: AudioReactiveConfig::default(),
+            audio_reactive_runtime: AudioReactiveRuntime::default(),
             selected_crt_filter: CrtFilter::Lottes,
-            video: VideoSettings {
-                pixelate_filter_enabled: false,
-                use_magenta_background: false,
-                retro_pc_frame: false,
-                retro_pc_frame_dark_mode: false,
-                retro_pc_ambient_glow: 0.55,
-                retro_software_mouse: false,
-                lights_off_night_mode: false,
-                realistic_light_switch: false,
-                light_switch_flicker_start: None,
-                night_mode_glow_intensity: 0.0,
-                crt_glass_enabled: false,
-                crt_glass_intensity: 0.25,
-                crt_glass_glossiness: 0.50,
-                crt_glass_ceiling_light_enabled: true,
-                crt_glass_photographer_enabled: false,
-                crt_glass_photographer_intensity: 0.50,
-                crt_glass_flash_enabled: false,
-                crt_glass_flash_intensity: 0.70,
-                horizontal_stretch: 1.0,
-                fsr1_sharpness: crate::video::gpu::DEFAULT_FSR1_SHARPNESS,
-                median_filter_enabled: false,
-                median_mix: 1.0,
-                deinterlace_filter_enabled: false,
-                deinterlace_mode: 0,
-                deinterlace_blend: 0.5,
-                deinterlace_motion_threshold: 0.08,
-                deinterlace_line_spacing: 1.0,
-                deinterlace_spatial_mix: 0.75,
-                vibrance: 1.0,
-                brightness: 1.0,
-                gamma: 1.0,
-                overscan_x: 0.0,
-                overscan_y: 0.0,
-                underscan_x: 0.0,
-                underscan_y: 0.0,
-                border_crop_left: 0.0,
-                border_crop_right: 0.0,
-                border_crop_top: 0.0,
-                border_crop_bottom: 0.0,
-                fft_filter_enabled: false,
-                fft_mask_window_open: false,
-            },
+            video: VideoSettings::default(),
             toasts: egui_toast::Toasts::new()
                 .anchor(egui::Align2::LEFT_TOP, (10.0, 10.0))
                 .direction(egui::Direction::TopDown),
@@ -292,16 +79,16 @@ impl Default for AppState {
             webcam_format_probe_gen: 0,
             capture_format_probing: false,
             webcam_format_probing: false,
-            v4l2_format_probe_tx,
-            v4l2_format_probe_rx,
+            v4l2_format_probe_tx: $v4l2_tx,
+            v4l2_format_probe_rx: $v4l2_rx,
             pending_audio_stream: None,
             device_scan_receiver: None,
             logo_texture: None,
             gui_fps: 0.0,
             video_fps: 0.0,
-            last_fps_check: Instant::now(),
+            last_fps_check: $now,
             frames_since_last_check: 0,
-            last_video_fps_check: Instant::now(),
+            last_video_fps_check: $now,
             video_frames_since_last_check: 0,
             last_window_title: String::new(),
             next_gui_frame_time: None,
@@ -311,18 +98,14 @@ impl Default for AppState {
             crt_renderer: None,
             fullscreen_toggle_frame_count: None,
             latest_frame: None,
-            profiles: {
-                let mut p = BTreeMap::new();
-                p.insert("Default".to_string(), config::Profile::default());
-                p
-            },
-            active_profile: "Default".to_string(),
+            profiles: BTreeMap::new(),
+            active_profile: String::new(),
             new_profile_name: String::new(),
             video_profile: config::Profile::default(),
             gamescope_profile: config::Profile::default(),
-            pc98_profile: config::models::default_pc98_profile(),
-            pc88_profile: config::models::default_pc88_profile(),
-            ps5_profile: config::models::default_ps5_profile(),
+            pc98_profile: config::Profile::default(),
+            pc88_profile: config::Profile::default(),
+            ps5_profile: config::Profile::default(),
             previous_normal_profile: None,
             previous_gamescope_normal_profile: None,
             previous_pc98_normal_profile: None,
@@ -351,9 +134,9 @@ impl Default for AppState {
             ocr: crate::ocr::OcrState::default(),
             dict: crate::dict::DictState::default(),
             bank: crate::bank::BankState::default(),
-            twitch,
-            mic: crate::app::models::MicState::default(),
-            webcam: crate::app::models::WebcamState::default(),
+            twitch: $twitch,
+            mic: MicState::default(),
+            webcam: WebcamState::default(),
             whiteboard: crate::ui::whiteboard::WhiteboardState::default(),
             screenshot: crate::screenshot::ScreenshotState::default(),
             replay_scrub: crate::ui::replay_scrub::ReplayScrubState::default(),
@@ -361,6 +144,39 @@ impl Default for AppState {
             config_load_error: None,
             config_quarantine_path: None,
         }
+    };
+}
+
+fn apply_default_app_state_fields(state: &mut AppState) {
+    state.halo_presets = HaloSettings::builtin_presets();
+    state.active_halo_preset = HALO_DEFAULT_PRESET.to_string();
+    state.beam_presets = BeamMaskPreset::builtin_presets();
+    state.active_beam_preset = BEAM_DEFAULT_PRESET.to_string();
+    state
+        .profiles
+        .insert("Default".to_string(), config::Profile::default());
+    state.active_profile = "Default".to_string();
+    state.pc98_profile = config::models::default_pc98_profile();
+    state.pc88_profile = config::models::default_pc88_profile();
+    state.ps5_profile = config::models::default_ps5_profile();
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let replay = crate::replay::Replay::default();
+        let mut twitch = crate::twitch::TwitchState::default();
+        twitch.audio_tap = Some(replay.audio.clone());
+        let (v4l2_format_probe_tx, v4l2_format_probe_rx) = crossbeam_channel::unbounded();
+        let now = Instant::now();
+        let mut state = blank_app_state!(
+            replay,
+            twitch,
+            v4l2_format_probe_tx,
+            v4l2_format_probe_rx,
+            now
+        );
+        apply_default_app_state_fields(&mut state);
+        state
     }
 }
 
@@ -421,29 +237,8 @@ impl AppState {
         ctx: Option<&egui::Context>,
     ) -> bool {
         let scan_successful = match result {
-            Ok((video_devices, audio_sources, usb_devices)) => {
-                self.hardware.video_devices = video_devices;
-                self.hardware.selected_video_device = self
-                    .hardware
-                    .video_devices
-                    .first()
-                    .cloned()
-                    .unwrap_or_default();
-                self.hardware.audio_sources = audio_sources;
-                self.hardware.usb_devices = usb_devices;
-
-                if !cfg!(test) {
-                    if let Some(cfg) = self.loaded_config_base.clone() {
-                        config::apply_hardware_devices_from_config(self, &cfg);
-                    } else if let Ok(cfg) =
-                        confy::load::<config::MichadameConfig>("michadame", None)
-                    {
-                        config::apply_hardware_devices_from_config(self, &cfg);
-                    }
-                }
-                self.sync_mic_stream();
-                self.sync_webcam_stream(ctx);
-                self.info("Devices loaded successfully.");
+            Ok(scanned) => {
+                self.apply_scanned_devices(scanned, ctx);
                 true
             }
             Err(e) => {
@@ -453,6 +248,38 @@ impl AppState {
         };
         self.device_scan_receiver = None;
         scan_successful
+    }
+
+    fn apply_scanned_devices(
+        &mut self,
+        scanned: devices::DeviceScanResultData,
+        ctx: Option<&egui::Context>,
+    ) {
+        let (video_devices, audio_sources, usb_devices) = scanned;
+        self.hardware.video_devices = video_devices;
+        self.hardware.selected_video_device = self
+            .hardware
+            .video_devices
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        self.hardware.audio_sources = audio_sources;
+        self.hardware.usb_devices = usb_devices;
+
+        if !cfg!(test) {
+            self.apply_saved_hardware_devices();
+        }
+        self.sync_mic_stream();
+        self.sync_webcam_stream(ctx);
+        self.info("Devices loaded successfully.");
+    }
+
+    fn apply_saved_hardware_devices(&mut self) {
+        if let Some(cfg) = self.loaded_config_base.clone() {
+            config::apply_hardware_devices_from_config(self, &cfg);
+        } else if let Ok(cfg) = confy::load::<config::MichadameConfig>("michadame", None) {
+            config::apply_hardware_devices_from_config(self, &cfg);
+        }
     }
 
     pub fn clear_ocr(&mut self) {
@@ -554,6 +381,31 @@ impl AppState {
         if !self.ui.video_window_open {
             return;
         }
+        let scene = self.build_photo_scene_context();
+        if self.screenshot.request(mode, scene) {
+            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    fn resolve_screenshot_warp(&self, filter: CrtFilter) -> [f32; 2] {
+        match filter {
+            CrtFilter::Lottes => [self.crt.warp_x, self.crt.warp_y],
+            CrtFilter::Halo if self.halo.curvature => [0.031, 0.041],
+            CrtFilter::Beam if self.beam.curvature => [self.beam.warp_x, self.beam.warp_y],
+            _ => [0.0, 0.0],
+        }
+    }
+
+    fn resolve_screenshot_corner_size(&self, filter: CrtFilter) -> f32 {
+        match filter {
+            CrtFilter::Halo => self.halo.corner_size,
+            CrtFilter::Beam => self.beam.corner_size,
+            _ => 0.0,
+        }
+    }
+
+    fn build_photo_scene_context(&self) -> crate::screenshot::PhotoSceneContext {
         let filter = crate::ui::video_player::resolve_paint_crt_filter(
             CrtFilter::from_u8(self.crt_filter.load(Ordering::Relaxed)),
             true,
@@ -563,30 +415,20 @@ impl AppState {
         let dark_room = night_mode_active
             || self.video.lights_off_night_mode
             || (is_crt_on && self.video.retro_pc_frame_dark_mode);
-        let warp = match filter {
-            CrtFilter::Lottes => [self.crt.warp_x, self.crt.warp_y],
-            CrtFilter::Halo if self.halo.curvature => [0.031, 0.041],
-            CrtFilter::Beam if self.beam.curvature => [self.beam.warp_x, self.beam.warp_y],
-            _ => [0.0, 0.0],
+        let window_title = if self.last_window_title.is_empty() {
+            "Michadame".to_string()
+        } else {
+            self.last_window_title.clone()
         };
-        let corner_size = match filter {
-            CrtFilter::Halo => self.halo.corner_size,
-            CrtFilter::Beam => self.beam.corner_size,
-            _ => 0.0,
-        };
-        let scene = crate::screenshot::PhotoSceneContext {
+        crate::screenshot::PhotoSceneContext {
             crt_filter: filter,
             dark_room,
             retro_pc_frame_already_drawn: false,
             crt_glass_already_drawn: self.video.crt_glass_enabled,
             is_fullscreen: self.ui.is_fullscreen,
-            window_title: if self.last_window_title.is_empty() {
-                "Michadame".to_string()
-            } else {
-                self.last_window_title.clone()
-            },
-            warp,
-            corner_size,
+            window_title,
+            warp: self.resolve_screenshot_warp(filter),
+            corner_size: self.resolve_screenshot_corner_size(filter),
             border_crop: [
                 self.video.border_crop_left,
                 self.video.border_crop_right,
@@ -595,10 +437,6 @@ impl AppState {
             ],
             halo: self.halo.clone(),
             beam: self.beam.clone(),
-        };
-        if self.screenshot.request(mode, scene) {
-            ctx.request_repaint();
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 
@@ -679,20 +517,20 @@ impl AppState {
             return;
         }
 
-        let term_entry =
-            crate::bank::entry_from_json(&entry.term, &entry.reading, &entry.definition_json);
+        let term_entry = crate::bank::entry_from_meta(entry);
         let def = if let Some(e) = term_entry {
             crate::dict::render::compact_definition_for_chat(&e)
         } else {
             entry.definition_text.clone()
         };
 
-        let (msg1, msg2) = crate::dict::render::format_mined_chat_messages(
-            &entry.term,
-            &entry.reading,
-            &entry.sentence,
-            &def,
-        );
+        let (msg1, msg2) =
+            crate::dict::render::format_mined_chat_messages(&crate::dict::render::MinedChatInput {
+                term: entry.term.clone(),
+                reading: entry.reading.clone(),
+                sentence: entry.sentence.clone(),
+                definition: def,
+            });
 
         self.twitch.send_chat_message(&msg1);
         self.twitch.send_chat_message(&msg2);
@@ -703,92 +541,62 @@ impl AppState {
     /// If a dictionary popup is open or the transparent whiteboard is open, the OCR expiration
     /// timer is stopped so scans and popups aren't cleared out from under the user.
     pub fn handle_ocr_timeout(&mut self, ctx: &egui::Context) -> bool {
-        let mut repaint_requested = false;
         if self.whiteboard.open {
-            let now = Instant::now();
-            if let Some(prev_tick) = self.ocr.last_pause_tick {
-                let delta = now.saturating_duration_since(prev_tick);
-                if let Some(ref mut scan_time) = self.ocr.last_scan_time {
-                    *scan_time += delta;
-                }
-                if let Some(ref mut popup) = self.dict.popup {
-                    popup.touch_all_hover_times(now);
-                }
-            }
-            self.ocr.last_pause_tick = Some(now);
+            self.pause_ocr_timers_for_whiteboard();
             return false;
         }
         self.ocr.last_pause_tick = None;
 
-        if self.ocr.is_constant_scanning_active() {
+        if self.ocr.is_constant_scanning_active() || self.dict.popup.is_some() {
             return false;
         }
 
-        if self.dict.popup.is_none() {
-            if self.ocr.is_expired() {
-                self.clear_ocr();
-                repaint_requested = true;
-            } else if let Some(remaining) = self.ocr.remaining_time() {
-                ctx.request_repaint_after(remaining);
-            }
+        if self.ocr.is_expired() {
+            self.clear_ocr();
+            return true;
         }
-        repaint_requested
+        if let Some(remaining) = self.ocr.remaining_time() {
+            ctx.request_repaint_after(remaining);
+        }
+        false
     }
 
-    /// Drives persistent background OCR scanning when `LocalScreenAi` and `constant_scanning` are enabled.
-    ///
-    /// Automatically pauses when:
-    /// - The dictionary popup is open (`self.dict.popup.is_some()`)
-    /// - The cursor is hovering over a visible OCR box (`self.ocr.is_box_hovered && !self.ocr.hide_overlay`)
-    /// - The drawing whiteboard is open (`self.whiteboard.open`)
-    pub fn handle_constant_ocr_scanning(&mut self, ctx: &egui::Context) -> bool {
-        if !self.ocr.is_constant_scanning_active() || !self.ui.video_window_open {
-            self.ocr.next_constant_scan_time = None;
-            self.ocr.was_constant_scan_paused = false;
-            return false;
+    fn pause_ocr_timers_for_whiteboard(&mut self) {
+        let now = Instant::now();
+        if let Some(prev_tick) = self.ocr.last_pause_tick {
+            let delta = now.saturating_duration_since(prev_tick);
+            if let Some(ref mut scan_time) = self.ocr.last_scan_time {
+                *scan_time += delta;
+            }
+            if let Some(ref mut popup) = self.dict.popup {
+                popup.touch_all_hover_times(now);
+            }
         }
+        self.ocr.last_pause_tick = Some(now);
+    }
 
-        // Wait if local model is not installed or is currently syncing
-        if self.ocr.screen_ai_installed_metadata.is_none()
-            || self.ocr.is_syncing_screen_ai.load(Ordering::Relaxed)
-        {
-            self.ocr.next_constant_scan_time = None;
-            return false;
-        }
-
-        let is_paused = self.dict.popup.is_some()
+    fn is_constant_ocr_paused(&self) -> bool {
+        self.dict.popup.is_some()
             || (self.ocr.is_box_hovered && !self.ocr.hide_overlay)
-            || self.whiteboard.open;
-        if is_paused {
-            self.ocr.was_constant_scan_paused = true;
-            self.ocr.next_constant_scan_time = None;
-            return false;
-        }
+            || self.whiteboard.open
+    }
 
-        // If we just resumed from a pause (popup closed / unhovered / whiteboard closed),
-        // reset backoff and schedule the next scan after the base interval.
-        if self.ocr.was_constant_scan_paused {
-            self.ocr.was_constant_scan_paused = false;
-            self.ocr.consecutive_same_scans = 0;
-            let safe_interval = if self.ocr.scan_interval_secs.is_finite() {
-                self.ocr.scan_interval_secs
-            } else {
-                crate::ocr::models::DEFAULT_SCAN_INTERVAL_SECS
-            };
-            let delay = std::time::Duration::from_secs_f32(safe_interval.clamp(
-                crate::ocr::models::MIN_SCAN_INTERVAL_SECS,
-                crate::ocr::models::MAX_SCAN_INTERVAL_SECS,
-            ));
-            self.ocr.next_constant_scan_time = Some(Instant::now() + delay);
-        }
+    fn schedule_resumed_constant_ocr_scan(&mut self) {
+        self.ocr.was_constant_scan_paused = false;
+        self.ocr.consecutive_same_scans = 0;
+        let safe_interval = if self.ocr.scan_interval_secs.is_finite() {
+            self.ocr.scan_interval_secs
+        } else {
+            crate::ocr::models::DEFAULT_SCAN_INTERVAL_SECS
+        };
+        let delay = std::time::Duration::from_secs_f32(safe_interval.clamp(
+            crate::ocr::models::MIN_SCAN_INTERVAL_SECS,
+            crate::ocr::models::MAX_SCAN_INTERVAL_SECS,
+        ));
+        self.ocr.next_constant_scan_time = Some(Instant::now() + delay);
+    }
 
-        // Do not schedule or trigger while a capture or worker scan is already in flight
-        if self.ocr.is_processing.load(Ordering::Acquire)
-            || self.ocr.capture_requested.load(Ordering::Acquire)
-        {
-            return false;
-        }
-
+    fn trigger_or_schedule_constant_ocr(&mut self, ctx: &egui::Context) -> bool {
         let now = Instant::now();
         match self.ocr.next_constant_scan_time {
             Some(target) if now < target => {
@@ -808,12 +616,59 @@ impl AppState {
         }
     }
 
+    /// Drives persistent background OCR scanning when `LocalScreenAi` and `constant_scanning` are enabled.
+    ///
+    /// Automatically pauses when:
+    /// - The dictionary popup is open (`self.dict.popup.is_some()`)
+    /// - The cursor is hovering over a visible OCR box (`self.ocr.is_box_hovered && !self.ocr.hide_overlay`)
+    /// - The drawing whiteboard is open (`self.whiteboard.open`)
+    pub fn handle_constant_ocr_scanning(&mut self, ctx: &egui::Context) -> bool {
+        if !self.ocr.is_constant_scanning_active() || !self.ui.video_window_open {
+            self.ocr.next_constant_scan_time = None;
+            self.ocr.was_constant_scan_paused = false;
+            return false;
+        }
+        if self.ocr.screen_ai_installed_metadata.is_none()
+            || self.ocr.is_syncing_screen_ai.load(Ordering::Relaxed)
+        {
+            self.ocr.next_constant_scan_time = None;
+            return false;
+        }
+        if self.is_constant_ocr_paused() {
+            self.ocr.was_constant_scan_paused = true;
+            self.ocr.next_constant_scan_time = None;
+            return false;
+        }
+        if self.ocr.was_constant_scan_paused {
+            self.schedule_resumed_constant_ocr_scan();
+        }
+        if self.ocr.is_processing.load(Ordering::Acquire)
+            || self.ocr.capture_requested.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.trigger_or_schedule_constant_ocr(ctx)
+    }
+
     pub fn update_fps_counters(&mut self, ctx: &egui::Context) {
         self.frames_since_last_check += 1;
         let now = Instant::now();
-        let elapsed_secs = (now - self.last_fps_check).as_secs_f32();
-        let mut updated = false;
+        let updated = self.refresh_fps_samples(now);
+        if !updated && !self.last_window_title.is_empty() {
+            return;
+        }
 
+        self.maybe_log_steam_deck_fps(now);
+        let title = self.format_window_title();
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    fn refresh_fps_samples(&mut self, now: Instant) -> bool {
+        let mut updated = false;
+        let elapsed_secs = (now - self.last_fps_check).as_secs_f32();
         if elapsed_secs >= 1.0 {
             self.gui_fps = self.frames_since_last_check as f32 / elapsed_secs;
             self.last_fps_check = now;
@@ -828,81 +683,73 @@ impl AppState {
             self.video_frames_since_last_check = 0;
             updated = true;
         }
+        updated
+    }
 
-        if !updated && !self.last_window_title.is_empty() {
+    fn maybe_log_steam_deck_fps(&mut self, now: Instant) {
+        let Some(deck) = &mut self.steam_deck else {
             return;
+        };
+        if deck
+            .last_frame_stats_log
+            .is_none_or(|last| now.duration_since(last).as_secs() >= 10)
+        {
+            deck.last_frame_stats_log = Some(now);
+            tracing::info!(
+                "Steam Deck frame rates: UI={:.1} FPS, capture={:.1} FPS, UI limit={} FPS",
+                self.gui_fps,
+                self.video_fps,
+                if self.ui.video_window_open { 60 } else { 30 }
+            );
         }
+    }
 
-        if let Some(deck) = &mut self.steam_deck {
-            if deck
-                .last_frame_stats_log
-                .is_none_or(|last| now.duration_since(last).as_secs() >= 10)
-            {
-                deck.last_frame_stats_log = Some(now);
-                tracing::info!(
-                    "Steam Deck frame rates: UI={:.1} FPS, capture={:.1} FPS, UI limit={} FPS",
-                    self.gui_fps,
-                    self.video_fps,
-                    if self.ui.video_window_open { 60 } else { 30 }
-                );
-            }
-        }
-
-        let audio_latency = self.hardware.audio_latency_ms.load(Ordering::Relaxed);
-
-        let title = if let Some(player) = &self.video_player {
+    fn active_source_title_label(&self) -> Option<String> {
+        if let Some(player) = &self.video_player {
             let filename = player
                 .file_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Video File".to_string());
-            format!(
-                "Michadame Viewer | {} | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
-                filename, self.gui_fps, self.video_fps, audio_latency
-            )
-        } else if let Some(hook) = &self.gamescope_hook {
-            if hook.is_active {
-                let res = hook.resolution();
-                format!(
-                    "Michadame Viewer | Gamescope ({}x{}) | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
-                    res.0, res.1, self.gui_fps, self.video_fps, audio_latency
-                )
-            } else {
-                format!(
-                    "Michadame Viewer | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
-                    self.gui_fps, self.video_fps, audio_latency
-                )
-            }
-        } else if self.pc98.is_active {
-            format!(
-                "Michadame Viewer | NEC PC-98 ({}x{}) | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
-                self.pc98.resolution.0, self.pc98.resolution.1, self.gui_fps, self.video_fps, audio_latency
-            )
-        } else if self.pc88.is_active {
-            format!(
-                "Michadame Viewer | NEC PC-88 ({}x{}) | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
-                self.pc88.resolution.0, self.pc88.resolution.1, self.gui_fps, self.video_fps, audio_latency
-            )
-        } else if self.ps5.is_active {
+            return Some(filename);
+        }
+        if let Some(hook) = &self.gamescope_hook {
+            return hook.is_active.then(|| {
+                let (w, h) = hook.resolution();
+                format!("Gamescope ({w}x{h})")
+            });
+        }
+        if self.pc98.is_active {
+            let (w, h) = self.pc98.resolution;
+            return Some(format!("NEC PC-98 ({w}x{h})"));
+        }
+        if self.pc88.is_active {
+            let (w, h) = self.pc88.resolution;
+            return Some(format!("NEC PC-88 ({w}x{h})"));
+        }
+        if self.ps5.is_active {
             let name = if self.ps5.connected_console_name.is_empty() {
                 "PS5 Remote Play"
             } else {
                 &self.ps5.connected_console_name
             };
-            format!(
-                "Michadame Viewer | {} ({}x{}) | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
-                name, self.ps5.resolution.0, self.ps5.resolution.1, self.gui_fps, self.video_fps, audio_latency
-            )
-        } else {
-            format!(
+            let (w, h) = self.ps5.resolution;
+            return Some(format!("{name} ({w}x{h})"));
+        }
+        None
+    }
+
+    fn format_window_title(&self) -> String {
+        let audio_latency = self.hardware.audio_latency_ms.load(Ordering::Relaxed);
+        match self.active_source_title_label() {
+            Some(label) => format!(
+                "Michadame Viewer | {} | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
+                label, self.gui_fps, self.video_fps, audio_latency
+            ),
+            None => format!(
                 "Michadame Viewer | UI: {:.1} FPS | Video: {:.1} FPS | Audio Latency: {} ms",
                 self.gui_fps, self.video_fps, audio_latency
-            )
-        };
-
-        if title != self.last_window_title {
-            self.last_window_title = title.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            ),
         }
     }
 
@@ -949,7 +796,13 @@ impl AppState {
         let spawned = std::thread::Builder::new()
             .name("bank-clipboard-copy".into())
             .spawn(move || {
-                let result = clipboard.publish_bytes("screenshot-", ".jpg", &bytes);
+                let result = clipboard.publish_bytes(
+                    &crate::replay::clipboard::FileTemplate {
+                        prefix: "screenshot-".into(),
+                        suffix: ".jpg".into(),
+                    },
+                    &bytes,
+                );
                 match result {
                     Ok(_) => {
                         let _ = tx.send(crate::bank::BankEvent::ClipboardCopied);
@@ -975,73 +828,84 @@ impl AppState {
         if !self.ocr.accept_worker_result(&worker_result) {
             return false;
         }
-        let model_name = worker_result.backend.short_name();
         let constant_active = worker_result.constant_scan && self.ocr.is_constant_scanning_active();
-        let mut repaint_requested = false;
         match worker_result.result {
+            Ok(lines) if constant_active => self.apply_constant_ocr_lines(lines, ctx),
             Ok(lines) => {
-                if constant_active {
-                    let is_paused = self.dict.popup.is_some()
-                        || (self.ocr.is_box_hovered && !self.ocr.hide_overlay)
-                        || self.whiteboard.open;
-                    if !is_paused {
-                        let updated = self.ocr.apply_constant_scan_lines(lines);
-                        let delay = self.ocr.current_constant_scan_delay();
-                        self.ocr.next_constant_scan_time = Some(Instant::now() + delay);
-                        if !self.is_beam_lockstep_active() {
-                            ctx.request_repaint_after(delay);
-                        }
-                        if updated {
-                            repaint_requested = true;
-                        }
-                    } else {
-                        self.ocr.was_constant_scan_paused = true;
-                        self.ocr.next_constant_scan_time = None;
-                    }
-                } else {
-                    self.ocr.raw_lines = lines;
-                    self.ocr.recompute_boxes();
-                    let count = self.ocr.boxes.len();
-                    self.ocr.last_copied_index = None;
-                    self.ocr.last_error = None;
-                    if count == 0 {
-                        self.ocr.last_scan_time = None;
-                        self.info(format!("{}: No Japanese text detected.", model_name));
-                    } else {
-                        self.ocr.last_scan_time = Some(Instant::now());
-                        self.info(format!(
-                            "{}: Found {} text box{}.",
-                            model_name,
-                            count,
-                            if count == 1 { "" } else { "es" }
-                        ));
-                    }
-                    repaint_requested = true;
-                }
+                self.apply_manual_ocr_lines(lines, worker_result.backend.short_name());
+                true
             }
-            Err(e) => {
-                let is_same_error = self.ocr.last_error.as_deref() == Some(e.as_str());
-                self.ocr.last_error = Some(e.clone());
-                if !constant_active || !is_same_error {
-                    self.error(format!("OCR error ({}): {}", model_name, e));
-                }
-                if constant_active {
-                    self.ocr.consecutive_same_scans =
-                        self.ocr.consecutive_same_scans.saturating_add(1);
-                    let delay = self.ocr.current_constant_scan_delay();
-                    self.ocr.next_constant_scan_time = Some(Instant::now() + delay);
-                    ctx.request_repaint_after(delay);
-                }
-                repaint_requested = true;
+            Err(err) => {
+                self.handle_ocr_worker_error(err, worker_result.backend, constant_active, ctx);
+                true
             }
         }
-        repaint_requested
+    }
+
+    fn apply_constant_ocr_lines(
+        &mut self,
+        lines: Vec<crate::ocr::ParsedLine>,
+        ctx: &egui::Context,
+    ) -> bool {
+        if self.is_constant_ocr_paused() {
+            self.ocr.was_constant_scan_paused = true;
+            self.ocr.next_constant_scan_time = None;
+            return false;
+        }
+        let updated = self.ocr.apply_constant_scan_lines(lines);
+        let delay = self.ocr.current_constant_scan_delay();
+        self.ocr.next_constant_scan_time = Some(Instant::now() + delay);
+        if !self.is_beam_lockstep_active() {
+            ctx.request_repaint_after(delay);
+        }
+        updated
+    }
+
+    fn apply_manual_ocr_lines(&mut self, lines: Vec<crate::ocr::ParsedLine>, model_name: &str) {
+        self.ocr.raw_lines = lines;
+        self.ocr.recompute_boxes();
+        let count = self.ocr.boxes.len();
+        self.ocr.last_copied_index = None;
+        self.ocr.last_error = None;
+        if count == 0 {
+            self.ocr.last_scan_time = None;
+            self.info(format!("{}: No Japanese text detected.", model_name));
+        } else {
+            self.ocr.last_scan_time = Some(Instant::now());
+            self.info(format!(
+                "{}: Found {} text box{}.",
+                model_name,
+                count,
+                if count == 1 { "" } else { "es" }
+            ));
+        }
+    }
+
+    fn handle_ocr_worker_error(
+        &mut self,
+        err: String,
+        backend: crate::ocr::OcrBackend,
+        constant_active: bool,
+        ctx: &egui::Context,
+    ) {
+        let is_same_error = self.ocr.last_error.as_deref() == Some(err.as_str());
+        self.ocr.last_error = Some(err.clone());
+        if !constant_active || !is_same_error {
+            self.error(format!("OCR error ({}): {}", backend.short_name(), err));
+        }
+        if constant_active {
+            self.ocr.consecutive_same_scans = self.ocr.consecutive_same_scans.saturating_add(1);
+            let delay = self.ocr.current_constant_scan_delay();
+            self.ocr.next_constant_scan_time = Some(Instant::now() + delay);
+            ctx.request_repaint_after(delay);
+        }
     }
 
     pub fn apply_received_video_frame(&mut self, frame: Arc<video::types::RawFrame>) {
         if self.video.fft_filter_enabled {
-            let (fft_w, fft_h) =
-                crate::video::gpu::FftFilter::fft_dimensions(frame.width, frame.height);
+            let (fft_w, fft_h) = crate::video::gpu::FftFilter::fft_dimensions(
+                crate::video::gpu::geometry::TexDims::from((frame.width, frame.height)),
+            );
             if self.fft_mask_resolution != (fft_w, fft_h) {
                 self.fft_mask_resolution = (fft_w, fft_h);
                 self.fft_mask_data = vec![255u8; (fft_w * fft_h) as usize];
@@ -1060,50 +924,55 @@ impl AppState {
     /// sweep prevents the producer thread (`try_send`) from ever dropping frames due to a full
     /// channel while the CRT beam is scanning.
     pub fn stage_source_frames_for_next_sweep(&mut self, just_after_sub0: bool) {
-        if let Some(ref mut hook) = self.gamescope_hook {
-            if hook.is_active {
-                if let Some(ref dma) = hook.dma_handle {
-                    let mut drained_timestamps = Vec::new();
-                    let mut latest = None;
-                    while let Ok(frame) = dma.rx.try_recv() {
-                        drained_timestamps.push(frame.captured_at);
-                        latest = Some(frame);
-                        self.video_frames_since_last_check += 1;
-                    }
-                    if let Some(frame) = latest {
-                        self.beam_lockstep.staged_dmabuf_frame = Some(Arc::new(frame));
-                        let now_inst = Instant::now();
-                        for ts in drained_timestamps {
-                            self.beam_lockstep
-                                .record_source_frame(ts, now_inst, just_after_sub0);
-                        }
-                    }
-                    return;
-                }
-            }
+        if self.stage_gamescope_frames_for_next_sweep(just_after_sub0) {
+            return;
         }
+        self.stage_receiver_frames_for_next_sweep(just_after_sub0);
+    }
 
-        let mut drained = Vec::new();
-        if let Some(ref rx) = self.frame_receiver {
-            while let Ok(frame) = rx.try_recv() {
-                drained.push(frame);
-            }
-        }
-        if !drained.is_empty() {
+    fn stage_gamescope_frames_for_next_sweep(&mut self, just_after_sub0: bool) -> bool {
+        let Some(dma) = self
+            .gamescope_hook
+            .as_ref()
+            .filter(|h| h.is_active)
+            .and_then(|h| h.dma_handle.as_ref())
+        else {
+            return false;
+        };
+        let (latest, timestamps) = drain_dmabuf_rx(&dma.rx);
+        self.video_frames_since_last_check += timestamps.len() as u32;
+        if let Some(frame) = latest {
+            self.beam_lockstep.staged_dmabuf_frame = Some(Arc::new(frame));
             let now_inst = Instant::now();
-            for frame in drained {
-                let ts = frame.captured_at;
-                if self
-                    .beam_lockstep
-                    .staged_video_frame
-                    .replace(frame)
-                    .is_some()
-                {
-                    self.video_frames_since_last_check += 1;
-                }
+            for ts in timestamps {
                 self.beam_lockstep
                     .record_source_frame(ts, now_inst, just_after_sub0);
             }
+        }
+        true
+    }
+
+    fn stage_receiver_frames_for_next_sweep(&mut self, just_after_sub0: bool) {
+        let drained: Vec<_> = match &self.frame_receiver {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => return,
+        };
+        if drained.is_empty() {
+            return;
+        }
+        let now_inst = Instant::now();
+        for frame in drained {
+            let ts = frame.captured_at;
+            if self
+                .beam_lockstep
+                .staged_video_frame
+                .replace(frame)
+                .is_some()
+            {
+                self.video_frames_since_last_check += 1;
+            }
+            self.beam_lockstep
+                .record_source_frame(ts, now_inst, just_after_sub0);
         }
     }
 
@@ -1112,62 +981,83 @@ impl AppState {
     /// if the queue was initially empty and the frame arrived during `recv_timeout`.
     pub fn poll_or_wait_source_frame(&mut self, timeout: std::time::Duration) -> (bool, bool) {
         let record_beam_arrival = self.is_beam_lockstep_active();
+        if let Some(result) = self.poll_or_wait_gamescope_frame(timeout, record_beam_arrival) {
+            return result;
+        }
+        self.poll_or_wait_channel_frame(timeout, record_beam_arrival)
+    }
 
-        if let Some(ref mut hook) = self.gamescope_hook {
-            if hook.is_active {
-                if let Some(ref dma) = hook.dma_handle {
-                    let mut got_staged = false;
-                    if let Some(staged) = self.beam_lockstep.staged_dmabuf_frame.take() {
-                        hook.current_dmabuf_frame = Some(staged);
-                        self.beam_lockstep.sweeps_since_live_arrival = 0;
-                        self.beam_lockstep.phase_locked = true;
-                        got_staged = true;
-                    }
-                    let mut drained_timestamps = Vec::new();
-                    let mut latest = None;
-                    while let Ok(frame) = dma.rx.try_recv() {
-                        drained_timestamps.push(frame.captured_at);
-                        latest = Some(frame);
-                        self.video_frames_since_last_check += 1;
-                    }
-                    if let Some(frame) = latest {
-                        hook.current_dmabuf_frame = Some(Arc::new(frame));
-                        if record_beam_arrival {
-                            let now_inst = Instant::now();
-                            for ts in drained_timestamps {
-                                self.beam_lockstep.record_source_frame(ts, now_inst, false);
-                            }
-                        }
-                        return (true, false);
-                    }
-                    if got_staged {
-                        return (true, false);
-                    }
-                    if !timeout.is_zero() {
-                        if let Ok(frame) = dma.rx.recv_timeout(timeout) {
-                            drained_timestamps.push(frame.captured_at);
-                            let mut newest = frame;
-                            self.video_frames_since_last_check += 1;
-                            while let Ok(extra) = dma.rx.try_recv() {
-                                drained_timestamps.push(extra.captured_at);
-                                newest = extra;
-                                self.video_frames_since_last_check += 1;
-                            }
-                            hook.current_dmabuf_frame = Some(Arc::new(newest));
-                            if record_beam_arrival {
-                                let now_inst = Instant::now();
-                                for ts in drained_timestamps {
-                                    self.beam_lockstep.record_source_frame(ts, now_inst, false);
-                                }
-                            }
-                            return (true, true);
-                        }
-                    }
-                    return (false, false);
-                }
-            }
+    fn poll_or_wait_gamescope_frame(
+        &mut self,
+        timeout: std::time::Duration,
+        record_beam_arrival: bool,
+    ) -> Option<(bool, bool)> {
+        let active_dma = self
+            .gamescope_hook
+            .as_ref()
+            .is_some_and(|h| h.is_active && h.dma_handle.is_some());
+        if !active_dma {
+            return None;
         }
 
+        let got_staged = self.apply_staged_dmabuf_frame();
+        let (latest, timestamps) = {
+            let dma = self.gamescope_hook.as_ref()?.dma_handle.as_ref()?;
+            drain_dmabuf_rx(&dma.rx)
+        };
+        if let Some(frame) = latest {
+            self.apply_gamescope_dmabuf_frame(frame, &timestamps, record_beam_arrival);
+            return Some((true, false));
+        }
+        if got_staged {
+            return Some((true, false));
+        }
+        let waited = {
+            let dma = self.gamescope_hook.as_ref()?.dma_handle.as_ref()?;
+            recv_dmabuf_rx_timeout(&dma.rx, timeout)
+        };
+        if let Some((frame, waited_ts)) = waited {
+            self.apply_gamescope_dmabuf_frame(frame, &waited_ts, record_beam_arrival);
+            return Some((true, true));
+        }
+        Some((false, false))
+    }
+
+    fn apply_staged_dmabuf_frame(&mut self) -> bool {
+        let Some(staged) = self.beam_lockstep.staged_dmabuf_frame.take() else {
+            return false;
+        };
+        if let Some(ref mut hook) = self.gamescope_hook {
+            hook.current_dmabuf_frame = Some(staged);
+        }
+        self.beam_lockstep.sweeps_since_live_arrival = 0;
+        self.beam_lockstep.phase_locked = true;
+        true
+    }
+
+    fn apply_gamescope_dmabuf_frame(
+        &mut self,
+        frame: crate::gamescope::pipewire_dma::DmaBufFrame,
+        timestamps: &[i64],
+        record_beam_arrival: bool,
+    ) {
+        self.video_frames_since_last_check += timestamps.len() as u32;
+        if let Some(ref mut hook) = self.gamescope_hook {
+            hook.current_dmabuf_frame = Some(Arc::new(frame));
+        }
+        if record_beam_arrival {
+            let now_inst = Instant::now();
+            for &ts in timestamps {
+                self.beam_lockstep.record_source_frame(ts, now_inst, false);
+            }
+        }
+    }
+
+    fn poll_or_wait_channel_frame(
+        &mut self,
+        timeout: std::time::Duration,
+        record_beam_arrival: bool,
+    ) -> (bool, bool) {
         let mut got_staged = false;
         if let Some(staged) = self.beam_lockstep.staged_video_frame.take() {
             self.apply_received_video_frame(staged);
@@ -1175,302 +1065,321 @@ impl AppState {
             self.beam_lockstep.phase_locked = true;
             got_staged = true;
         }
-
-        let mut drained = Vec::new();
-        let mut live = false;
-        if let Some(ref rx) = self.frame_receiver {
-            while let Ok(frame) = rx.try_recv() {
-                drained.push(frame);
-            }
-            if drained.is_empty() && !got_staged && !timeout.is_zero() {
-                if let Ok(frame) = rx.recv_timeout(timeout) {
-                    live = true;
-                    drained.push(frame);
-                    while let Ok(extra) = rx.try_recv() {
-                        drained.push(extra);
-                    }
-                }
-            }
-        }
+        let (drained, live) = self.drain_channel_frames(timeout, !got_staged);
         if drained.is_empty() {
-            (got_staged, false)
-        } else {
-            let now_inst = Instant::now();
-            for frame in drained {
-                let ts = frame.captured_at;
-                self.apply_received_video_frame(frame);
-                if record_beam_arrival {
-                    self.beam_lockstep.record_source_frame(ts, now_inst, false);
-                }
-            }
-            (true, live)
+            return (got_staged, false);
         }
+        let now_inst = Instant::now();
+        for frame in drained {
+            let ts = frame.captured_at;
+            self.apply_received_video_frame(frame);
+            if record_beam_arrival {
+                self.beam_lockstep.record_source_frame(ts, now_inst, false);
+            }
+        }
+        (true, live)
+    }
+
+    fn drain_channel_frames(
+        &self,
+        timeout: std::time::Duration,
+        allow_wait: bool,
+    ) -> (Vec<Arc<video::types::RawFrame>>, bool) {
+        let Some(ref rx) = self.frame_receiver else {
+            return (Vec::new(), false);
+        };
+        let mut drained: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        if !drained.is_empty() || !allow_wait || timeout.is_zero() {
+            return (drained, false);
+        }
+        let Ok(first) = rx.recv_timeout(timeout) else {
+            return (drained, false);
+        };
+        drained.push(first);
+        drained.extend(std::iter::from_fn(|| rx.try_recv().ok()));
+        (drained, true)
     }
 
     /// Deck mode has a real presentation limit even when Xwayland ignores VSync.
     /// Desktop mode retains its existing event-driven scheduling.
     pub fn pace_gui_frame(&mut self) {
         if self.steam_deck.is_some() {
-            // Steam's Xwayland may ignore the swap interval. Keep an actual
-            // CPU-side limit as well, including the launcher and setup tabs.
-            if let Some(next) = self.next_gui_frame_time {
-                std::thread::sleep(next.saturating_duration_since(Instant::now()));
-            }
-            self.next_gui_frame_time =
-                Some(Instant::now() + crate::steam_deck::frame_interval(self.ui.video_window_open));
+            self.pace_steam_deck_frame();
             return;
         }
-        if self.ui.video_window_open {
-            let active_filter = CrtFilter::from_u8(self.crt_filter.load(Ordering::Relaxed));
-            if active_filter == CrtFilter::Beam && self.ui.is_window_focused {
-                let beam_params = crate::video::gpu::BeamShaderParams::from_state(self);
-                let effective_fph = beam_params.effective_frames_per_hz();
-                let fps_divisor = self.beam.fps_divisor.clamp(0.05, 1.0);
-                let target_hz = self.beam.effective_target_hz().max(60);
-
-                if (effective_fph - self.beam_lockstep.last_effective_fph).abs() > 1e-4
-                    || (fps_divisor - self.beam_lockstep.last_fps_divisor).abs() > 1e-4
-                    || target_hz != self.beam_lockstep.last_target_hz
-                {
-                    self.beam_lockstep.reset(effective_fph, fps_divisor);
-                    self.beam_lockstep.last_target_hz = target_hz;
-                }
-
-                let base_fph = if self.beam.frames_per_hz.is_finite() {
-                    self.beam.frames_per_hz.max(1.0)
-                } else {
-                    2.0
-                };
-                let rounded_fph = base_fph.round();
-                let is_integer_lockstep =
-                    (base_fph - rounded_fph).abs() < 1e-4 && (fps_divisor - 1.0).abs() < 1e-4;
-                let n_subframes = (rounded_fph as u32).max(1);
-
-                if is_integer_lockstep {
-                    match self.beam_lockstep.sweep_start_time {
-                        None => {
-                            let (got, _) =
-                                self.poll_or_wait_source_frame(std::time::Duration::ZERO);
-                            let start = Instant::now();
-                            self.beam_lockstep.received_on_last_sweep = got;
-                            self.beam_lockstep.sweep_start_time = Some(start);
-                            self.beam_lockstep.last_present_time = Some(start);
-                            self.beam_lockstep.subframe_index = 0;
-                            self.beam_lockstep.current_i_frame =
-                                ((self.beam_lockstep.sweep_counter * n_subframes) % 8_000_000)
-                                    as i32;
-                            self.beam_lockstep
-                                .commit_next_sweep_duration(start, got, got);
-                        }
-                        Some(sweep_start) => {
-                            let entry_now = Instant::now();
-                            let sweep_dur = self.beam_lockstep.current_sweep_duration;
-                            let next_sub = self.beam_lockstep.subframe_index + 1;
-                            if next_sub == 1 {
-                                let render_dur = entry_now
-                                    .saturating_duration_since(sweep_start)
-                                    .min(sweep_dur / n_subframes.max(1));
-                                if self.beam_lockstep.sub0_render_dur.is_zero() {
-                                    self.beam_lockstep.sub0_render_dur = render_dur;
-                                } else {
-                                    self.beam_lockstep.sub0_render_dur =
-                                        self.beam_lockstep.sub0_render_dur.mul_f64(0.75)
-                                            + render_dur.mul_f64(0.25);
-                                }
-                            } else if let Some(prev_wake) = self.beam_lockstep.last_present_time {
-                                let render_dur = entry_now
-                                    .saturating_duration_since(prev_wake)
-                                    .min(sweep_dur / n_subframes.max(1));
-                                if self.beam_lockstep.sub_render_ema.is_zero() {
-                                    self.beam_lockstep.sub_render_ema = render_dur;
-                                } else {
-                                    self.beam_lockstep.sub_render_ema =
-                                        self.beam_lockstep.sub_render_ema.mul_f64(0.75)
-                                            + render_dur.mul_f64(0.25);
-                                }
-                            }
-                            if next_sub < n_subframes {
-                                // Intermediate sub-frame (s = 1 .. N-1) of the current CRT sweep:
-                                // Stage any newly arrived frame out of the `bounded(1)` channel
-                                // without mutating `self.latest_frame` mid-sweep.
-                                // Compensate for the render/swap duration asymmetry between
-                                // Sub-frame 0 (video upload + 5 preprocess passes) and Sub-frame 1..
-                                // (PreprocessCacheSig hit) so `swap_buffers()` lands at the exact
-                                // `next_sub / n_subframes` midpoint between Sub-frame 0 swaps.
-                                let frac = (next_sub as f64) / (n_subframes as f64);
-                                let lead_offset = self
-                                    .beam_lockstep
-                                    .sub0_render_dur
-                                    .saturating_sub(self.beam_lockstep.sub_render_ema)
-                                    .min(sweep_dur / (n_subframes * 3).max(1));
-                                let target_time =
-                                    sweep_start + sweep_dur.mul_f64(frac) + lead_offset;
-                                sleep_until_precise(target_time);
-                                self.beam_lockstep.last_present_time = Some(Instant::now());
-                                self.stage_source_frames_for_next_sweep(false);
-                                self.beam_lockstep.subframe_index = next_sub;
-                                self.beam_lockstep.current_i_frame =
-                                    ((self.beam_lockstep.sweep_counter * n_subframes + next_sub)
-                                        % 8_000_000) as i32;
-                            } else {
-                                // Sub-frame 0 of the next CRT sweep:
-                                // Ensure Sub-frame 1 gets at least the same VRR exposure duration
-                                // as Sub-frame 0 even when UI work (e.g. open Debug window or
-                                // secondary viewport) pushes Sub-frame 0 beyond `sweep_dur / N`.
-                                self.beam_lockstep.sweeps_since_live_arrival = self
-                                    .beam_lockstep
-                                    .sweeps_since_live_arrival
-                                    .saturating_add(1);
-                                let prev_sub_start =
-                                    self.beam_lockstep.last_present_time.unwrap_or(sweep_start);
-                                let max_sub_dur =
-                                    self.beam_lockstep.max_sweep_duration() / n_subframes;
-                                let actual_sub0_dur = prev_sub_start
-                                    .saturating_duration_since(sweep_start)
-                                    .min(max_sub_dur);
-                                let nominal_next_sweep =
-                                    (sweep_start + sweep_dur).max(prev_sub_start + actual_sub0_dur);
-                                sleep_until_precise(nominal_next_sweep);
-
-                                let (got_frame, _) =
-                                    self.poll_or_wait_source_frame(std::time::Duration::ZERO);
-                                let post_now = Instant::now();
-                                let has_channel = self.frame_receiver.is_some()
-                                    || self
-                                        .gamescope_hook
-                                        .as_ref()
-                                        .map_or(false, |h| h.is_active && h.dma_handle.is_some());
-                                let stream_recently_active = has_channel
-                                    && (got_frame
-                                        || self.beam_lockstep.last_source_frame_arrival.map_or(
-                                            false,
-                                            |t| {
-                                                post_now.saturating_duration_since(t)
-                                                    < std::time::Duration::from_millis(120)
-                                            },
-                                        ));
-
-                                let next_sweep_start = nominal_next_sweep.max(post_now);
-                                self.beam_lockstep.sweep_start_time = Some(next_sweep_start);
-                                self.beam_lockstep.last_present_time = Some(next_sweep_start);
-                                self.beam_lockstep.received_on_last_sweep = got_frame;
-                                if !got_frame
-                                    && self.beam_lockstep.sweeps_since_live_arrival
-                                        > self.beam_lockstep.sweeps_per_frame
-                                {
-                                    self.beam_lockstep.phase_locked = false;
-                                }
-
-                                self.beam_lockstep.sweep_counter =
-                                    (self.beam_lockstep.sweep_counter + 1)
-                                        % (8_000_000 / n_subframes.max(1));
-                                self.beam_lockstep.subframe_index = 0;
-                                self.beam_lockstep.current_i_frame =
-                                    (self.beam_lockstep.sweep_counter * n_subframes) as i32;
-                                self.beam_lockstep.commit_next_sweep_duration(
-                                    next_sweep_start,
-                                    got_frame,
-                                    stream_recently_active,
-                                );
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                // Non-integer `frames_per_hz` (e.g. 2.4 for 144Hz Native) or slow-motion `fps_divisor < 1.0`:
-                // Drain any arrived source frame before `draw_video_player` and pace at
-                // `smoothed_sweep_duration / effective_fph` (or `1 / target_hz` when no stream is measured).
-                let _ = self.poll_or_wait_source_frame(std::time::Duration::ZERO);
-                let target_duration = if self.beam_lockstep.has_measured_interval
-                    && (fps_divisor - 1.0).abs() < 1e-4
-                {
-                    self.beam_lockstep
-                        .smoothed_sweep_duration
-                        .div_f64(effective_fph.max(1.0) as f64)
-                } else {
-                    std::time::Duration::from_nanos(1_000_000_000 / (target_hz as u64))
-                };
-                if let Some(next_time) = self.beam_lockstep.next_subframe_time {
-                    sleep_until_precise(next_time);
-                    let post_now = Instant::now();
-                    if post_now > next_time + target_duration * 2
-                        || next_time > post_now + target_duration * 2
-                    {
-                        self.beam_lockstep.next_subframe_time = Some(post_now + target_duration);
-                    } else {
-                        self.beam_lockstep.next_subframe_time = Some(next_time + target_duration);
-                    }
-                } else {
-                    self.beam_lockstep.next_subframe_time = Some(Instant::now() + target_duration);
-                }
-                self.beam_lockstep.current_i_frame =
-                    (self.beam_lockstep.current_i_frame + 1) % 8_000_000;
-                return;
-            }
-
-            if let Some(staged) = self.beam_lockstep.staged_video_frame.take() {
-                self.apply_received_video_frame(staged);
-            }
-            if let Some(staged_dma) = self.beam_lockstep.staged_dmabuf_frame.take() {
-                if let Some(ref mut hook) = self.gamescope_hook {
-                    hook.current_dmabuf_frame = Some(staged_dma);
-                }
-            }
-            self.beam_lockstep.deactivate();
-
-            if self.is_ps5_framegen_active() {
-                self.pace_ps5_framegen_frame();
-                return;
-            }
-
-            if !self.ps5_framegen_pacer.pending_frames.is_empty()
-                || self.ps5_framegen_pacer.next_beat_at.is_some()
-                || self.ps5_framegen_pacer.show_interpolated()
-            {
-                for staged in self.ps5_framegen_pacer.take_all_pending() {
-                    self.apply_received_video_frame(staged);
-                }
-                self.ps5_framegen_pacer.reset();
-            }
-
-            const TARGET_FRAME_DURATION: std::time::Duration =
-                std::time::Duration::from_nanos(1_000_000_000 / 60);
-
-            let now = Instant::now();
-            if let Some(ref mut next_time) = self.next_gui_frame_time {
-                let post_now = Instant::now();
-                if post_now > *next_time + TARGET_FRAME_DURATION * 2
-                    || *next_time > post_now + TARGET_FRAME_DURATION * 2
-                {
-                    *next_time = post_now + TARGET_FRAME_DURATION;
-                } else {
-                    *next_time += TARGET_FRAME_DURATION;
-                }
-            } else {
-                self.next_gui_frame_time = Some(now + TARGET_FRAME_DURATION);
-            }
-        } else {
-            if let Some(staged) = self.beam_lockstep.staged_video_frame.take() {
-                self.apply_received_video_frame(staged);
-            }
-            if let Some(staged_dma) = self.beam_lockstep.staged_dmabuf_frame.take() {
-                if let Some(ref mut hook) = self.gamescope_hook {
-                    hook.current_dmabuf_frame = Some(staged_dma);
-                }
-            }
-            self.beam_lockstep.deactivate();
-            if !self.ps5_framegen_pacer.pending_frames.is_empty()
-                || self.ps5_framegen_pacer.next_beat_at.is_some()
-                || self.ps5_framegen_pacer.show_interpolated()
-            {
-                for staged in self.ps5_framegen_pacer.take_all_pending() {
-                    self.apply_received_video_frame(staged);
-                }
-                self.ps5_framegen_pacer.reset();
-            }
+        if !self.ui.video_window_open {
+            self.deactivate_beam_lockstep();
+            self.flush_and_reset_ps5_framegen();
             self.next_gui_frame_time = None;
+            return;
         }
+        let active_filter = CrtFilter::from_u8(self.crt_filter.load(Ordering::Relaxed));
+        if active_filter == CrtFilter::Beam && self.ui.is_window_focused {
+            self.pace_beam_lockstep_frame();
+            return;
+        }
+        self.deactivate_beam_lockstep();
+        if self.is_ps5_framegen_active() {
+            self.pace_ps5_framegen_frame();
+            return;
+        }
+        self.flush_and_reset_ps5_framegen();
+        self.pace_desktop_60hz_frame();
+    }
+
+    fn pace_steam_deck_frame(&mut self) {
+        // Steam's Xwayland may ignore the swap interval. Keep an actual
+        // CPU-side limit as well, including the launcher and setup tabs.
+        if let Some(next) = self.next_gui_frame_time {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+        self.next_gui_frame_time =
+            Some(Instant::now() + crate::steam_deck::frame_interval(self.ui.video_window_open));
+    }
+
+    fn deactivate_beam_lockstep(&mut self) {
+        if let Some(staged) = self.beam_lockstep.staged_video_frame.take() {
+            self.apply_received_video_frame(staged);
+        }
+        if let Some(staged_dma) = self.beam_lockstep.staged_dmabuf_frame.take() {
+            if let Some(ref mut hook) = self.gamescope_hook {
+                hook.current_dmabuf_frame = Some(staged_dma);
+            }
+        }
+        self.beam_lockstep.deactivate();
+    }
+
+    fn flush_and_reset_ps5_framegen(&mut self) {
+        if self.ps5_framegen_pacer.pending_frames.is_empty()
+            && self.ps5_framegen_pacer.next_beat_at.is_none()
+            && !self.ps5_framegen_pacer.show_interpolated()
+        {
+            return;
+        }
+        for staged in self.ps5_framegen_pacer.take_all_pending() {
+            self.apply_received_video_frame(staged);
+        }
+        self.ps5_framegen_pacer.reset();
+    }
+
+    fn pace_desktop_60hz_frame(&mut self) {
+        const TARGET_FRAME_DURATION: std::time::Duration =
+            std::time::Duration::from_nanos(1_000_000_000 / 60);
+
+        let now = Instant::now();
+        let Some(ref mut next_time) = self.next_gui_frame_time else {
+            self.next_gui_frame_time = Some(now + TARGET_FRAME_DURATION);
+            return;
+        };
+        let post_now = Instant::now();
+        if post_now > *next_time + TARGET_FRAME_DURATION * 2
+            || *next_time > post_now + TARGET_FRAME_DURATION * 2
+        {
+            *next_time = post_now + TARGET_FRAME_DURATION;
+        } else {
+            *next_time += TARGET_FRAME_DURATION;
+        }
+    }
+
+    fn pace_beam_lockstep_frame(&mut self) {
+        let beam_params = crate::video::gpu::BeamShaderParams::from_state(self);
+        let config = BeamPaceConfig {
+            effective_fph: beam_params.effective_frames_per_hz(),
+            fps_divisor: self.beam.fps_divisor.clamp(0.05, 1.0),
+            target_hz: self.beam.effective_target_hz().max(60),
+        };
+        self.sync_beam_lockstep_config(config);
+
+        let base_fph = if self.beam.frames_per_hz.is_finite() {
+            self.beam.frames_per_hz.max(1.0)
+        } else {
+            2.0
+        };
+        let rounded_fph = base_fph.round();
+        let is_integer_lockstep =
+            (base_fph - rounded_fph).abs() < 1e-4 && (config.fps_divisor - 1.0).abs() < 1e-4;
+        if is_integer_lockstep {
+            let n_subframes = (rounded_fph as u32).max(1);
+            self.pace_beam_integer_lockstep(n_subframes);
+        } else {
+            self.pace_beam_non_integer_lockstep(config);
+        }
+    }
+
+    fn sync_beam_lockstep_config(&mut self, config: BeamPaceConfig) {
+        if (config.effective_fph - self.beam_lockstep.last_effective_fph).abs() > 1e-4
+            || (config.fps_divisor - self.beam_lockstep.last_fps_divisor).abs() > 1e-4
+            || config.target_hz != self.beam_lockstep.last_target_hz
+        {
+            self.beam_lockstep
+                .reset(config.effective_fph, config.fps_divisor);
+            self.beam_lockstep.last_target_hz = config.target_hz;
+        }
+    }
+
+    fn pace_beam_integer_lockstep(&mut self, n_subframes: u32) {
+        let Some(sweep_start) = self.beam_lockstep.sweep_start_time else {
+            self.start_initial_beam_sweep(n_subframes);
+            return;
+        };
+        let entry_now = Instant::now();
+        let next_sub = self.beam_lockstep.subframe_index + 1;
+        let step = BeamSubframeStep {
+            sweep_start,
+            next_sub,
+            n_subframes,
+        };
+        self.update_beam_subframe_render_ema(step, entry_now);
+        if next_sub < n_subframes {
+            self.pace_beam_intermediate_subframe(step);
+        } else {
+            self.pace_beam_next_sweep_start(sweep_start, n_subframes);
+        }
+    }
+
+    fn start_initial_beam_sweep(&mut self, n_subframes: u32) {
+        let (got, _) = self.poll_or_wait_source_frame(std::time::Duration::ZERO);
+        let start = Instant::now();
+        self.beam_lockstep.received_on_last_sweep = got;
+        self.beam_lockstep.sweep_start_time = Some(start);
+        self.beam_lockstep.last_present_time = Some(start);
+        self.beam_lockstep.subframe_index = 0;
+        self.beam_lockstep.current_i_frame =
+            ((self.beam_lockstep.sweep_counter * n_subframes) % 8_000_000) as i32;
+        self.beam_lockstep.commit_next_sweep_duration(
+            start,
+            SweepCommitContext {
+                got_frame_this_sweep: got,
+                stream_active: got,
+            },
+        );
+    }
+
+    fn update_beam_subframe_render_ema(&mut self, step: BeamSubframeStep, entry_now: Instant) {
+        let max_sample = self.beam_lockstep.current_sweep_duration / step.n_subframes.max(1);
+        if step.next_sub == 1 {
+            let render_dur = entry_now
+                .saturating_duration_since(step.sweep_start)
+                .min(max_sample);
+            blend_duration_ema(&mut self.beam_lockstep.sub0_render_dur, render_dur);
+        } else if let Some(prev_wake) = self.beam_lockstep.last_present_time {
+            let render_dur = entry_now
+                .saturating_duration_since(prev_wake)
+                .min(max_sample);
+            blend_duration_ema(&mut self.beam_lockstep.sub_render_ema, render_dur);
+        }
+    }
+
+    fn pace_beam_intermediate_subframe(&mut self, step: BeamSubframeStep) {
+        // Intermediate sub-frame (s = 1 .. N-1) of the current CRT sweep:
+        // Compensate for the render/swap duration asymmetry between Sub-frame 0 and Sub-frame 1..
+        // so `swap_buffers()` lands at the exact `next_sub / n_subframes` midpoint.
+        let sweep_dur = self.beam_lockstep.current_sweep_duration;
+        let frac = (step.next_sub as f64) / (step.n_subframes as f64);
+        let lead_offset = self
+            .beam_lockstep
+            .sub0_render_dur
+            .saturating_sub(self.beam_lockstep.sub_render_ema)
+            .min(sweep_dur / (step.n_subframes * 3).max(1));
+        let target_time = step.sweep_start + sweep_dur.mul_f64(frac) + lead_offset;
+        sleep_until_precise(target_time);
+        self.beam_lockstep.last_present_time = Some(Instant::now());
+        self.stage_source_frames_for_next_sweep(false);
+        self.beam_lockstep.subframe_index = step.next_sub;
+        self.beam_lockstep.current_i_frame = ((self.beam_lockstep.sweep_counter * step.n_subframes
+            + step.next_sub)
+            % 8_000_000) as i32;
+    }
+
+    fn compute_nominal_next_sweep(&self, sweep_start: Instant, n_subframes: u32) -> Instant {
+        let sweep_dur = self.beam_lockstep.current_sweep_duration;
+        let prev_sub_start = self.beam_lockstep.last_present_time.unwrap_or(sweep_start);
+        let max_sub_dur = self.beam_lockstep.max_sweep_duration() / n_subframes;
+        let actual_sub0_dur = prev_sub_start
+            .saturating_duration_since(sweep_start)
+            .min(max_sub_dur);
+        (sweep_start + sweep_dur).max(prev_sub_start + actual_sub0_dur)
+    }
+
+    fn pace_beam_next_sweep_start(&mut self, sweep_start: Instant, n_subframes: u32) {
+        // Sub-frame 0 of the next CRT sweep: ensure Sub-frame 1 gets at least the same VRR
+        // exposure duration as Sub-frame 0 even when UI work pushes Sub-frame 0 past `sweep_dur / N`.
+        self.beam_lockstep.sweeps_since_live_arrival = self
+            .beam_lockstep
+            .sweeps_since_live_arrival
+            .saturating_add(1);
+        let nominal_next_sweep = self.compute_nominal_next_sweep(sweep_start, n_subframes);
+        sleep_until_precise(nominal_next_sweep);
+
+        let (got_frame, _) = self.poll_or_wait_source_frame(std::time::Duration::ZERO);
+        let post_now = Instant::now();
+        let stream_recently_active = self.is_beam_stream_recently_active(got_frame, post_now);
+        let next_sweep_start = nominal_next_sweep.max(post_now);
+
+        self.beam_lockstep.sweep_start_time = Some(next_sweep_start);
+        self.beam_lockstep.last_present_time = Some(next_sweep_start);
+        self.beam_lockstep.received_on_last_sweep = got_frame;
+        if !got_frame
+            && self.beam_lockstep.sweeps_since_live_arrival > self.beam_lockstep.sweeps_per_frame
+        {
+            self.beam_lockstep.phase_locked = false;
+        }
+        self.beam_lockstep.sweep_counter =
+            (self.beam_lockstep.sweep_counter + 1) % (8_000_000 / n_subframes.max(1));
+        self.beam_lockstep.subframe_index = 0;
+        self.beam_lockstep.current_i_frame =
+            (self.beam_lockstep.sweep_counter * n_subframes) as i32;
+        self.beam_lockstep.commit_next_sweep_duration(
+            next_sweep_start,
+            SweepCommitContext {
+                got_frame_this_sweep: got_frame,
+                stream_active: stream_recently_active,
+            },
+        );
+    }
+
+    fn is_beam_stream_recently_active(&self, got_frame: bool, now: Instant) -> bool {
+        let has_channel = self.frame_receiver.is_some()
+            || self
+                .gamescope_hook
+                .as_ref()
+                .is_some_and(|h| h.is_active && h.dma_handle.is_some());
+        has_channel
+            && (got_frame
+                || self
+                    .beam_lockstep
+                    .last_source_frame_arrival
+                    .is_some_and(|t| {
+                        now.saturating_duration_since(t) < std::time::Duration::from_millis(120)
+                    }))
+    }
+
+    fn pace_beam_non_integer_lockstep(&mut self, config: BeamPaceConfig) {
+        // Non-integer `frames_per_hz` (e.g. 2.4 for 144Hz Native) or slow-motion `fps_divisor < 1.0`.
+        let _ = self.poll_or_wait_source_frame(std::time::Duration::ZERO);
+        let target_duration = if self.beam_lockstep.has_measured_interval
+            && (config.fps_divisor - 1.0).abs() < 1e-4
+        {
+            self.beam_lockstep
+                .smoothed_sweep_duration
+                .div_f64(config.effective_fph.max(1.0) as f64)
+        } else {
+            std::time::Duration::from_nanos(1_000_000_000 / (config.target_hz as u64))
+        };
+        if let Some(next_time) = self.beam_lockstep.next_subframe_time {
+            sleep_until_precise(next_time);
+            let post_now = Instant::now();
+            self.beam_lockstep.next_subframe_time = if post_now > next_time + target_duration * 2
+                || next_time > post_now + target_duration * 2
+            {
+                Some(post_now + target_duration)
+            } else {
+                Some(next_time + target_duration)
+            };
+        } else {
+            self.beam_lockstep.next_subframe_time = Some(Instant::now() + target_duration);
+        }
+        self.beam_lockstep.current_i_frame = (self.beam_lockstep.current_i_frame + 1) % 8_000_000;
     }
 
     /// Drives locked 60 FPS `(Interpolated F(t - 0.5), Real F(t))` presentation for 30 FPS PS5
@@ -1489,39 +1398,8 @@ impl AppState {
 
         let after_sleep = Instant::now();
         self.ps5_framegen_pacer.record_beat_wake(after_sleep);
-        if let Some(rx) = &self.frame_receiver {
-            let mut drained = Vec::new();
-            while let Ok(frame) = rx.try_recv() {
-                drained.push(frame);
-            }
-            for frame in drained {
-                self.ps5_framegen_pacer.enqueue_frame(after_sleep, frame);
-            }
-        }
-
-        if self
-            .ps5_framegen_pacer
-            .should_wait_for_next_frame(after_sleep)
-        {
-            let wait_budget = self.ps5_framegen_pacer.next_frame_wait_budget();
-            let maybe_frame = self
-                .frame_receiver
-                .as_ref()
-                .and_then(|rx| rx.recv_timeout(wait_budget).ok());
-            if let Some(first) = maybe_frame {
-                let arrived = Instant::now();
-                self.ps5_framegen_pacer.enqueue_frame(arrived, first);
-                if let Some(rx) = &self.frame_receiver {
-                    let mut extra = Vec::new();
-                    while let Ok(frame) = rx.try_recv() {
-                        extra.push(frame);
-                    }
-                    for frame in extra {
-                        self.ps5_framegen_pacer.enqueue_frame(arrived, frame);
-                    }
-                }
-            }
-        }
+        self.drain_ps5_framegen_channel(after_sleep);
+        self.wait_for_late_ps5_frame(after_sleep);
 
         let render_start = Instant::now();
         if let Some(promoted) = self.ps5_framegen_pacer.step_beat(crate::replay::now_us()) {
@@ -1529,6 +1407,89 @@ impl AppState {
         }
         self.ps5_framegen_pacer.record_render_start(render_start);
     }
+
+    fn drain_ps5_framegen_channel(&mut self, arrived_at: Instant) {
+        let drained: Vec<_> = match &self.frame_receiver {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => return,
+        };
+        for frame in drained {
+            self.ps5_framegen_pacer.enqueue_frame(arrived_at, frame);
+        }
+    }
+
+    fn wait_for_late_ps5_frame(&mut self, after_sleep: Instant) {
+        if !self
+            .ps5_framegen_pacer
+            .should_wait_for_next_frame(after_sleep)
+        {
+            return;
+        }
+        let wait_budget = self.ps5_framegen_pacer.next_frame_wait_budget();
+        let maybe_frame = self
+            .frame_receiver
+            .as_ref()
+            .and_then(|rx| rx.recv_timeout(wait_budget).ok());
+        if let Some(first) = maybe_frame {
+            let arrived = Instant::now();
+            self.ps5_framegen_pacer.enqueue_frame(arrived, first);
+            self.drain_ps5_framegen_channel(arrived);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BeamPaceConfig {
+    effective_fph: f32,
+    fps_divisor: f32,
+    target_hz: u32,
+}
+
+#[derive(Clone, Copy)]
+struct BeamSubframeStep {
+    sweep_start: Instant,
+    next_sub: u32,
+    n_subframes: u32,
+}
+
+fn blend_duration_ema(slot: &mut std::time::Duration, sample: std::time::Duration) {
+    if slot.is_zero() {
+        *slot = sample;
+    } else {
+        *slot = slot.mul_f64(0.75) + sample.mul_f64(0.25);
+    }
+}
+
+fn drain_dmabuf_rx(
+    rx: &crossbeam_channel::Receiver<crate::gamescope::pipewire_dma::DmaBufFrame>,
+) -> (
+    Option<crate::gamescope::pipewire_dma::DmaBufFrame>,
+    Vec<i64>,
+) {
+    let mut timestamps = Vec::new();
+    let mut latest = None;
+    while let Ok(frame) = rx.try_recv() {
+        timestamps.push(frame.captured_at);
+        latest = Some(frame);
+    }
+    (latest, timestamps)
+}
+
+fn recv_dmabuf_rx_timeout(
+    rx: &crossbeam_channel::Receiver<crate::gamescope::pipewire_dma::DmaBufFrame>,
+    timeout: std::time::Duration,
+) -> Option<(crate::gamescope::pipewire_dma::DmaBufFrame, Vec<i64>)> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let first = rx.recv_timeout(timeout).ok()?;
+    let mut timestamps = vec![first.captured_at];
+    let mut newest = first;
+    while let Ok(extra) = rx.try_recv() {
+        timestamps.push(extra.captured_at);
+        newest = extra;
+    }
+    Some((newest, timestamps))
 }
 
 fn sleep_until_precise(target: Instant) {
@@ -1562,6 +1523,794 @@ pub fn is_root_viewport_focused(ctx: &egui::Context) -> bool {
     })
 }
 
+fn set_progress_slot(slot: &std::sync::Mutex<Option<(String, f32)>>, value: Option<(String, f32)>) {
+    if let Ok(mut lock) = slot.lock() {
+        *lock = value;
+    }
+}
+
+impl AppState {
+    fn begin_frame_input_and_pacing(&mut self, ctx: &egui::Context) -> bool {
+        self.ui.in_egui_frame = true;
+        self.ui.any_pointer_down = ctx.input(|i| i.pointer.any_down());
+        let new_focused = is_root_viewport_focused(ctx);
+        if new_focused != self.ui.is_window_focused {
+            self.ui.is_window_focused = new_focused;
+            self.ui.reset_cursor_state_cache();
+        }
+        if self.steam_deck.is_none() {
+            ui::scaling::apply_ui_scale(ctx, &mut self.ui.scale);
+        }
+        self.pace_gui_frame();
+        self.is_beam_lockstep_active() && self.beam_lockstep.subframe_index > 0
+    }
+
+    fn update_audio_and_replay(&mut self, ctx: &egui::Context) {
+        self.update_live_audio_meters();
+
+        let reactive_listen = self.audio_reactive.enabled
+            || (self.ui.control_window_open
+                && self.ui.active_settings_tab == crate::app::models::SettingsTab::SpecialFx);
+        self.replay.audio.set_reactive_listening(reactive_listen);
+        let raw_reactive = self.replay.audio.take_reactive_raw();
+        self.audio_reactive_runtime.step(
+            raw_reactive,
+            self.hardware.live_audio_peak,
+            &self.audio_reactive.current,
+            reactive_listen,
+        );
+
+        self.replay.update();
+        if let Some(message) = self.replay.notification() {
+            self.info(message);
+        }
+        if self.replay.runtime.is_some() || self.replay.status().saving {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
+    fn sync_fullscreen_state(&mut self, ctx: &egui::Context) {
+        let new_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if new_fullscreen != self.ui.is_fullscreen {
+            self.ui.is_fullscreen = new_fullscreen;
+            self.ui.reset_cursor_state_cache();
+        }
+    }
+
+    fn is_passthrough_active(&self) -> bool {
+        let gamescope_passthrough = self
+            .gamescope_hook
+            .as_ref()
+            .is_some_and(|h| h.is_active && h.passthrough_enabled);
+        let pc98_passthrough = (self.pc98.is_active && self.pc98.passthrough_enabled)
+            || (self.pc88.is_active && self.pc88.passthrough_enabled);
+        gamescope_passthrough || pc98_passthrough
+    }
+
+    /// Clears widget focus captured by Shift+Tab when Gamescope/PC-98/PC-88 mode is active
+    /// and no dialog or controls window is open for explicit user text input.
+    fn surrender_focus_for_game_mode(&self, ctx: &egui::Context) {
+        let game_mode_active = self.gamescope_hook.as_ref().is_some_and(|h| h.is_active)
+            || self.pc98.is_active
+            || self.pc88.is_active;
+        if self.steam_deck.is_none()
+            && game_mode_active
+            && !self.ui.control_window_open
+            && !self.ui.show_stop_stream_dialog
+            && !self.ui.show_quit_dialog
+        {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+    }
+
+    fn draw_controls_viewport(&mut self, ctx: &egui::Context) -> bool {
+        // Wait for the startup UI scale to settle so the controls window is not created at
+        // the wrong pixel size and immediately resized.
+        if self.steam_deck.is_some() || !self.ui.control_window_open || !self.ui.scale.settled_once
+        {
+            return false;
+        }
+        let mut repaint_requested = false;
+        let (controls_viewport, fitted) = ui::scaling::fixed_size_viewport(
+            egui::ViewportBuilder::default().with_title("Michadame Controls"),
+            ui::CONTROLS_WINDOW_SIZE,
+            ui::scaling::monitor_size(ctx, &self.ui.scale),
+        );
+        ctx.show_viewport_immediate(
+            ui::scaling::viewport_id("control_window", ctx, fitted.size),
+            controls_viewport,
+            |ctx, _class| {
+                self.ui.any_pointer_down |= ctx.input(|i| i.pointer.any_down());
+                repaint_requested |= ui::draw_main_ui(self, ctx);
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    self.ui.control_window_open = false;
+                }
+            },
+        );
+        repaint_requested
+    }
+
+    fn draw_primary_viewport(&mut self, ctx: &egui::Context) -> bool {
+        if self.steam_deck.is_some() {
+            return ui::steam_deck::draw(self, ctx);
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                ui::draw_video_player(self, ui, ctx);
+                if self.ui.show_stop_stream_dialog {
+                    ui::dialogs::show_stop_stream_dialog(self, ctx, ui, ctx);
+                }
+                if self.ui.show_quit_dialog {
+                    ui::dialogs::show_quit_dialog(self, ctx, ui);
+                }
+                if !self.ui.control_window_open
+                    && self.config_load_error.is_some()
+                    && !self.ui.dismissed_config_error
+                {
+                    ui::dialogs::show_config_error_dialog(self, ctx, ui);
+                }
+            });
+        false
+    }
+
+    fn step_fullscreen_toggle(&mut self, ctx: &egui::Context) -> bool {
+        let Some(count) = self.fullscreen_toggle_frame_count else {
+            return false;
+        };
+        match count {
+            0 => {
+                self.fullscreen_toggle_frame_count = Some(1);
+            }
+            1 => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                self.fullscreen_toggle_frame_count = None;
+            }
+            _ => self.fullscreen_toggle_frame_count = None,
+        }
+        true
+    }
+
+    fn handle_video_window_hotkeys(&mut self, ctx: &egui::Context) -> bool {
+        // Video-window hotkeys must not fire while typing, while Gamescope/PC-98 passthrough is
+        // active, or while a PS5 virtual keyboard / Login PIN prompt is open.
+        let typing = ctx.wants_keyboard_input() || self.ps5.is_modal_prompt_open();
+        let mut repaint_requested = false;
+        if self.steam_deck.is_none()
+            && !self.is_passthrough_active()
+            && !self.ps5.is_modal_prompt_open()
+        {
+            self.handle_crt_and_display_hotkeys(ctx, typing);
+            repaint_requested |= self.handle_window_and_tool_hotkeys(ctx, typing);
+        }
+        repaint_requested |= self.handle_video_player_hotkeys(ctx, typing);
+        repaint_requested
+    }
+
+    fn toggle_crt_filter_hotkey(&mut self, ctx: &egui::Context) {
+        let current_filter = CrtFilter::from_u8(self.crt_filter.load(Ordering::Relaxed));
+        let next_filter = if current_filter != CrtFilter::Off {
+            CrtFilter::Off
+        } else if self.selected_crt_filter != CrtFilter::Off {
+            self.selected_crt_filter
+        } else {
+            CrtFilter::Lottes
+        };
+        self.crt_filter.store(next_filter as u8, Ordering::Relaxed);
+        self.beam_lockstep.deactivate();
+        config::save_config(self);
+        self.info(format!("CRT filter set to: {}", next_filter));
+        ctx.request_repaint();
+    }
+
+    fn handle_crt_and_display_hotkeys(&mut self, ctx: &egui::Context, typing: bool) {
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            let is_fullscreen = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(is_fullscreen));
+        }
+        if !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::C))
+        {
+            self.toggle_crt_filter_hotkey(ctx);
+        }
+        if !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::K))
+            && CrtFilter::from_u8(self.crt_filter.load(Ordering::Relaxed)) != CrtFilter::Off
+        {
+            self.toggle_lights_off_night_mode();
+            config::save_config(self);
+            ctx.request_repaint();
+        }
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::G)) {
+            self.video.pixelate_filter_enabled = !self.video.pixelate_filter_enabled;
+            let status = if self.video.pixelate_filter_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            self.info(format!("480p Pixelate filter {}.", status));
+            config::save_config(self);
+        }
+        // While typing, Escape only unfocuses the text field.
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    fn handle_tool_toggle_hotkeys(&mut self, ctx: &egui::Context) -> bool {
+        let mut repaint_requested = false;
+        if crate::ui::check_toggle_key(ctx, egui::Key::L) {
+            self.ui.studio_window_open = !self.ui.studio_window_open;
+            repaint_requested = true;
+        }
+        if crate::ui::check_toggle_key(ctx, egui::Key::H) {
+            self.whiteboard.toggle();
+            repaint_requested = true;
+        }
+        if crate::ui::check_toggle_key(ctx, egui::Key::J) {
+            self.toggle_audio_reactive();
+            repaint_requested = true;
+        }
+        repaint_requested
+    }
+
+    fn handle_window_and_tool_hotkeys(&mut self, ctx: &egui::Context, typing: bool) -> bool {
+        if !typing
+            && ctx.input(|i| i.key_pressed(egui::Key::Q))
+            && self.ui.video_window_open
+            && !self.ui.show_stop_stream_dialog
+        {
+            self.ui.show_stop_stream_dialog = true;
+        }
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            self.ui.control_window_open = !self.ui.control_window_open;
+        }
+        let mut repaint_requested = self.handle_tool_toggle_hotkeys(ctx);
+        if !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::B))
+        {
+            self.bank.window_open = !self.bank.window_open;
+            if !self.bank.window_open {
+                self.bank.enlarged = None;
+            }
+        }
+        if self.ui.video_window_open {
+            if let Some(mode) = crate::screenshot::check_screenshot_hotkeys(ctx) {
+                self.request_screenshot(mode, ctx);
+                repaint_requested = true;
+            }
+        }
+        repaint_requested
+    }
+
+    fn handle_video_player_hotkeys(&mut self, ctx: &egui::Context, typing: bool) -> bool {
+        if typing || !self.ui.video_window_open {
+            return false;
+        }
+        let Some(ref player) = self.video_player else {
+            return false;
+        };
+        let mut repaint_requested = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+            let _ = player
+                .command_sender
+                .send(crate::video::player::PlayerCommand::TogglePause);
+            repaint_requested = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            let target = (player.current_position_secs - 5.0).max(0.0);
+            let _ = player
+                .command_sender
+                .send(crate::video::player::PlayerCommand::Seek(target));
+            repaint_requested = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            let target = (player.current_position_secs + 5.0).min(player.duration_secs);
+            let _ = player
+                .command_sender
+                .send(crate::video::player::PlayerCommand::Seek(target));
+            repaint_requested = true;
+        }
+        repaint_requested
+    }
+
+    fn handle_viewport_close_request(&mut self, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return false;
+        }
+        if self.steam_deck.is_none() && self.ui.video_window_open && !self.ui.show_quit_dialog {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.ui.show_quit_dialog = true;
+        }
+        true
+    }
+
+    fn poll_background_avatar_and_mic(&mut self, ctx: &egui::Context) -> bool {
+        let mut repaint_requested = false;
+        if self.webcam.config.enabled
+            && self.webcam.config.source_mode == config::WebcamSourceMode::VtuberAvatar
+        {
+            self.webcam
+                .vtuber
+                .sync_assets_with_config(&self.webcam.config.vtuber, Some(ctx.clone()));
+        }
+        for note in self
+            .webcam
+            .vtuber
+            .poll_background_tasks(&self.webcam.config.vtuber)
+        {
+            match note {
+                crate::vtuber::VtuberNotification::Info(m)
+                | crate::vtuber::VtuberNotification::Success(m) => self.info(m),
+                crate::vtuber::VtuberNotification::Error(m) => self.error(m),
+            }
+            repaint_requested = true;
+        }
+        for (is_err, msg) in self.mic.poll_vc_sync() {
+            if is_err {
+                self.error(msg);
+            } else {
+                self.info(msg);
+            }
+            repaint_requested = true;
+        }
+        repaint_requested
+    }
+
+    fn handle_dropped_file(&mut self, ctx: &egui::Context) -> bool {
+        let dropped_file = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
+        let Some(path) = dropped_file.filter(|_| self.steam_deck.is_none()) else {
+            return false;
+        };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let hover_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+        let over_vtuber_rect = self
+            .webcam
+            .last_outer_rect
+            .zip(hover_pos)
+            .is_some_and(|(r, p)| r.contains(p));
+
+        if ext.as_deref() == Some("vrm") {
+            self.apply_dropped_vrm_model(&path, ctx);
+        } else if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp"))
+            && self.webcam.config.enabled
+            && self.webcam.config.source_mode == config::WebcamSourceMode::VtuberAvatar
+            && (over_vtuber_rect || !self.ui.video_window_open)
+        {
+            self.apply_dropped_vtuber_background(&path, ctx);
+        } else {
+            self.start_video_file(&path, ctx);
+        }
+        true
+    }
+
+    fn apply_dropped_vrm_model(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        self.webcam.config.enabled = true;
+        self.webcam.config.source_mode = config::WebcamSourceMode::VtuberAvatar;
+        self.webcam
+            .config
+            .vtuber
+            .propagate_initial_model_path(&path.to_string_lossy());
+        self.webcam
+            .vtuber
+            .sync_assets_with_config(&self.webcam.config.vtuber, Some(ctx.clone()));
+        config::save_config(self);
+        config::save_global_hardware_config(self);
+        self.sync_webcam_stream(Some(ctx));
+    }
+
+    fn apply_dropped_vtuber_background(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        self.webcam.config.vtuber.background_image_path = Some(path.to_string_lossy().to_string());
+        self.webcam.config.vtuber.background_kind = config::VtuberBackgroundKind::StaticImage;
+        self.webcam.config.vtuber.display_style = config::VtuberDisplayStyle::FramedWebcam;
+        self.webcam.config.vtuber.sync_active_profile();
+        self.webcam
+            .vtuber
+            .sync_assets_with_config(&self.webcam.config.vtuber, Some(ctx.clone()));
+        config::save_config(self);
+        config::save_global_hardware_config(self);
+        self.info("Updated VTuber background image.");
+    }
+
+    fn poll_device_and_stream_events(&mut self, ctx: &egui::Context) -> bool {
+        let mut repaint_requested = false;
+        let scan_result = self
+            .device_scan_receiver
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(scan_result) = scan_result {
+            repaint_requested |= self.handle_device_scan_result_with_ctx(scan_result, Some(ctx));
+        }
+
+        repaint_requested |= self.handle_video_thread_events(ctx);
+        repaint_requested |= self.handle_audio_thread_events(ctx);
+        repaint_requested |= self.handle_video_file_player_events(ctx);
+        repaint_requested |= self.handle_pc98_events(ctx);
+        repaint_requested |= self.handle_pc88_events(ctx);
+        repaint_requested |= self.handle_ps5_events(ctx);
+        repaint_requested
+    }
+
+    fn sync_video_player_atomics(&mut self) {
+        let Some(ref mut player) = self.video_player else {
+            return;
+        };
+        if !player.is_seeking {
+            player.current_position_secs =
+                player.position_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        }
+        player.is_paused = player.is_paused_shared.load(Ordering::Relaxed);
+        player.is_eof = player.is_eof_shared.load(Ordering::Relaxed);
+    }
+
+    fn drain_unpaced_video_frames(&mut self) -> bool {
+        if self.is_beam_lockstep_active() || self.is_ps5_framegen_active() {
+            return false;
+        }
+        let incoming: Vec<_> = match &self.frame_receiver {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => return false,
+        };
+        let had_frames = !incoming.is_empty();
+        for frame in incoming {
+            self.apply_received_video_frame(frame);
+        }
+        had_frames
+    }
+
+    fn update_fft_mask(&mut self, ctx: &egui::Context) -> bool {
+        if self.video.fft_mask_window_open && ui::fft_mask::draw_fft_mask_editor(self, ctx) {
+            self.fft_mask_dirty = true;
+        }
+        if !self.fft_mask_dirty {
+            return false;
+        }
+        self.fft_mask_dirty = false;
+        if let Some(fft_arc) = self.fft_filter.clone() {
+            let mask_data = self.fft_mask_data.clone();
+            let mask_res = self.fft_mask_resolution;
+            let callback = egui::PaintCallback {
+                rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1.0, 1.0)),
+                callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
+                    move |_info, painter| {
+                        let fft = fft_arc.lock().unwrap();
+                        fft.upload_mask(
+                            painter.gl(),
+                            &mask_data,
+                            crate::video::gpu::geometry::TexDims::from(mask_res),
+                        );
+                    },
+                )),
+            };
+            ctx.layer_painter(egui::LayerId::background()).add(callback);
+        }
+        true
+    }
+
+    fn poll_ocr_and_dict_events(&mut self, ctx: &egui::Context) -> bool {
+        let mut repaint_requested = false;
+        while let Some(worker_result) = self
+            .ocr
+            .result_receiver
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            repaint_requested |= self.handle_ocr_worker_result(worker_result, ctx);
+        }
+        repaint_requested |= self.poll_screen_ai_events();
+
+        if !self.ocr.boxes.is_empty() && self.ocr.last_scan_time.is_none() {
+            self.ocr.last_scan_time = Some(Instant::now());
+        }
+        repaint_requested |= self.handle_ocr_timeout(ctx);
+        repaint_requested |= self.handle_constant_ocr_scanning(ctx);
+        repaint_requested |= self.poll_dict_events();
+        repaint_requested
+    }
+
+    fn poll_screen_ai_events(&mut self) -> bool {
+        let events: Vec<_> = match &self.ocr.screen_ai_event_rx {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => return false,
+        };
+        let had_events = !events.is_empty();
+        for event in events {
+            self.handle_screen_ai_event(event);
+        }
+        had_events
+    }
+
+    fn handle_screen_ai_event(&mut self, event: crate::ocr::ScreenAiEvent) {
+        match event {
+            crate::ocr::ScreenAiEvent::UpdateCheckFinished {
+                update_available,
+                remote_metadata,
+            } => {
+                self.ocr.screen_ai_update_available = update_available;
+                self.ocr.screen_ai_remote_metadata = remote_metadata;
+            }
+            crate::ocr::ScreenAiEvent::SyncProgress { message, progress } => {
+                set_progress_slot(&self.ocr.screen_ai_sync_progress, Some((message, progress)));
+            }
+            crate::ocr::ScreenAiEvent::SyncFinished(result) => {
+                set_progress_slot(&self.ocr.screen_ai_sync_progress, None);
+                self.handle_screen_ai_sync_finished(result);
+            }
+        }
+    }
+
+    fn handle_screen_ai_sync_finished(
+        &mut self,
+        result: Result<crate::ocr::screen_ai::ScreenAiMetadata, String>,
+    ) {
+        let meta = match result {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.ocr.screen_ai_sync_error = Some(e.clone());
+                self.error(format!("Chrome Screen AI model sync failed: {e}"));
+                return;
+            }
+        };
+        self.ocr.screen_ai_sync_error = None;
+        self.ocr.screen_ai_installed_metadata = Some(meta.clone());
+        self.ocr.screen_ai_update_available = false;
+        let dir = self.ocr.screen_ai_dir.clone();
+        if crate::ocr::screen_ai::is_screen_ai_restart_required(&dir) {
+            self.info(format!(
+                "Chrome Screen AI {} staged on disk (restart Michadame to activate new runtime).",
+                meta.version
+            ));
+        } else {
+            std::thread::spawn(move || {
+                let _ = crate::ocr::screen_ai::warmup_screen_ai(&dir);
+            });
+            self.info(format!(
+                "Chrome Screen AI local OCR model updated to {}!",
+                meta.version
+            ));
+        }
+    }
+
+    fn poll_dict_events(&mut self) -> bool {
+        let events: Vec<_> = match &self.dict.event_rx {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => return false,
+        };
+        let had_events = !events.is_empty();
+        for event in events {
+            self.handle_dict_event(event);
+        }
+        had_events
+    }
+
+    fn handle_dict_event(&mut self, event: crate::dict::DictEvent) {
+        match event {
+            crate::dict::DictEvent::UpdateCheckFinished {
+                update_available,
+                remote_metadata,
+            } => {
+                self.dict.update_available = update_available;
+                self.dict.remote_metadata = remote_metadata;
+            }
+            crate::dict::DictEvent::SyncProgress { message, progress } => {
+                set_progress_slot(&self.dict.sync_progress, Some((message, progress)));
+            }
+            crate::dict::DictEvent::SyncFinished(result) => {
+                set_progress_slot(&self.dict.sync_progress, None);
+                self.handle_dict_sync_finished(result);
+            }
+            crate::dict::DictEvent::FreqUpdateCheckFinished {
+                update_available,
+                remote_metadata,
+            } => {
+                self.dict.freq_update_available = update_available;
+                self.dict.remote_freq_metadata = remote_metadata;
+            }
+            crate::dict::DictEvent::FreqSyncProgress { message, progress } => {
+                set_progress_slot(&self.dict.freq_sync_progress, Some((message, progress)));
+            }
+            crate::dict::DictEvent::FreqSyncFinished(result) => {
+                set_progress_slot(&self.dict.freq_sync_progress, None);
+                self.handle_freq_sync_finished(result);
+            }
+            crate::dict::DictEvent::PitchImportProgress { message, progress } => {
+                set_progress_slot(&self.dict.pitch_import_progress, Some((message, progress)));
+            }
+            crate::dict::DictEvent::PitchImportFinished(result) => {
+                set_progress_slot(&self.dict.pitch_import_progress, None);
+                self.handle_pitch_import_finished(result);
+            }
+        }
+    }
+
+    fn handle_dict_sync_finished(&mut self, result: Result<crate::dict::DictMetadata, String>) {
+        let meta = match result {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.error(format!("Dictionary sync failed: {e}"));
+                return;
+            }
+        };
+        match self.dict.reload_dict_db(Some(meta)) {
+            Ok(meta) => self.info(format!("Jitendex dictionary updated to {}!", meta.revision)),
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn handle_freq_sync_finished(&mut self, result: Result<crate::dict::DictMetadata, String>) {
+        let meta = match result {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.error(format!("Frequency dictionary sync failed: {e}"));
+                return;
+            }
+        };
+        match self.dict.reload_freq_db(Some(meta)) {
+            Ok(meta) => self.info(format!(
+                "Jiten frequency dictionary updated to {}!",
+                meta.revision
+            )),
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn backfill_bank_pitches(&mut self) {
+        let Ok(guard) = self.dict.pitch_db.lock() else {
+            return;
+        };
+        let Some(ref db) = *guard else {
+            return;
+        };
+        let backfilled = self.bank.backfill_pitches(db);
+        if backfilled > 0 {
+            tracing::info!("Backfilled pitch accents for {} mined words", backfilled);
+        }
+    }
+
+    fn handle_pitch_import_finished(&mut self, result: Result<crate::dict::DictMetadata, String>) {
+        let meta = match result {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.dict.pitch_import_error = Some(e.clone());
+                self.error(format!("Pitch dictionary import failed: {e}"));
+                return;
+            }
+        };
+        match self.dict.reload_pitch_db(Some(meta)) {
+            Ok(meta) => {
+                self.dict.pitch_import_error = None;
+                self.backfill_bank_pitches();
+                self.info(format!(
+                    "Imported pitch dictionary '{}' ({} entries)!",
+                    meta.title, meta.total_entries
+                ));
+            }
+            Err(e) => {
+                self.dict.pitch_import_error = Some(format!("{e:#}"));
+                self.error(e.to_string());
+            }
+        }
+    }
+
+    fn handle_screenshot_event(&mut self, event: crate::screenshot::ScreenshotEvent) {
+        match event {
+            crate::screenshot::ScreenshotEvent::Copied(
+                crate::screenshot::ScreenshotMode::Normal,
+            ) => self.info("Copied screenshot to clipboard"),
+            crate::screenshot::ScreenshotEvent::Copied(
+                crate::screenshot::ScreenshotMode::PhonePhoto,
+            ) => self.info("Copied smartphone photo to clipboard"),
+            crate::screenshot::ScreenshotEvent::Failed(_, err) => {
+                self.error(format!("Screenshot failed: {err}"));
+            }
+        }
+    }
+
+    fn poll_bank_screenshot_and_background_repaints(&mut self, ctx: &egui::Context) -> bool {
+        let mut repaint_requested = false;
+        for message in self.bank.poll() {
+            match message {
+                Ok(info) => self.info(info),
+                Err(err) => self.error(err),
+            }
+            repaint_requested = true;
+        }
+        for event in self.screenshot.poll_events() {
+            self.handle_screenshot_event(event);
+            repaint_requested = true;
+        }
+        for mined in self.bank.take_newly_mined() {
+            self.maybe_share_mined_word_to_twitch(&mined);
+        }
+        if self.bank.is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if self.pc98.is_scanning_library
+            || self.pc88.is_scanning_library
+            || self.ps5.has_background_tasks()
+            || self.capture_format_probing
+            || self.webcam_format_probing
+            || self.webcam.vtuber_format_probing
+            || self.usb_reset_in_progress
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        repaint_requested
+    }
+
+    fn draw_desktop_secondary_windows(
+        &mut self,
+        ctx: &egui::Context,
+        beam_subframe_only: bool,
+    ) -> bool {
+        ui::bank::draw_bank_window(self, ctx);
+        let mut repaint_requested = ui::studio::draw_studio_window(self, ctx);
+        repaint_requested |= ui::replay_scrub::draw_replay_scrub_window(self, ctx);
+        self.twitch.studio_active = self.ui.studio_window_open;
+        if !beam_subframe_only {
+            repaint_requested |= self.poll_twitch_events(ctx);
+        }
+        ui::twitch_overlay::draw(self, ctx);
+        repaint_requested
+    }
+
+    fn poll_twitch_events(&mut self, ctx: &egui::Context) -> bool {
+        let repaint_requested = self.twitch.poll(ctx);
+        for (request_id, clip_url) in self.twitch.take_ready_mined_clips() {
+            if let Err(e) = self.bank.attach_twitch_clip(request_id, &clip_url) {
+                tracing::warn!("Mining bank: failed to attach Twitch clip: {e}");
+                self.error(format!("Failed to attach Twitch clip: {e}"));
+            }
+        }
+        for (is_error, message) in self.twitch.take_notifications() {
+            if is_error {
+                self.error(message);
+            } else {
+                self.info(message);
+            }
+        }
+        repaint_requested
+    }
+
+    fn finish_frame(&mut self, ctx: &egui::Context, repaint_requested: bool) {
+        self.update_fps_counters(ctx);
+        if self.steam_deck.is_none() {
+            ui::debug::draw(self, ctx);
+            self.toasts.show(ctx);
+            if self.is_beam_lockstep_active() && self.beam_lockstep.sweep_start_time.is_some() {
+                let just_after_sub0 = self.beam_lockstep.subframe_index == 0;
+                self.stage_source_frames_for_next_sweep(just_after_sub0);
+            }
+        }
+
+        self.ui.in_egui_frame = false;
+        self.flush_debounced_config_save(ctx);
+        if repaint_requested {
+            ctx.request_repaint();
+        }
+    }
+
+    fn flush_debounced_config_save(&mut self, ctx: &egui::Context) {
+        if !self.ui.config_save_pending || self.ui.any_pointer_down {
+            return;
+        }
+        let now = Instant::now();
+        match self.ui.config_save_deadline {
+            Some(deadline) if now < deadline => {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+            _ => config::flush_pending_config(self),
+        }
+    }
+}
+
 impl eframe::App for AppState {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 1.0]
@@ -1590,750 +2339,43 @@ impl eframe::App for AppState {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.ui.in_egui_frame = true;
-        self.ui.any_pointer_down = ctx.input(|i| i.pointer.any_down());
-        let new_focused = is_root_viewport_focused(ctx);
-        if new_focused != self.ui.is_window_focused {
-            self.ui.is_window_focused = new_focused;
-            self.ui.reset_cursor_state_cache();
-        }
-        if self.steam_deck.is_none() {
-            ui::scaling::apply_ui_scale(ctx, &mut self.ui.scale);
-        }
-        self.pace_gui_frame();
-        let beam_subframe_only =
-            self.is_beam_lockstep_active() && self.beam_lockstep.subframe_index > 0;
+        let beam_subframe_only = self.begin_frame_input_and_pacing(ctx);
+        self.update_audio_and_replay(ctx);
+        self.sync_fullscreen_state(ctx);
+        self.surrender_focus_for_game_mode(ctx);
 
-        self.update_live_audio_meters();
-
-        let reactive_listen = self.audio_reactive.enabled
-            || (self.ui.control_window_open
-                && self.ui.active_settings_tab == crate::app::models::SettingsTab::SpecialFx);
-        self.replay.audio.set_reactive_listening(reactive_listen);
-        let raw_reactive = self.replay.audio.take_reactive_raw();
-        self.audio_reactive_runtime.step(
-            raw_reactive,
-            self.hardware.live_audio_peak,
-            &self.audio_reactive.current,
-            reactive_listen,
-        );
-
-        self.replay.update();
-        if let Some(message) = self.replay.notification() {
-            self.info(message);
-        }
-        if self.replay.runtime.is_some() || self.replay.status().saving {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        }
-        let new_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if new_fullscreen != self.ui.is_fullscreen {
-            self.ui.is_fullscreen = new_fullscreen;
-            self.ui.reset_cursor_state_cache();
-        }
-
-        // If Gamescope hook or PC-98/PC-88 mode is active, ensure any widget focus captured by
-        // Shift+Tab tab-navigation is cleared so hotkeys and passthrough work cleanly,
-        // unless a dialog, Twitch overlay input, or controls window is open for explicit user text input.
-        if self.steam_deck.is_none()
-            && (self.gamescope_hook.as_ref().map_or(false, |h| h.is_active)
-                || self.pc98.is_active
-                || self.pc88.is_active)
-        {
-            if !self.ui.control_window_open
-                && !self.ui.show_stop_stream_dialog
-                && !self.ui.show_quit_dialog
-            {
-                ctx.memory_mut(|m| {
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
-            }
-        }
-
-        let gamescope_passthrough = self
-            .gamescope_hook
-            .as_ref()
-            .map_or(false, |h| h.is_active && h.passthrough_enabled);
-        let pc98_passthrough = (self.pc98.is_active && self.pc98.passthrough_enabled)
-            || (self.pc88.is_active && self.pc88.passthrough_enabled);
-
-        if self.steam_deck.is_none() && !gamescope_passthrough && !pc98_passthrough {
+        if self.steam_deck.is_none() && !self.is_passthrough_active() {
             self.replay.shortcuts(ctx);
         }
-        let mut repaint_requested = false;
 
-        // Wait for the startup UI scale to settle so the controls window is not created at
-        // the wrong pixel size and immediately resized.
-        if self.steam_deck.is_none() && self.ui.control_window_open && self.ui.scale.settled_once {
-            let (controls_viewport, fitted) = ui::scaling::fixed_size_viewport(
-                egui::ViewportBuilder::default().with_title("Michadame Controls"),
-                ui::CONTROLS_WINDOW_SIZE,
-                ui::scaling::monitor_size(ctx, &self.ui.scale),
-            );
-            ctx.show_viewport_immediate(
-                ui::scaling::viewport_id("control_window", ctx, fitted.size),
-                controls_viewport,
-                |ctx, _class| {
-                    self.ui.any_pointer_down |= ctx.input(|i| i.pointer.any_down());
+        let mut repaint_requested = self.draw_controls_viewport(ctx);
+        repaint_requested |= self.draw_primary_viewport(ctx);
+        repaint_requested |= self.step_fullscreen_toggle(ctx);
 
-                    repaint_requested |= ui::draw_main_ui(self, ctx);
-
-                    if ctx.input(|i| i.viewport().close_requested()) {
-                        self.ui.control_window_open = false;
-                    }
-                },
-            );
-        }
-
-        if self.steam_deck.is_some() {
-            repaint_requested |= ui::steam_deck::draw(self, ctx);
-        } else {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none())
-                .show(ctx, |ui| {
-                    ui::draw_video_player(self, ui, ctx);
-
-                    if self.ui.show_stop_stream_dialog {
-                        ui::dialogs::show_stop_stream_dialog(self, ctx, ui, ctx);
-                    }
-
-                    if self.ui.show_quit_dialog {
-                        ui::dialogs::show_quit_dialog(self, ctx, ui);
-                    }
-
-                    if !self.ui.control_window_open
-                        && self.config_load_error.is_some()
-                        && !self.ui.dismissed_config_error
-                    {
-                        ui::dialogs::show_config_error_dialog(self, ctx, ui);
-                    }
-                });
-        }
-
-        if let Some(count) = self.fullscreen_toggle_frame_count {
-            match count {
-                0 => {
-                    self.fullscreen_toggle_frame_count = Some(1);
-                }
-                1 => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                    self.fullscreen_toggle_frame_count = None;
-                }
-                _ => self.fullscreen_toggle_frame_count = None,
-            }
-            repaint_requested = true;
-        }
-
-        // Re-evaluate passthrough state as draw_video_player may have toggled it via Shift+Tab
-        let gamescope_passthrough = self
-            .gamescope_hook
-            .as_ref()
-            .map_or(false, |h| h.is_active && h.passthrough_enabled);
-        let pc98_passthrough = (self.pc98.is_active && self.pc98.passthrough_enabled)
-            || (self.pc88.is_active && self.pc88.passthrough_enabled);
-
-        if self.steam_deck.is_none()
-            && (self.gamescope_hook.as_ref().map_or(false, |h| h.is_active)
-                || self.pc98.is_active
-                || self.pc88.is_active)
-        {
-            if !self.ui.control_window_open
-                && !self.ui.show_stop_stream_dialog
-                && !self.ui.show_quit_dialog
-            {
-                ctx.memory_mut(|m| {
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
-            }
-        }
-
-        // Video-window hotkeys must not fire while typing, while Gamescope/PC-98 passthrough is active,
-        // or while a PS5 virtual keyboard / Login PIN prompt is open.
-        let typing = ctx.wants_keyboard_input() || self.ps5.is_modal_prompt_open();
-        if self.steam_deck.is_none()
-            && !gamescope_passthrough
-            && !pc98_passthrough
-            && !self.ps5.is_modal_prompt_open()
-        {
-            if !typing && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-                let is_fullscreen = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(is_fullscreen));
-            }
-            if !ctx.wants_keyboard_input()
-                && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::C))
-            {
-                let current_filter = CrtFilter::from_u8(self.crt_filter.load(Ordering::Relaxed));
-                let next_filter = if current_filter != CrtFilter::Off {
-                    CrtFilter::Off
-                } else if self.selected_crt_filter != CrtFilter::Off {
-                    self.selected_crt_filter
-                } else {
-                    CrtFilter::Lottes
-                };
-                self.crt_filter.store(next_filter as u8, Ordering::Relaxed);
-                self.beam_lockstep.deactivate();
-                config::save_config(self);
-                self.info(format!("CRT filter set to: {}", next_filter));
-                ctx.request_repaint();
-            }
-            if !ctx.wants_keyboard_input()
-                && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::K))
-            {
-                let current_filter = CrtFilter::from_u8(self.crt_filter.load(Ordering::Relaxed));
-                if current_filter != CrtFilter::Off {
-                    self.toggle_lights_off_night_mode();
-                    config::save_config(self);
-                    ctx.request_repaint();
-                }
-            }
-            if !typing && ctx.input(|i| i.key_pressed(egui::Key::G)) {
-                self.video.pixelate_filter_enabled = !self.video.pixelate_filter_enabled;
-                let status = if self.video.pixelate_filter_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                };
-                self.info(format!("480p Pixelate filter {}.", status));
-                config::save_config(self);
-            }
-            // While typing, Escape only unfocuses the text field.
-            if !typing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
-            if !typing
-                && ctx.input(|i| i.key_pressed(egui::Key::Q))
-                && self.ui.video_window_open
-                && !self.ui.show_stop_stream_dialog
-            {
-                self.ui.show_stop_stream_dialog = true;
-            }
-            if !typing && ctx.input(|i| i.key_pressed(egui::Key::M)) {
-                self.ui.control_window_open = !self.ui.control_window_open;
-            }
-            if crate::ui::check_toggle_key(ctx, egui::Key::L) {
-                self.ui.studio_window_open = !self.ui.studio_window_open;
-                repaint_requested = true;
-            }
-            if crate::ui::check_toggle_key(ctx, egui::Key::H) {
-                self.whiteboard.toggle();
-                repaint_requested = true;
-            }
-            if crate::ui::check_toggle_key(ctx, egui::Key::J) {
-                self.toggle_audio_reactive();
-                repaint_requested = true;
-            }
-            if !ctx.wants_keyboard_input()
-                && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::B))
-            {
-                self.bank.window_open = !self.bank.window_open;
-                if !self.bank.window_open {
-                    self.bank.enlarged = None;
-                }
-            }
-            if self.ui.video_window_open {
-                if let Some(mode) = crate::screenshot::check_screenshot_hotkeys(ctx) {
-                    self.request_screenshot(mode, ctx);
-                    repaint_requested = true;
-                }
-            }
-        }
-
-        // Playback hotkeys when in video file mode
-        if !typing && self.video_player.is_some() && self.ui.video_window_open {
-            if ctx.input(|i| i.key_pressed(egui::Key::P)) {
-                if let Some(ref p) = self.video_player {
-                    let _ = p
-                        .command_sender
-                        .send(crate::video::player::PlayerCommand::TogglePause);
-                    repaint_requested = true;
-                }
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                if let Some(ref p) = self.video_player {
-                    let target = (p.current_position_secs - 5.0).max(0.0);
-                    let _ = p
-                        .command_sender
-                        .send(crate::video::player::PlayerCommand::Seek(target));
-                    repaint_requested = true;
-                }
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                if let Some(ref p) = self.video_player {
-                    let target = (p.current_position_secs + 5.0).min(p.duration_secs);
-                    let _ = p
-                        .command_sender
-                        .send(crate::video::player::PlayerCommand::Seek(target));
-                    repaint_requested = true;
-                }
-            }
-        }
-
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.steam_deck.is_none() && self.ui.video_window_open && !self.ui.show_quit_dialog {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.ui.show_quit_dialog = true;
-            }
-            repaint_requested = true;
-        }
-
+        // Re-evaluate passthrough and focus state after draw_video_player (Shift+Tab may toggle it)
+        self.surrender_focus_for_game_mode(ctx);
+        repaint_requested |= self.handle_video_window_hotkeys(ctx);
+        repaint_requested |= self.handle_viewport_close_request(ctx);
         repaint_requested |= self.poll_async_file_dialogs(ctx);
         repaint_requested |= self.poll_async_hardware_tasks(ctx);
 
         if !beam_subframe_only {
-            if self.webcam.config.enabled
-                && self.webcam.config.source_mode == config::WebcamSourceMode::VtuberAvatar
-            {
-                self.webcam
-                    .vtuber
-                    .sync_assets_with_config(&self.webcam.config.vtuber, Some(ctx.clone()));
-            }
-            for note in self
-                .webcam
-                .vtuber
-                .poll_background_tasks(&self.webcam.config.vtuber)
-            {
-                match note {
-                    crate::vtuber::VtuberNotification::Info(m)
-                    | crate::vtuber::VtuberNotification::Success(m) => self.info(m),
-                    crate::vtuber::VtuberNotification::Error(m) => self.error(m),
-                }
-                repaint_requested = true;
-            }
-            for (is_err, msg) in self.mic.poll_vc_sync() {
-                if is_err {
-                    self.error(msg);
-                } else {
-                    self.info(msg);
-                }
-                repaint_requested = true;
-            }
+            repaint_requested |= self.poll_background_avatar_and_mic(ctx);
         }
-
-        let dropped_file = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
-        if let Some(path) = dropped_file.filter(|_| self.steam_deck.is_none()) {
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            let hover_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
-            let over_vtuber_rect = self
-                .webcam
-                .last_outer_rect
-                .zip(hover_pos)
-                .is_some_and(|(r, p)| r.contains(p));
-
-            if ext.as_deref() == Some("vrm") {
-                self.webcam.config.enabled = true;
-                self.webcam.config.source_mode = config::WebcamSourceMode::VtuberAvatar;
-                self.webcam
-                    .config
-                    .vtuber
-                    .propagate_initial_model_path(&path.to_string_lossy());
-                self.webcam
-                    .vtuber
-                    .sync_assets_with_config(&self.webcam.config.vtuber, Some(ctx.clone()));
-                config::save_config(self);
-                config::save_global_hardware_config(self);
-                self.sync_webcam_stream(Some(ctx));
-                repaint_requested = true;
-            } else if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp"))
-                && self.webcam.config.enabled
-                && self.webcam.config.source_mode == config::WebcamSourceMode::VtuberAvatar
-                && (over_vtuber_rect || !self.ui.video_window_open)
-            {
-                self.webcam.config.vtuber.background_image_path =
-                    Some(path.to_string_lossy().to_string());
-                self.webcam.config.vtuber.background_kind =
-                    config::VtuberBackgroundKind::StaticImage;
-                self.webcam.config.vtuber.display_style = config::VtuberDisplayStyle::FramedWebcam;
-                self.webcam.config.vtuber.sync_active_profile();
-                self.webcam
-                    .vtuber
-                    .sync_assets_with_config(&self.webcam.config.vtuber, Some(ctx.clone()));
-                config::save_config(self);
-                config::save_global_hardware_config(self);
-                self.info("Updated VTuber background image.");
-                repaint_requested = true;
-            } else {
-                self.start_video_file(&path, ctx);
-                repaint_requested = true;
-            }
-        }
-
-        if let Some(rx) = &self.device_scan_receiver {
-            if let Ok(scan_result) = rx.try_recv() {
-                repaint_requested |=
-                    self.handle_device_scan_result_with_ctx(scan_result, Some(ctx));
-            }
-        }
-
-        repaint_requested |= self.handle_video_thread_events(ctx);
-        repaint_requested |= self.handle_audio_thread_events(ctx);
-        repaint_requested |= self.handle_video_file_player_events(ctx);
-        repaint_requested |= self.handle_pc98_events(ctx);
-        repaint_requested |= self.handle_pc88_events(ctx);
-        repaint_requested |= self.handle_ps5_events(ctx);
-
-        if let Some(ref mut p) = self.video_player {
-            if !p.is_seeking {
-                p.current_position_secs =
-                    p.position_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-            }
-            p.is_paused = p.is_paused_shared.load(Ordering::Relaxed);
-            p.is_eof = p.is_eof_shared.load(Ordering::Relaxed);
-        }
-
-        let beam_lockstep_active = self.is_beam_lockstep_active();
-        let ps5_framegen_active = self.is_ps5_framegen_active();
-        if !beam_lockstep_active && !ps5_framegen_active {
-            if let Some(rx) = &self.frame_receiver {
-                let mut incoming = Vec::new();
-                while let Ok(frame) = rx.try_recv() {
-                    incoming.push(frame);
-                }
-                for frame in incoming {
-                    self.apply_received_video_frame(frame);
-                    repaint_requested = true;
-                }
-            }
-        }
-
-        // Draw FFT mask editor window and handle mask upload
-        if self.video.fft_mask_window_open {
-            let mask_changed = ui::fft_mask::draw_fft_mask_editor(self, ctx);
-            if mask_changed {
-                self.fft_mask_dirty = true;
-            }
-        }
-
-        // Upload mask to GPU when dirty (from painting or loading from disk)
-        if self.fft_mask_dirty {
-            self.fft_mask_dirty = false;
-            let fft_arc = self.fft_filter.clone();
-            let mask_data = self.fft_mask_data.clone();
-            let mask_res = self.fft_mask_resolution;
-            if let Some(fft_arc) = fft_arc {
-                let callback = egui::PaintCallback {
-                    rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1.0, 1.0)),
-                    callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
-                        move |_info, painter| {
-                            let fft = fft_arc.lock().unwrap();
-                            fft.upload_mask(painter.gl(), &mask_data, mask_res.0, mask_res.1);
-                        },
-                    )),
-                };
-                ctx.layer_painter(egui::LayerId::background()).add(callback);
-            }
-            repaint_requested = true;
-        }
+        repaint_requested |= self.handle_dropped_file(ctx);
+        repaint_requested |= self.poll_device_and_stream_events(ctx);
+        self.sync_video_player_atomics();
+        repaint_requested |= self.drain_unpaced_video_frames();
+        repaint_requested |= self.update_fft_mask(ctx);
 
         if !beam_subframe_only {
-            while let Some(worker_result) = self
-                .ocr
-                .result_receiver
-                .as_ref()
-                .and_then(|rx| rx.try_recv().ok())
-            {
-                repaint_requested |= self.handle_ocr_worker_result(worker_result, ctx);
-            }
-
-            let screen_ai_events: Vec<crate::ocr::ScreenAiEvent> =
-                if let Some(rx) = &self.ocr.screen_ai_event_rx {
-                    let mut events = Vec::new();
-                    while let Ok(ev) = rx.try_recv() {
-                        events.push(ev);
-                    }
-                    events
-                } else {
-                    Vec::new()
-                };
-
-            for event in screen_ai_events {
-                match event {
-                    crate::ocr::ScreenAiEvent::UpdateCheckFinished {
-                        update_available,
-                        remote_metadata,
-                    } => {
-                        self.ocr.screen_ai_update_available = update_available;
-                        self.ocr.screen_ai_remote_metadata = remote_metadata;
-                        repaint_requested = true;
-                    }
-                    crate::ocr::ScreenAiEvent::SyncProgress { message, progress } => {
-                        if let Ok(mut lock) = self.ocr.screen_ai_sync_progress.lock() {
-                            *lock = Some((message, progress));
-                        }
-                        repaint_requested = true;
-                    }
-                    crate::ocr::ScreenAiEvent::SyncFinished(result) => {
-                        if let Ok(mut lock) = self.ocr.screen_ai_sync_progress.lock() {
-                            *lock = None;
-                        }
-                        match result {
-                            Ok(meta) => {
-                                self.ocr.screen_ai_sync_error = None;
-                                self.ocr.screen_ai_installed_metadata = Some(meta.clone());
-                                self.ocr.screen_ai_update_available = false;
-                                let dir = self.ocr.screen_ai_dir.clone();
-                                let restart_needed =
-                                    crate::ocr::screen_ai::is_screen_ai_restart_required(&dir);
-                                if !restart_needed {
-                                    std::thread::spawn(move || {
-                                        let _ = crate::ocr::screen_ai::warmup_screen_ai(&dir);
-                                    });
-                                    self.info(format!(
-                                        "Chrome Screen AI local OCR model updated to {}!",
-                                        meta.version
-                                    ));
-                                } else {
-                                    self.info(format!(
-                                        "Chrome Screen AI {} staged on disk (restart Michadame to activate new runtime).",
-                                        meta.version
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                self.ocr.screen_ai_sync_error = Some(e.clone());
-                                self.error(format!("Chrome Screen AI model sync failed: {e}"));
-                            }
-                        }
-                        repaint_requested = true;
-                    }
-                }
-            }
-
-            if !self.ocr.boxes.is_empty() && self.ocr.last_scan_time.is_none() {
-                self.ocr.last_scan_time = Some(Instant::now());
-            }
-
-            repaint_requested |= self.handle_ocr_timeout(ctx);
-            repaint_requested |= self.handle_constant_ocr_scanning(ctx);
-
-            let dict_events: Vec<crate::dict::DictEvent> = if let Some(rx) = &self.dict.event_rx {
-                let mut events = Vec::new();
-                while let Ok(event) = rx.try_recv() {
-                    events.push(event);
-                }
-                events
-            } else {
-                Vec::new()
-            };
-
-            for event in dict_events {
-                match event {
-                    crate::dict::DictEvent::UpdateCheckFinished {
-                        update_available,
-                        remote_metadata,
-                    } => {
-                        self.dict.update_available = update_available;
-                        self.dict.remote_metadata = remote_metadata;
-                        repaint_requested = true;
-                    }
-                    crate::dict::DictEvent::SyncProgress { message, progress } => {
-                        if let Ok(mut lock) = self.dict.sync_progress.lock() {
-                            *lock = Some((message, progress));
-                        }
-                        repaint_requested = true;
-                    }
-                    crate::dict::DictEvent::SyncFinished(result) => {
-                        if let Ok(mut lock) = self.dict.sync_progress.lock() {
-                            *lock = None;
-                        }
-                        match result {
-                            Ok(meta) => match self.dict.reload_dict_db(Some(meta.clone())) {
-                                Ok(meta) => {
-                                    self.info(format!(
-                                        "Jitendex dictionary updated to {}!",
-                                        meta.revision
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.error(e.to_string());
-                                }
-                            },
-                            Err(e) => {
-                                self.error(format!("Dictionary sync failed: {e}"));
-                            }
-                        }
-                        repaint_requested = true;
-                    }
-                    crate::dict::DictEvent::FreqUpdateCheckFinished {
-                        update_available,
-                        remote_metadata,
-                    } => {
-                        self.dict.freq_update_available = update_available;
-                        self.dict.remote_freq_metadata = remote_metadata;
-                        repaint_requested = true;
-                    }
-                    crate::dict::DictEvent::FreqSyncProgress { message, progress } => {
-                        if let Ok(mut lock) = self.dict.freq_sync_progress.lock() {
-                            *lock = Some((message, progress));
-                        }
-                        repaint_requested = true;
-                    }
-                    crate::dict::DictEvent::FreqSyncFinished(result) => {
-                        if let Ok(mut lock) = self.dict.freq_sync_progress.lock() {
-                            *lock = None;
-                        }
-                        match result {
-                            Ok(meta) => match self.dict.reload_freq_db(Some(meta.clone())) {
-                                Ok(meta) => {
-                                    self.info(format!(
-                                        "Jiten frequency dictionary updated to {}!",
-                                        meta.revision
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.error(e.to_string());
-                                }
-                            },
-                            Err(e) => {
-                                self.error(format!("Frequency dictionary sync failed: {e}"));
-                            }
-                        }
-                        repaint_requested = true;
-                    }
-                    crate::dict::DictEvent::PitchImportProgress { message, progress } => {
-                        if let Ok(mut lock) = self.dict.pitch_import_progress.lock() {
-                            *lock = Some((message, progress));
-                        }
-                        repaint_requested = true;
-                    }
-                    crate::dict::DictEvent::PitchImportFinished(result) => {
-                        if let Ok(mut lock) = self.dict.pitch_import_progress.lock() {
-                            *lock = None;
-                        }
-                        match result {
-                            Ok(meta) => match self.dict.reload_pitch_db(Some(meta.clone())) {
-                                Ok(meta) => {
-                                    self.dict.pitch_import_error = None;
-                                    if let Ok(guard) = self.dict.pitch_db.lock() {
-                                        if let Some(ref db) = *guard {
-                                            let backfilled = self.bank.backfill_pitches(db);
-                                            if backfilled > 0 {
-                                                tracing::info!(
-                                                    "Backfilled pitch accents for {} mined words",
-                                                    backfilled
-                                                );
-                                            }
-                                        }
-                                    }
-                                    self.info(format!(
-                                        "Imported pitch dictionary '{}' ({} entries)!",
-                                        meta.title, meta.total_entries
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.dict.pitch_import_error = Some(format!("{e:#}"));
-                                    self.error(e.to_string());
-                                }
-                            },
-                            Err(e) => {
-                                self.dict.pitch_import_error = Some(e.clone());
-                                self.error(format!("Pitch dictionary import failed: {e}"));
-                            }
-                        }
-                        repaint_requested = true;
-                    }
-                }
-            }
-
-            for message in self.bank.poll() {
-                match message {
-                    Ok(info) => self.info(info),
-                    Err(err) => self.error(err),
-                }
-                repaint_requested = true;
-            }
-            for event in self.screenshot.poll_events() {
-                match event {
-                    crate::screenshot::ScreenshotEvent::Copied(
-                        crate::screenshot::ScreenshotMode::Normal,
-                    ) => {
-                        self.info("Copied screenshot to clipboard");
-                    }
-                    crate::screenshot::ScreenshotEvent::Copied(
-                        crate::screenshot::ScreenshotMode::PhonePhoto,
-                    ) => {
-                        self.info("Copied smartphone photo to clipboard");
-                    }
-                    crate::screenshot::ScreenshotEvent::Failed(_, err) => {
-                        self.error(format!("Screenshot failed: {err}"));
-                    }
-                }
-                repaint_requested = true;
-            }
-            for mined in self.bank.take_newly_mined() {
-                self.maybe_share_mined_word_to_twitch(&mined);
-            }
-            if self.bank.is_busy() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            }
-            if self.pc98.is_scanning_library
-                || self.pc88.is_scanning_library
-                || self.ps5.has_background_tasks()
-                || self.capture_format_probing
-                || self.webcam_format_probing
-                || self.webcam.vtuber_format_probing
-                || self.usb_reset_in_progress
-            {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
+            repaint_requested |= self.poll_ocr_and_dict_events(ctx);
+            repaint_requested |= self.poll_bank_screenshot_and_background_repaints(ctx);
         }
         if self.steam_deck.is_none() {
-            ui::bank::draw_bank_window(self, ctx);
-            repaint_requested |= ui::studio::draw_studio_window(self, ctx);
-            repaint_requested |= ui::replay_scrub::draw_replay_scrub_window(self, ctx);
-
-            self.twitch.studio_active = self.ui.studio_window_open;
-            if !beam_subframe_only {
-                repaint_requested |= self.twitch.poll(ctx);
-                for (request_id, clip_url) in self.twitch.take_ready_mined_clips() {
-                    if let Err(e) = self.bank.attach_twitch_clip(request_id, &clip_url) {
-                        tracing::warn!("Mining bank: failed to attach Twitch clip: {e}");
-                        self.error(format!("Failed to attach Twitch clip: {e}"));
-                    }
-                }
-                for (is_error, message) in self.twitch.take_notifications() {
-                    if is_error {
-                        self.error(message);
-                    } else {
-                        self.info(message);
-                    }
-                }
-            }
-            ui::twitch_overlay::draw(self, ctx);
+            repaint_requested |= self.draw_desktop_secondary_windows(ctx, beam_subframe_only);
         }
-
-        self.update_fps_counters(ctx);
-        if self.steam_deck.is_none() {
-            ui::debug::draw(self, ctx);
-            self.toasts.show(ctx);
-            if self.is_beam_lockstep_active() && self.beam_lockstep.sweep_start_time.is_some() {
-                let just_after_sub0 = self.beam_lockstep.subframe_index == 0;
-                self.stage_source_frames_for_next_sweep(just_after_sub0);
-            }
-        }
-
-        self.ui.in_egui_frame = false;
-        if self.ui.config_save_pending && !self.ui.any_pointer_down {
-            let now = Instant::now();
-            if let Some(deadline) = self.ui.config_save_deadline {
-                if now >= deadline {
-                    config::flush_pending_config(self);
-                } else {
-                    ctx.request_repaint_after(deadline.saturating_duration_since(now));
-                }
-            } else {
-                config::flush_pending_config(self);
-            }
-        }
-
-        if repaint_requested {
-            ctx.request_repaint();
-        }
+        self.finish_frame(ctx, repaint_requested);
     }
 }
 
@@ -2364,9 +2406,11 @@ mod tests {
     fn test_gamescope_fps_calculation_and_title() {
         let mut state = AppState::default();
         let ctx = egui::Context::default();
-        let mut hook = crate::gamescope::GamescopeHookState::default();
-        hook.is_active = true;
-        hook.initial_resolution = (3840, 2160);
+        let hook = crate::gamescope::GamescopeHookState {
+            is_active: true,
+            initial_resolution: (3840, 2160),
+            ..Default::default()
+        };
         state.gamescope_hook = Some(hook);
 
         state.last_fps_check = Instant::now() - std::time::Duration::from_secs(1);
@@ -2617,16 +2661,18 @@ mod tests {
         let ctx = egui::Context::default();
 
         // Frame 1: Shift+Tab is pressed
-        let mut raw_input = egui::RawInput::default();
-        raw_input.focused = true;
-        raw_input.modifiers.shift = true;
-        raw_input.events.push(egui::Event::Key {
-            key: egui::Key::Tab,
-            physical_key: Some(egui::Key::Tab),
-            pressed: true,
-            repeat: false,
+        let raw_input = egui::RawInput {
+            focused: true,
             modifiers: egui::Modifiers::SHIFT,
-        });
+            events: vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: Some(egui::Key::Tab),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
 
         let _ = ctx.run(raw_input, |ctx| {
             let consumed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
@@ -2646,15 +2692,17 @@ mod tests {
         assert_eq!(ctx.memory(|m| m.focused()), None);
 
         // Frame 2: User presses 'C' with no modifiers
-        let mut raw_input2 = egui::RawInput::default();
-        raw_input2.focused = true;
-        raw_input2.events.push(egui::Event::Key {
-            key: egui::Key::C,
-            physical_key: Some(egui::Key::C),
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
+        let raw_input2 = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: Some(egui::Key::C),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
 
         let mut c_pressed = false;
         let mut wants_kbd = false;
@@ -2918,9 +2966,11 @@ mod tests {
 
     #[test]
     fn test_beam_lockstep_framerate_drops_and_vrr_lfc_multiples() {
-        let mut lockstep = crate::app::models::BeamLockstepState::default();
-        lockstep.last_effective_fph = 2.0;
-        lockstep.last_target_hz = 144;
+        let mut lockstep = crate::app::models::BeamLockstepState {
+            last_effective_fph: 2.0,
+            last_target_hz: 144,
+            ..Default::default()
+        };
 
         let t0 = Instant::now();
         let mut ts_us = 1_000_000_i64;
@@ -2938,7 +2988,13 @@ mod tests {
                 cur_inst - std::time::Duration::from_micros((-jitter_us) as u64)
             };
             lockstep.record_source_frame(ts_us, pop_inst, false);
-            let committed = lockstep.commit_next_sweep_duration(pop_inst, true, true);
+            let committed = lockstep.commit_next_sweep_duration(
+                pop_inst,
+                SweepCommitContext {
+                    got_frame_this_sweep: true,
+                    stream_active: true,
+                },
+            );
             lockstep.sweep_counter += 1;
             assert!(
                 (committed.as_micros() as i64 - 16_667).abs() < 30,
@@ -2960,8 +3016,10 @@ mod tests {
             lockstep.record_source_frame(ts_us, cur_inst, false);
             let committed = lockstep.commit_next_sweep_duration(
                 cur_inst + std::time::Duration::from_micros(900),
-                true,
-                true,
+                SweepCommitContext {
+                    got_frame_this_sweep: true,
+                    stream_active: true,
+                },
             );
             lockstep.sweep_counter += 1;
             // Every sub-frame at 2x must stay above the 144Hz ceiling (>= 6.944ms)
@@ -3033,8 +3091,10 @@ mod tests {
             lockstep.record_source_frame(ts_us, cur_inst, false);
             let committed = lockstep.commit_next_sweep_duration(
                 cur_inst + std::time::Duration::from_micros(1200),
-                true,
-                true,
+                SweepCommitContext {
+                    got_frame_this_sweep: true,
+                    stream_active: true,
+                },
             );
             lockstep.sweep_counter += 1;
             let step_diff_us =

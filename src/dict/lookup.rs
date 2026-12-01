@@ -2,206 +2,230 @@ use super::database::DictDatabase;
 use super::deinflect::Deinflector;
 use super::elongation::elongation_variants;
 use super::long_vowel::long_vowel_variants;
-use super::models::DictPopupState;
+use super::models::{DeinflectionCandidate, DictPopupState, TermEntry};
 use super::particles::ParticleIndex;
 use crate::bank::database::CustomNameEntry;
-use crate::ocr::OcrBox;
+use crate::ocr::{OcrBox, ParsedLine};
 use eframe::egui::{self, Rect};
+
+/// Borrowed dictionary databases, deinflector, and custom-name configuration needed for
+/// hot-path lookup without cloning SQLite connections.
+pub struct LookupContext<'a> {
+    pub db: Option<&'a DictDatabase>,
+    pub freq_db: Option<&'a super::frequency::FreqDatabase>,
+    pub pitch_db: Option<&'a super::pitch::PitchDatabase>,
+    pub deinflector: &'a Deinflector,
+    pub custom_names: &'a [CustomNameEntry],
+    pub current_tag: Option<&'a str>,
+    pub custom_names_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CharSpan {
+    start: usize,
+    end: usize,
+}
+
+impl CharSpan {
+    fn len(self) -> usize {
+        self.end - self.start
+    }
+}
+
+struct ResolvedBoxChar {
+    box_rect: Rect,
+    segments: Vec<LineSegment>,
+    chars: Vec<char>,
+    target_idx: usize,
+    char_idx: usize,
+}
+
+struct FinishedScan {
+    span: CharSpan,
+    entries: Vec<TermEntry>,
+    groups: Vec<usize>,
+}
+
+struct SpanLookupInput {
+    sub_str: String,
+    first_char: char,
+    span: CharSpan,
+}
+
+struct SpanLookupEnv<'a> {
+    ctx: &'a LookupContext<'a>,
+    particle_index: Option<&'a ParticleIndex>,
+    custom_name_index: Option<&'a CustomNameIndex>,
+}
 
 /// Scans OCR boxes under the mouse pointer and performs Yomitan-style Japanese word recognition.
 pub fn lookup_word_at_pointer(
     pointer_pos: egui::Pos2,
     ocr_boxes: &[OcrBox],
     video_rect: egui::Rect,
-    db: Option<&DictDatabase>,
-    freq_db: Option<&super::frequency::FreqDatabase>,
-    deinflector: &Deinflector,
-    custom_names: &[CustomNameEntry],
-    current_tag: Option<&str>,
-    custom_names_gen: u64,
+    ctx: &LookupContext<'_>,
 ) -> Option<DictPopupState> {
-    lookup_word_at_pointer_with_pitch(
-        pointer_pos,
-        ocr_boxes,
-        video_rect,
-        db,
-        freq_db,
-        None,
-        deinflector,
-        custom_names,
-        current_tag,
-        custom_names_gen,
-    )
+    let ctx_no_pitch = LookupContext {
+        pitch_db: None,
+        ..*ctx
+    };
+    lookup_word_at_pointer_with_pitch(pointer_pos, ocr_boxes, video_rect, &ctx_no_pitch)
 }
 
 /// Scans OCR boxes under the mouse pointer and performs Yomitan-style Japanese word recognition,
-/// enriching matched entries with pitch accent contours when `pitch_db` is provided.
+/// enriching matched entries with pitch accent contours when `ctx.pitch_db` is provided.
 pub fn lookup_word_at_pointer_with_pitch(
     pointer_pos: egui::Pos2,
     ocr_boxes: &[OcrBox],
     video_rect: egui::Rect,
-    db: Option<&DictDatabase>,
-    freq_db: Option<&super::frequency::FreqDatabase>,
-    pitch_db: Option<&super::pitch::PitchDatabase>,
-    deinflector: &Deinflector,
-    custom_names: &[CustomNameEntry],
-    current_tag: Option<&str>,
-    custom_names_gen: u64,
+    ctx: &LookupContext<'_>,
 ) -> Option<DictPopupState> {
-    lookup_word_at_pointer_with_pitch_and_char(
-        pointer_pos,
-        ocr_boxes,
-        video_rect,
-        db,
-        freq_db,
-        pitch_db,
-        deinflector,
-        custom_names,
-        current_tag,
-        custom_names_gen,
-    )
-    .map(|(_, _, popup)| popup)
+    lookup_word_at_pointer_with_pitch_and_char(pointer_pos, ocr_boxes, video_rect, ctx)
+        .map(|(_, _, popup)| popup)
 }
 
-fn resolve_box_segments_and_char<'a>(
-    ocr_box: &'a OcrBox,
+fn line_char_spans_px(line: &ParsedLine, video_rect: Rect, is_vert: bool) -> Vec<(f32, f32)> {
+    if line.char_spans.len() != line.text.chars().count() {
+        return Vec::new();
+    }
+    line.char_spans
+        .iter()
+        .map(|&(s0, s1)| {
+            if is_vert {
+                (
+                    video_rect.min.y + s0 * video_rect.height(),
+                    video_rect.min.y + s1 * video_rect.height(),
+                )
+            } else {
+                (
+                    video_rect.min.x + s0 * video_rect.width(),
+                    video_rect.min.x + s1 * video_rect.width(),
+                )
+            }
+        })
+        .collect()
+}
+
+fn build_line_segment(line: &ParsedLine, video_rect: Rect, span: CharSpan) -> LineSegment {
+    let is_vertical = line.writing_direction.is_vertical();
+    LineSegment {
+        min_x: video_rect.min.x + (line.center_x - line.width / 2.0) * video_rect.width(),
+        max_x: video_rect.min.x + (line.center_x + line.width / 2.0) * video_rect.width(),
+        min_y: video_rect.min.y + (line.center_y - line.height / 2.0) * video_rect.height(),
+        max_y: video_rect.min.y + (line.center_y + line.height / 2.0) * video_rect.height(),
+        char_start: span.start,
+        char_len: span.len(),
+        is_vertical,
+        char_spans_px: line_char_spans_px(line, video_rect, is_vertical),
+    }
+}
+
+fn build_box_segments_and_chars(
+    ocr_box: &OcrBox,
+    box_rect: Rect,
+    video_rect: Rect,
+) -> (Vec<LineSegment>, Vec<char>) {
+    let mut chars: Vec<char> = Vec::new();
+    if ocr_box.lines.is_empty() {
+        chars.extend(ocr_box.text.chars());
+        let seg = LineSegment {
+            min_x: box_rect.min.x,
+            max_x: box_rect.max.x,
+            min_y: box_rect.min.y,
+            max_y: box_rect.max.y,
+            char_start: 0,
+            char_len: chars.len(),
+            is_vertical: ocr_box.writing_direction.is_vertical(),
+            char_spans_px: Vec::new(),
+        };
+        return (vec![seg], chars);
+    }
+
+    let segments = ocr_box
+        .lines
+        .iter()
+        .map(|line| {
+            let start = chars.len();
+            chars.extend(line.text.chars());
+            let end = chars.len();
+            build_line_segment(line, video_rect, CharSpan { start, end })
+        })
+        .collect();
+    (segments, chars)
+}
+
+fn axis_distance_to_segment(seg: &LineSegment, pointer_pos: egui::Pos2, is_vertical: bool) -> f32 {
+    let (coord, lo, hi) = if is_vertical {
+        (pointer_pos.x, seg.min_x, seg.max_x)
+    } else {
+        (pointer_pos.y, seg.min_y, seg.max_y)
+    };
+    if coord < lo {
+        lo - coord
+    } else if coord > hi {
+        coord - hi
+    } else {
+        0.0
+    }
+}
+
+fn find_closest_segment_idx(
+    segments: &[LineSegment],
+    pointer_pos: egui::Pos2,
+    is_box_vertical: bool,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.char_len == 0 {
+            continue;
+        }
+        let dist = axis_distance_to_segment(seg, pointer_pos, is_box_vertical);
+        if dist == 0.0 {
+            return Some(i);
+        }
+        if best.is_none_or(|(_, min_dist)| dist < min_dist) {
+            best = Some((i, dist));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn resolve_box_segments_and_char(
+    ocr_box: &OcrBox,
     pointer_pos: egui::Pos2,
     video_rect: egui::Rect,
-) -> Option<(Rect, Vec<LineSegment<'a>>, Vec<char>, usize, usize)> {
+) -> Option<ResolvedBoxChar> {
     let min_x = video_rect.min.x + (ocr_box.center_x - ocr_box.width / 2.0) * video_rect.width();
     let max_x = video_rect.min.x + (ocr_box.center_x + ocr_box.width / 2.0) * video_rect.width();
-    let is_box_vertical = ocr_box.writing_direction.is_vertical();
     let min_y = video_rect.min.y + (ocr_box.center_y - ocr_box.height / 2.0) * video_rect.height();
     let max_y = video_rect.min.y + (ocr_box.center_y + ocr_box.height / 2.0) * video_rect.height();
-
     let box_rect = Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
     if !box_rect.contains(pointer_pos) {
         return None;
     }
 
-    // Break the box into lines with their own geometry. Matching is done over the
-    // concatenation of ALL lines (in OCR reading order) so that words/expressions that
-    // wrap across a line break still match, e.g. "ちょーしが⏎わるかった".
-    let mut segments: Vec<LineSegment<'a>> = if ocr_box.lines.is_empty() {
-        vec![LineSegment {
-            text: ocr_box.text.as_str(),
-            min_x,
-            max_x,
-            min_y,
-            max_y,
-            char_start: 0,
-            char_len: 0,
-            is_vertical: is_box_vertical,
-            char_spans_px: Vec::new(),
-        }]
-    } else {
-        ocr_box
-            .lines
-            .iter()
-            .map(|line| {
-                let is_vert = line.writing_direction.is_vertical();
-                let char_count = line.text.chars().count();
-                let char_spans_px = if line.char_spans.len() == char_count {
-                    line.char_spans
-                        .iter()
-                        .map(|&(s0, s1)| {
-                            if is_vert {
-                                (
-                                    video_rect.min.y + s0 * video_rect.height(),
-                                    video_rect.min.y + s1 * video_rect.height(),
-                                )
-                            } else {
-                                (
-                                    video_rect.min.x + s0 * video_rect.width(),
-                                    video_rect.min.x + s1 * video_rect.width(),
-                                )
-                            }
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                LineSegment {
-                    text: line.text.as_str(),
-                    min_x: video_rect.min.x
-                        + (line.center_x - line.width / 2.0) * video_rect.width(),
-                    max_x: video_rect.min.x
-                        + (line.center_x + line.width / 2.0) * video_rect.width(),
-                    min_y: video_rect.min.y
-                        + (line.center_y - line.height / 2.0) * video_rect.height(),
-                    max_y: video_rect.min.y
-                        + (line.center_y + line.height / 2.0) * video_rect.height(),
-                    char_start: 0,
-                    char_len: 0,
-                    is_vertical: is_vert,
-                    char_spans_px,
-                }
-            })
-            .collect()
-    };
-
-    let mut chars: Vec<char> = Vec::new();
-    for seg in &mut segments {
-        seg.char_start = chars.len();
-        chars.extend(seg.text.chars());
-        seg.char_len = chars.len() - seg.char_start;
-    }
+    let (segments, chars) = build_box_segments_and_chars(ocr_box, box_rect, video_rect);
     if chars.is_empty() {
         return None;
     }
-
-    // Find the line/column closest to or containing pointer_pos
-    let mut target_idx = None;
-    if is_box_vertical {
-        let mut min_dist_x = f32::MAX;
-        for (i, seg) in segments.iter().enumerate() {
-            if seg.char_len == 0 {
-                continue;
-            }
-            if pointer_pos.x >= seg.min_x && pointer_pos.x <= seg.max_x {
-                target_idx = Some(i);
-                break;
-            }
-            let dist = if pointer_pos.x < seg.min_x {
-                seg.min_x - pointer_pos.x
-            } else {
-                pointer_pos.x - seg.max_x
-            };
-            if dist < min_dist_x {
-                min_dist_x = dist;
-                target_idx = Some(i);
-            }
-        }
-    } else {
-        let mut min_dist_y = f32::MAX;
-        for (i, seg) in segments.iter().enumerate() {
-            if seg.char_len == 0 {
-                continue;
-            }
-            if pointer_pos.y >= seg.min_y && pointer_pos.y <= seg.max_y {
-                target_idx = Some(i);
-                break;
-            }
-            let dist = if pointer_pos.y < seg.min_y {
-                seg.min_y - pointer_pos.y
-            } else {
-                pointer_pos.y - seg.max_y
-            };
-            if dist < min_dist_y {
-                min_dist_y = dist;
-                target_idx = Some(i);
-            }
-        }
-    }
-
-    let target_idx = target_idx?;
+    let target_idx = find_closest_segment_idx(
+        &segments,
+        pointer_pos,
+        ocr_box.writing_direction.is_vertical(),
+    )?;
     let target = &segments[target_idx];
+    let char_start = target.char_start;
     let local_idx = target.char_index_at(
         pointer_pos,
-        &chars[target.char_start..target.char_start + target.char_len],
+        &chars[char_start..char_start + target.char_len],
     );
-    let char_idx = target.char_start + local_idx;
-    Some((box_rect, segments, chars, target_idx, char_idx))
+    Some(ResolvedBoxChar {
+        box_rect,
+        segments,
+        chars,
+        target_idx,
+        char_idx: char_start + local_idx,
+    })
 }
 
 /// Resolves `pointer_pos` to the first hit `(box_idx, char_idx)` in `ocr_boxes` using exact
@@ -214,131 +238,102 @@ pub fn resolve_ocr_hover_char(
     if video_rect.width() <= 10.0 || video_rect.height() <= 10.0 || ocr_boxes.is_empty() {
         return None;
     }
-    for (box_idx, ocr_box) in ocr_boxes.iter().enumerate() {
-        if let Some((_, _, _, _, char_idx)) =
-            resolve_box_segments_and_char(ocr_box, pointer_pos, video_rect)
-        {
-            return Some((box_idx, char_idx));
+    ocr_boxes.iter().enumerate().find_map(|(box_idx, ocr_box)| {
+        resolve_box_segments_and_char(ocr_box, pointer_pos, video_rect)
+            .map(|resolved| (box_idx, resolved.char_idx))
+    })
+}
+
+fn compute_word_rects(
+    segments: &[LineSegment],
+    target_idx: usize,
+    span: CharSpan,
+) -> Option<(Rect, Vec<Rect>)> {
+    let mut word_rect = None;
+    let mut extra_word_rects = Vec::new();
+    for (i, seg) in segments.iter().enumerate() {
+        let Some(rect) = seg.sub_rect(span) else {
+            continue;
+        };
+        if i == target_idx {
+            word_rect = Some(rect);
+        } else {
+            extra_word_rects.push(rect);
         }
     }
-    None
+    let primary = word_rect.or_else(|| extra_word_rects.first().copied())?;
+    Some((primary, extra_word_rects))
+}
+
+fn build_popup_from_match(
+    resolved: &ResolvedBoxChar,
+    full_text: String,
+    span: CharSpan,
+    entries_arc: std::sync::Arc<[TermEntry]>,
+) -> Option<DictPopupState> {
+    let (word_rect, extra_word_rects) =
+        compute_word_rects(&resolved.segments, resolved.target_idx, span)?;
+    let entries = entries_arc.to_vec();
+    let now = std::time::Instant::now();
+    Some(DictPopupState {
+        matched_term: entries[0].term.clone(),
+        source_text: full_text,
+        char_range: (span.start, span.end),
+        word_rect,
+        extra_word_rects,
+        box_rect: resolved.box_rect,
+        entries,
+        is_popup_hovered: false,
+        popup_rect: None,
+        last_hover_time: now,
+        last_word_hover_time: now,
+        child: None,
+    })
 }
 
 /// Like [`lookup_word_at_pointer_with_pitch`], also returning `(box_idx, hovered_char_idx)` for
 /// stationary hover short-circuiting on subsequent frames.
-#[allow(clippy::too_many_arguments)]
 pub fn lookup_word_at_pointer_with_pitch_and_char(
     pointer_pos: egui::Pos2,
     ocr_boxes: &[OcrBox],
     video_rect: egui::Rect,
-    db: Option<&DictDatabase>,
-    freq_db: Option<&super::frequency::FreqDatabase>,
-    pitch_db: Option<&super::pitch::PitchDatabase>,
-    deinflector: &Deinflector,
-    custom_names: &[CustomNameEntry],
-    current_tag: Option<&str>,
-    custom_names_gen: u64,
+    ctx: &LookupContext<'_>,
 ) -> Option<(usize, usize, DictPopupState)> {
     if video_rect.width() <= 10.0 || video_rect.height() <= 10.0 || ocr_boxes.is_empty() {
         return None;
     }
 
     for (box_idx, ocr_box) in ocr_boxes.iter().enumerate() {
-        let Some((box_rect, segments, chars, target_idx, char_idx)) =
-            resolve_box_segments_and_char(ocr_box, pointer_pos, video_rect)
+        let Some(resolved) = resolve_box_segments_and_char(ocr_box, pointer_pos, video_rect) else {
+            continue;
+        };
+        let full_text: String = resolved.chars.iter().collect();
+        let Some((start, end, entries_arc)) =
+            scan_chars_at_index_shared(&full_text, &resolved.chars, resolved.char_idx, ctx)
         else {
             continue;
         };
-        let full_text: String = chars.iter().collect();
-
-        let matched_entry = scan_chars_at_index_shared(
-            &full_text,
-            &chars,
-            char_idx,
-            db,
-            freq_db,
-            pitch_db,
-            deinflector,
-            custom_names,
-            current_tag,
-            custom_names_gen,
-        );
-
-        if let Some((start_offset, end_offset, entries_arc)) = matched_entry {
-            // Calculate precise per-line sub-bounding boxes for the recognized word.
-            // The segment on the hovered line becomes `word_rect` (popup anchor); segments on
-            // other lines (when the word wraps) are kept as extra highlight rects.
-            let mut word_rect = None;
-            let mut extra_word_rects = Vec::new();
-            for (i, seg) in segments.iter().enumerate() {
-                if let Some(rect) = seg.sub_rect(start_offset, end_offset) {
-                    if i == target_idx {
-                        word_rect = Some(rect);
-                    } else {
-                        extra_word_rects.push(rect);
-                    }
-                }
-            }
-            let Some(word_rect) = word_rect.or_else(|| extra_word_rects.first().copied()) else {
-                continue;
-            };
-
-            let entries = entries_arc.to_vec();
-            return Some((
-                box_idx,
-                char_idx,
-                DictPopupState {
-                    matched_term: entries[0].term.clone(),
-                    source_text: full_text,
-                    char_range: (start_offset, end_offset),
-                    word_rect,
-                    extra_word_rects,
-                    box_rect,
-                    entries,
-                    is_popup_hovered: false,
-                    popup_rect: None,
-                    last_hover_time: std::time::Instant::now(),
-                    last_word_hover_time: std::time::Instant::now(),
-                    child: None,
-                },
-            ));
+        let span = CharSpan { start, end };
+        if let Some(popup) = build_popup_from_match(&resolved, full_text, span, entries_arc) {
+            return Some((box_idx, resolved.char_idx, popup));
         }
     }
-
     None
 }
 
 /// Scans `text` at character index `char_idx` (Yomitan-style longest-prefix match with
 /// fallback lookbehind, deinflection, long-vowel/elongation normalization, particle swap,
 /// custom names, frequency sorting, and pitch accent enrichment), returning shared `Arc` entries.
-#[allow(clippy::too_many_arguments)]
 pub fn scan_text_at_char_shared(
     text: &str,
     char_idx: usize,
-    db: Option<&DictDatabase>,
-    freq_db: Option<&super::frequency::FreqDatabase>,
-    pitch_db: Option<&super::pitch::PitchDatabase>,
-    deinflector: &Deinflector,
-    custom_names: &[CustomNameEntry],
-    current_tag: Option<&str>,
-    custom_names_gen: u64,
-) -> Option<(usize, usize, std::sync::Arc<[super::models::TermEntry]>)> {
+    ctx: &LookupContext<'_>,
+) -> SharedScanResult {
     let chars: Vec<char> = text.chars().collect();
     if char_idx >= chars.len() {
         return None;
     }
-    scan_chars_at_index_shared(
-        text,
-        &chars,
-        char_idx,
-        db,
-        freq_db,
-        pitch_db,
-        deinflector,
-        custom_names,
-        current_tag,
-        custom_names_gen,
-    )
+    scan_chars_at_index_shared(text, &chars, char_idx, ctx)
 }
 
 /// Scans `text` at character index `char_idx` (Yomitan-style longest-prefix match with
@@ -346,103 +341,47 @@ pub fn scan_text_at_char_shared(
 /// custom names, frequency sorting, and pitch accent enrichment).
 ///
 /// Returns `Some((start_char_idx, end_char_idx, entries))` if a match is found.
-#[allow(clippy::too_many_arguments)]
 pub fn scan_text_at_char(
     text: &str,
     char_idx: usize,
-    db: Option<&DictDatabase>,
-    freq_db: Option<&super::frequency::FreqDatabase>,
-    pitch_db: Option<&super::pitch::PitchDatabase>,
-    deinflector: &Deinflector,
-    custom_names: &[CustomNameEntry],
-    current_tag: Option<&str>,
-    custom_names_gen: u64,
-) -> Option<(usize, usize, Vec<super::models::TermEntry>)> {
-    scan_text_at_char_shared(
-        text,
-        char_idx,
-        db,
-        freq_db,
-        pitch_db,
-        deinflector,
-        custom_names,
-        current_tag,
-        custom_names_gen,
-    )
-    .map(|(s, e, arc)| (s, e, arc.to_vec()))
+    ctx: &LookupContext<'_>,
+) -> Option<(usize, usize, Vec<TermEntry>)> {
+    scan_text_at_char_shared(text, char_idx, ctx).map(|(s, e, arc)| (s, e, arc.to_vec()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_chars_at_index_shared(
+fn lookup_cached_scan(
     full_text: &str,
-    chars: &[char],
     char_idx: usize,
-    db: Option<&DictDatabase>,
-    freq_db: Option<&super::frequency::FreqDatabase>,
-    pitch_db: Option<&super::pitch::PitchDatabase>,
-    deinflector: &Deinflector,
-    custom_names: &[CustomNameEntry],
-    current_tag: Option<&str>,
-    custom_names_gen: u64,
-) -> SharedScanResult {
-    // Scan for word matches Yomitan-style:
-    //
-    // Phase 1 (Direct hover match):
-    // Candidate spans starting EXACTLY at char_idx under the pointer.
-    // We test from longest span (up to 16 characters) down to 1 character.
-    // Spans may continue onto the following line(s) of the same box.
-    // E.g. hovering over 'よ' in "のような気がする" matches "のような気がする".
-    // E.g. hovering over '気' in "のような気がする" matches "気がする" (never "のような気がする"!).
-    // E.g. hovering over 'な' in "なにか" matches "何か" (reading: "なにか").
-    let max_len = 16.min(chars.len().saturating_sub(char_idx));
-    if max_len == 0 {
-        return None;
-    }
-    let particle_index = db.and_then(|d| d.particle_index());
-    let db_generation = db.map_or(0, |d| d.generation);
-    let particle_index_ready = particle_index.is_some();
-    let freq_db_generation = freq_db.map_or(0, |f| f.generation);
-    let pitch_db_generation = pitch_db.map_or(0, |p| p.generation);
-
-    let cached = SCAN_CACHE.with(|c| {
+    ctx: &LookupContext<'_>,
+    particle_index_ready: bool,
+) -> Option<SharedScanResult> {
+    let db_gen = ctx.db.map_or(0, |d| d.generation);
+    let freq_gen = ctx.freq_db.map_or(0, |f| f.generation);
+    let pitch_gen = ctx.pitch_db.map_or(0, |p| p.generation);
+    SCAN_CACHE.with(|c| {
         c.borrow()
             .as_ref()
             .filter(|(k, _)| {
                 k.char_idx == char_idx
-                    && k.db_generation == db_generation
+                    && k.db_generation == db_gen
                     && k.particle_index_ready == particle_index_ready
-                    && k.freq_db_generation == freq_db_generation
-                    && k.pitch_db_generation == pitch_db_generation
-                    && k.custom_names_gen == custom_names_gen
-                    && k.current_tag.as_deref() == current_tag
+                    && k.freq_db_generation == freq_gen
+                    && k.pitch_db_generation == pitch_gen
+                    && k.custom_names_gen == ctx.custom_names_gen
+                    && k.current_tag.as_deref() == ctx.current_tag
                     && k.line_text == full_text
             })
             .map(|(_, v)| v.clone())
-    });
+    })
+}
 
-    if let Some(hit) = cached {
-        return hit;
-    }
-
-    let cache_key = ScanCacheKey {
-        db_generation,
-        particle_index_ready,
-        freq_db_generation,
-        pitch_db_generation,
-        custom_names_gen,
-        current_tag: current_tag.map(str::to_string),
-        line_text: full_text.to_string(),
-        char_idx,
-    };
-
-    let custom_name_index = (!custom_names.is_empty())
-        .then(|| get_or_build_custom_name_index(custom_names, custom_names_gen));
-
-    // All lookups feed one accumulator. Batches are prioritized by effective matched
-    // character length (longest first), then by match tier (exact before normalized,
-    // long-vowel before character-removing elongation), then by discovery order.
-    let mut acc = ScanAccumulator::default();
-
+fn scan_forward_spans(
+    chars: &[char],
+    char_idx: usize,
+    env: &SpanLookupEnv<'_>,
+    acc: &mut ScanAccumulator,
+) {
+    let max_len = 16.min(chars.len().saturating_sub(char_idx));
     for len in (1..=max_len).rev() {
         let start = char_idx;
         let end = char_idx + len;
@@ -453,143 +392,202 @@ fn scan_chars_at_index_shared(
         if is_ignorable_token(&sub_str) {
             continue;
         }
-        let full = find_span_entries(
-            &sub_str,
-            chars[start],
-            (start, end),
-            db,
-            deinflector,
-            particle_index.as_deref(),
-            custom_names,
-            custom_name_index.as_deref(),
-            current_tag,
-            &mut acc,
-        );
-        if full {
+        let input = SpanLookupInput {
+            sub_str,
+            first_char: chars[start],
+            span: CharSpan { start, end },
+        };
+        if find_span_entries(&input, env, acc) {
             break;
         }
     }
+}
 
-    // Phase 2 (Fallback lookbehind):
-    // Only if ZERO dictionary entries start at char_idx, check if the cursor is
-    // in the middle of a word whose starting character is up to 6 characters earlier
-    // (possibly on the previous line).
-    // We search from the closest start (char_idx - 1) backwards to min_start.
-    // Once a start matches, shorter spans from that same start still contribute
-    // alternatives.
-    if !acc.has_any() {
-        let min_start = char_idx.saturating_sub(6);
-        'lookbehind: for start in (min_start..char_idx).rev() {
-            if is_punct_char(chars[start]) {
-                break;
-            }
-            let max_end = (start + 16).min(chars.len());
-            for end in ((char_idx + 1)..=max_end).rev() {
-                if is_punct_char(chars[end - 1]) {
-                    continue;
-                }
-                let sub_str: String = chars[start..end].iter().collect();
-                if is_ignorable_token(&sub_str) {
-                    continue;
-                }
-                let full = find_span_entries(
-                    &sub_str,
-                    chars[start],
-                    (start, end),
-                    db,
-                    deinflector,
-                    particle_index.as_deref(),
-                    custom_names,
-                    custom_name_index.as_deref(),
-                    current_tag,
-                    &mut acc,
-                );
-                if full {
-                    break 'lookbehind;
-                }
-            }
-            if acc.has_any() {
-                break;
-            }
+fn scan_lookbehind_from_start(
+    chars: &[char],
+    span_bounds: CharSpan,
+    env: &SpanLookupEnv<'_>,
+    acc: &mut ScanAccumulator,
+) -> bool {
+    let start = span_bounds.start;
+    let char_idx = span_bounds.end;
+    let max_end = (start + 16).min(chars.len());
+    for end in ((char_idx + 1)..=max_end).rev() {
+        if is_punct_char(chars[end - 1]) {
+            continue;
+        }
+        let sub_str: String = chars[start..end].iter().collect();
+        if is_ignorable_token(&sub_str) {
+            continue;
+        }
+        let input = SpanLookupInput {
+            sub_str,
+            first_char: chars[start],
+            span: CharSpan { start, end },
+        };
+        if find_span_entries(&input, env, acc) {
+            return true;
         }
     }
+    false
+}
 
-    let matched_entry = acc.finish().map(|((start, end), mut entries, groups)| {
-        // Enrich entries with frequency if available and sort. Priority group always
-        // comes first (primary match, then longer before shorter spans, exact before
-        // normalized); frequency only orders entries within the same group.
-        if let Some(fdb) = freq_db {
-            for i in 0..entries.len() {
-                let prev_freq = entries[..i]
-                    .iter()
-                    .find(|prev| prev.term == entries[i].term && prev.reading == entries[i].reading)
-                    .map(|prev| prev.frequency.clone());
-                let freq = match prev_freq {
-                    Some(cached) => cached,
-                    None => fdb.get_frequency(&entries[i].term, &entries[i].reading),
-                };
-                entries[i].frequency = freq;
-            }
-            // Sort in order of frequency: lowest rank first, unranked last.
-            // A kana-only reading frequency (marked with ㋕) on a kanji term represents the reading in kana,
-            // not the kanji word itself. Penalize it compared to a genuine kanji frequency.
-            let by_freq = |a: &super::models::TermEntry, b: &super::models::TermEntry| {
-                let a_kanji = crate::dict::database::contains_kanji(&a.term);
-                let b_kanji = crate::dict::database::contains_kanji(&b.term);
-
-                let a_is_kana_on_kanji =
-                    a_kanji && a.frequency.as_ref().map_or(false, |f| f.is_kana_freq());
-                let b_is_kana_on_kanji =
-                    b_kanji && b.frequency.as_ref().map_or(false, |f| f.is_kana_freq());
-
-                match (a_is_kana_on_kanji, b_is_kana_on_kanji) {
-                    (false, true) if a.frequency.is_some() => std::cmp::Ordering::Less,
-                    (true, false) if b.frequency.is_some() => std::cmp::Ordering::Greater,
-                    _ => match (&a.frequency, &b.frequency) {
-                        (Some(fa), Some(fb)) => fa.rank.cmp(&fb.rank),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    },
-                }
-            };
-            let mut tagged: Vec<_> = groups.into_iter().zip(entries).collect();
-            tagged.sort_by(|(ga, a), (gb, b)| {
-                ga.cmp(gb).then_with(|| by_freq(a, b)).then_with(|| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-            });
-            entries = tagged.into_iter().map(|(_, e)| e).collect();
+fn scan_lookbehind_spans(
+    chars: &[char],
+    char_idx: usize,
+    env: &SpanLookupEnv<'_>,
+    acc: &mut ScanAccumulator,
+) {
+    let min_start = char_idx.saturating_sub(6);
+    for start in (min_start..char_idx).rev() {
+        if is_punct_char(chars[start]) {
+            break;
         }
-        if let Some(pdb) = pitch_db {
-            for i in 0..entries.len() {
-                let prev_pitches = entries[..i]
-                    .iter()
-                    .find(|prev| prev.term == entries[i].term && prev.reading == entries[i].reading)
-                    .map(|prev| prev.pitches.clone());
-                let pitches = match prev_pitches {
-                    Some(cached) => cached,
-                    None => pdb.get_pitches(&entries[i].term, &entries[i].reading),
-                };
-                entries[i].pitches = pitches;
-            }
+        let full = scan_lookbehind_from_start(
+            chars,
+            CharSpan {
+                start,
+                end: char_idx,
+            },
+            env,
+            acc,
+        );
+        if full || acc.has_any() {
+            break;
         }
-        (
-            start,
-            end,
-            std::sync::Arc::<[super::models::TermEntry]>::from(entries),
-        )
+    }
+}
+
+fn compare_entries_by_freq(a: &TermEntry, b: &TermEntry) -> std::cmp::Ordering {
+    let a_kana_on_kanji = crate::dict::database::contains_kanji(&a.term)
+        && a.frequency.as_ref().is_some_and(|f| f.is_kana_freq());
+    let b_kana_on_kanji = crate::dict::database::contains_kanji(&b.term)
+        && b.frequency.as_ref().is_some_and(|f| f.is_kana_freq());
+
+    match (a_kana_on_kanji, b_kana_on_kanji) {
+        (false, true) if a.frequency.is_some() => std::cmp::Ordering::Less,
+        (true, false) if b.frequency.is_some() => std::cmp::Ordering::Greater,
+        _ => match (&a.frequency, &b.frequency) {
+            (Some(fa), Some(fb)) => fa.rank.cmp(&fb.rank),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        },
+    }
+}
+
+fn enrich_and_sort_by_freq(
+    entries: Vec<TermEntry>,
+    groups: Vec<usize>,
+    fdb: &super::frequency::FreqDatabase,
+) -> Vec<TermEntry> {
+    let mut entries = entries;
+    for i in 0..entries.len() {
+        let prev_freq = entries[..i]
+            .iter()
+            .find(|prev| prev.term == entries[i].term && prev.reading == entries[i].reading)
+            .map(|prev| prev.frequency.clone());
+        entries[i].frequency = prev_freq.unwrap_or_else(|| fdb.get_frequency(&entries[i].key()));
+    }
+    let mut tagged: Vec<_> = groups.into_iter().zip(entries).collect();
+    tagged.sort_by(|(ga, a), (gb, b)| {
+        ga.cmp(gb)
+            .then_with(|| compare_entries_by_freq(a, b))
+            .then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
+    tagged.into_iter().map(|(_, e)| e).collect()
+}
+
+fn enrich_pitches(entries: &mut [TermEntry], pdb: &super::pitch::PitchDatabase) {
+    for i in 0..entries.len() {
+        let prev_pitches = entries[..i]
+            .iter()
+            .find(|prev| prev.term == entries[i].term && prev.reading == entries[i].reading)
+            .map(|prev| prev.pitches.clone());
+        entries[i].pitches = prev_pitches.unwrap_or_else(|| pdb.get_pitches(&entries[i].key()));
+    }
+}
+
+fn finalize_scan_result(
+    finished: FinishedScan,
+    ctx: &LookupContext<'_>,
+) -> (usize, usize, std::sync::Arc<[TermEntry]>) {
+    let mut entries = match ctx.freq_db {
+        Some(fdb) => enrich_and_sort_by_freq(finished.entries, finished.groups, fdb),
+        None => finished.entries,
+    };
+    if let Some(pdb) = ctx.pitch_db {
+        enrich_pitches(&mut entries, pdb);
+    }
+    (
+        finished.span.start,
+        finished.span.end,
+        std::sync::Arc::<[TermEntry]>::from(entries),
+    )
+}
+
+fn build_scan_cache_key(
+    full_text: &str,
+    char_idx: usize,
+    ctx: &LookupContext<'_>,
+    particle_index_ready: bool,
+) -> ScanCacheKey {
+    ScanCacheKey {
+        db_generation: ctx.db.map_or(0, |d| d.generation),
+        particle_index_ready,
+        freq_db_generation: ctx.freq_db.map_or(0, |f| f.generation),
+        pitch_db_generation: ctx.pitch_db.map_or(0, |p| p.generation),
+        custom_names_gen: ctx.custom_names_gen,
+        current_tag: ctx.current_tag.map(str::to_string),
+        line_text: full_text.to_string(),
+        char_idx,
+    }
+}
+
+fn scan_chars_at_index_shared(
+    full_text: &str,
+    chars: &[char],
+    char_idx: usize,
+    ctx: &LookupContext<'_>,
+) -> SharedScanResult {
+    if char_idx >= chars.len() {
+        return None;
+    }
+    let particle_index = ctx.db.and_then(|d| d.particle_index());
+    let particle_index_ready = particle_index.is_some();
+    if let Some(hit) = lookup_cached_scan(full_text, char_idx, ctx, particle_index_ready) {
+        return hit;
+    }
+
+    let cache_key = build_scan_cache_key(full_text, char_idx, ctx, particle_index_ready);
+    let custom_name_index = (!ctx.custom_names.is_empty())
+        .then(|| get_or_build_custom_name_index(ctx.custom_names, ctx.custom_names_gen));
+    let env = SpanLookupEnv {
+        ctx,
+        particle_index: particle_index.as_deref(),
+        custom_name_index: custom_name_index.as_deref(),
+    };
+
+    let mut acc = ScanAccumulator::default();
+    scan_forward_spans(chars, char_idx, &env, &mut acc);
+    if !acc.has_any() {
+        scan_lookbehind_spans(chars, char_idx, &env, &mut acc);
+    }
+
+    let matched_entry = acc
+        .finish()
+        .map(|finished| finalize_scan_result(finished, ctx));
     SCAN_CACHE.with(|c| *c.borrow_mut() = Some((cache_key, matched_entry.clone())));
     matched_entry
 }
 
 /// A single OCR line within a box, with its screen geometry and its character range
 /// inside the box's concatenated text.
-struct LineSegment<'a> {
-    text: &'a str,
+struct LineSegment {
     min_x: f32,
     max_x: f32,
     min_y: f32,
@@ -600,7 +598,70 @@ struct LineSegment<'a> {
     char_spans_px: Vec<(f32, f32)>,
 }
 
-impl LineSegment<'_> {
+struct GapResolution {
+    idx: usize,
+    coord: f32,
+    s1: f32,
+    next_s0: f32,
+    cross_size: f32,
+}
+
+fn resolve_gap_char_index(gap: &GapResolution, seg_chars: &[char]) -> usize {
+    let left_is_punct = is_punct_char(seg_chars.get(gap.idx).copied().unwrap_or(' '));
+    let right_is_punct = is_punct_char(seg_chars.get(gap.idx + 1).copied().unwrap_or(' '));
+    if left_is_punct && !right_is_punct {
+        return if gap.next_s0 - gap.coord <= gap.cross_size * 0.12 {
+            gap.idx + 1
+        } else {
+            gap.idx
+        };
+    }
+    if !left_is_punct && right_is_punct {
+        return if gap.coord - gap.s1 <= gap.cross_size * 0.12 {
+            gap.idx
+        } else {
+            gap.idx + 1
+        };
+    }
+    let mid = (gap.s1 + gap.next_s0) * 0.5;
+    if gap.coord < mid {
+        gap.idx
+    } else {
+        gap.idx + 1
+    }
+}
+
+impl LineSegment {
+    fn char_index_from_spans(&self, coord: f32, seg_chars: &[char]) -> usize {
+        if coord <= self.char_spans_px[0].0 {
+            return 0;
+        }
+        let cross_size = if self.is_vertical {
+            (self.max_x - self.min_x).max(1.0)
+        } else {
+            (self.max_y - self.min_y).max(1.0)
+        };
+        for i in 0..self.char_len {
+            let (s0, s1) = self.char_spans_px[i];
+            if coord >= s0 && coord <= s1 {
+                return i;
+            }
+            if let Some(&(next_s0, _)) = self.char_spans_px.get(i + 1) {
+                if coord > s1 && coord < next_s0 {
+                    let gap = GapResolution {
+                        idx: i,
+                        coord,
+                        s1,
+                        next_s0,
+                        cross_size,
+                    };
+                    return resolve_gap_char_index(&gap, seg_chars);
+                }
+            }
+        }
+        self.char_len - 1
+    }
+
     /// Resolves a screen pointer position to a local character index `[0, self.char_len)`.
     fn char_index_at(&self, pointer_pos: egui::Pos2, seg_chars: &[char]) -> usize {
         if self.char_len == 0 {
@@ -612,67 +673,30 @@ impl LineSegment<'_> {
             pointer_pos.x
         };
         if self.char_spans_px.len() == self.char_len {
-            let cross_size = if self.is_vertical {
-                (self.max_x - self.min_x).max(1.0)
-            } else {
-                (self.max_y - self.min_y).max(1.0)
-            };
-            if coord <= self.char_spans_px[0].0 {
-                return 0;
-            }
-            for i in 0..self.char_len {
-                let (s0, s1) = self.char_spans_px[i];
-                if coord >= s0 && coord <= s1 {
-                    return i;
-                }
-                if i + 1 < self.char_len {
-                    let next_s0 = self.char_spans_px[i + 1].0;
-                    if coord > s1 && coord < next_s0 {
-                        let left_c = seg_chars.get(i).copied().unwrap_or(' ');
-                        let right_c = seg_chars.get(i + 1).copied().unwrap_or(' ');
-                        let left_is_punct = is_punct_char(left_c);
-                        let right_is_punct = is_punct_char(right_c);
-                        if left_is_punct && !right_is_punct {
-                            // Trailing whitespace inside a 1-em punctuation cell (e.g. after 、 or 。):
-                            // only snap to the following word when the pointer is right against it.
-                            return if next_s0 - coord <= cross_size * 0.12 {
-                                i + 1
-                            } else {
-                                i
-                            };
-                        }
-                        if !left_is_punct && right_is_punct {
-                            // Leading whitespace inside a 1-em opening bracket cell (e.g. before 「):
-                            return if coord - s1 <= cross_size * 0.12 {
-                                i
-                            } else {
-                                i + 1
-                            };
-                        }
-                        let mid = (s1 + next_s0) * 0.5;
-                        return if coord < mid { i } else { i + 1 };
-                    }
-                }
-            }
-            return self.char_len - 1;
+            return self.char_index_from_spans(coord, seg_chars);
         }
-
-        if self.is_vertical {
-            let line_h = (self.max_y - self.min_y).max(1.0);
-            let t = ((coord - self.min_y) / line_h).clamp(0.0, 0.999);
-            ((t * self.char_len as f32).floor() as usize).min(self.char_len - 1)
+        let (origin, span) = if self.is_vertical {
+            (self.min_y, (self.max_y - self.min_y).max(1.0))
         } else {
-            let line_w = (self.max_x - self.min_x).max(1.0);
-            let t = ((coord - self.min_x) / line_w).clamp(0.0, 0.999);
-            ((t * self.char_len as f32).floor() as usize).min(self.char_len - 1)
+            (self.min_x, (self.max_x - self.min_x).max(1.0))
+        };
+        let t = ((coord - origin) / span).clamp(0.0, 0.999);
+        ((t * self.char_len as f32).floor() as usize).min(self.char_len - 1)
+    }
+
+    fn axis_sub_rect(&self, c0: f32, c1: f32) -> Rect {
+        if self.is_vertical {
+            Rect::from_min_max(egui::pos2(self.min_x, c0), egui::pos2(self.max_x, c1))
+        } else {
+            Rect::from_min_max(egui::pos2(c0, self.min_y), egui::pos2(c1, self.max_y))
         }
     }
 
-    /// Screen rect covering the part of global char range [start, end) on this line, if any.
-    fn sub_rect(&self, start: usize, end: usize) -> Option<Rect> {
+    /// Screen rect covering the part of global char range `[span.start, span.end)` on this line.
+    fn sub_rect(&self, span: CharSpan) -> Option<Rect> {
         let seg_end = self.char_start + self.char_len;
-        let s = start.max(self.char_start);
-        let e = end.min(seg_end);
+        let s = span.start.max(self.char_start);
+        let e = span.end.min(seg_end);
         if s >= e || self.char_len == 0 {
             return None;
         }
@@ -681,36 +705,18 @@ impl LineSegment<'_> {
         if self.char_spans_px.len() == self.char_len {
             let c0 = self.char_spans_px[local_s].0;
             let c1 = self.char_spans_px[local_e - 1].1;
-            return if self.is_vertical {
-                Some(Rect::from_min_max(
-                    egui::pos2(self.min_x, c0),
-                    egui::pos2(self.max_x, c1),
-                ))
-            } else {
-                Some(Rect::from_min_max(
-                    egui::pos2(c0, self.min_y),
-                    egui::pos2(c1, self.max_y),
-                ))
-            };
+            return Some(self.axis_sub_rect(c0, c1));
         }
         let n = self.char_len as f32;
-        if self.is_vertical {
-            let h = self.max_y - self.min_y;
-            let y0 = self.min_y + (local_s as f32 / n) * h;
-            let y1 = self.min_y + (local_e as f32 / n) * h;
-            Some(Rect::from_min_max(
-                egui::pos2(self.min_x, y0),
-                egui::pos2(self.max_x, y1),
-            ))
+        let (origin, total) = if self.is_vertical {
+            (self.min_y, self.max_y - self.min_y)
         } else {
-            let w = self.max_x - self.min_x;
-            let x0 = self.min_x + (local_s as f32 / n) * w;
-            let x1 = self.min_x + (local_e as f32 / n) * w;
-            Some(Rect::from_min_max(
-                egui::pos2(x0, self.min_y),
-                egui::pos2(x1, self.max_y),
-            ))
-        }
+            (self.min_x, self.max_x - self.min_x)
+        };
+        Some(self.axis_sub_rect(
+            origin + (local_s as f32 / n) * total,
+            origin + (local_e as f32 / n) * total,
+        ))
     }
 }
 
@@ -751,36 +757,44 @@ struct CustomNameIndex {
     by_first_char: std::collections::HashMap<char, Vec<(usize, usize)>>,
 }
 
+fn alternate_kana_char(c: char) -> Option<char> {
+    let u = c as u32;
+    if (0x3041..=0x3096).contains(&u) {
+        char::from_u32(u + 0x60)
+    } else if (0x30A1..=0x30F6).contains(&u) {
+        char::from_u32(u - 0x60)
+    } else {
+        None
+    }
+}
+
 impl CustomNameIndex {
+    fn register_entry(
+        by_first_char: &mut std::collections::HashMap<char, Vec<(usize, usize)>>,
+        ch: char,
+        entry_slot: (usize, usize),
+    ) {
+        let bucket = by_first_char.entry(ch).or_default();
+        if !bucket.contains(&entry_slot) {
+            bucket.push(entry_slot);
+        }
+    }
+
     fn build(custom_names: &[CustomNameEntry]) -> Self {
         let mut by_first_char: std::collections::HashMap<char, Vec<(usize, usize)>> =
             std::collections::HashMap::new();
 
-        let mut register = |ch: char, char_len: usize, idx: usize| {
-            let bucket = by_first_char.entry(ch).or_default();
-            if !bucket.contains(&(char_len, idx)) {
-                bucket.push((char_len, idx));
-            }
-        };
-
         for (idx, entry) in custom_names.iter().enumerate() {
             if let Some(kc) = entry.kanji.chars().next() {
-                let klen = entry.kanji.chars().count();
-                register(kc, klen, idx);
+                Self::register_entry(&mut by_first_char, kc, (entry.kanji.chars().count(), idx));
             }
-            if let Some(fc) = entry.furigana.chars().next() {
-                let flen = entry.furigana.chars().count();
-                register(fc, flen, idx);
-                let u = fc as u32;
-                if (0x3041..=0x3096).contains(&u) {
-                    if let Some(alt_c) = char::from_u32(u + 0x60) {
-                        register(alt_c, flen, idx);
-                    }
-                } else if (0x30A1..=0x30F6).contains(&u) {
-                    if let Some(alt_c) = char::from_u32(u - 0x60) {
-                        register(alt_c, flen, idx);
-                    }
-                }
+            let Some(fc) = entry.furigana.chars().next() else {
+                continue;
+            };
+            let flen = entry.furigana.chars().count();
+            Self::register_entry(&mut by_first_char, fc, (flen, idx));
+            if let Some(alt_c) = alternate_kana_char(fc) {
+                Self::register_entry(&mut by_first_char, alt_c, (flen, idx));
             }
         }
 
@@ -862,193 +876,227 @@ fn custom_name_to_term_entry(name: &CustomNameEntry) -> super::models::TermEntry
     }
 }
 
-/// Looks up dictionary entries for a single candidate span, in tiers:
-///
-/// 0. Custom names matching the span (kanji or furigana/reading), prioritized by current tag.
-/// 1. Exact / deinflected match from dictionary database.
-/// 2. Long-vowel normalized match for any word (e.g. `どーせ` → `どうせ`,
-///    `せんせー` → `せんせい`), combined with deinflection.
-///    2b. Emphatic elongation normalization: runs of `っ`/`ッ` collapsed or removed, `ー` and
-///    `〜` removed (e.g. `ぜっっったい` → `ぜったい`, `ぜーんぜん` → `ぜんぜん`,
-///    `い〜っぱい` → `いっぱい`), combined with deinflection.
-/// 3. Particle-swapped forms of set expressions over the candidates of 1 and 2
-///    (e.g. `突拍子がない` → `突拍子もない`). Only entries tagged as expressions are kept.
-#[allow(clippy::too_many_arguments)]
-fn find_span_entries(
-    sub_str: &str,
-    first_char: char,
-    span: (usize, usize),
-    db: Option<&DictDatabase>,
-    deinflector: &Deinflector,
-    particle_index: Option<&ParticleIndex>,
-    custom_names: &[CustomNameEntry],
-    custom_name_index: Option<&CustomNameIndex>,
-    current_tag: Option<&str>,
+fn custom_name_matches_tag(name: &CustomNameEntry, current_tag: Option<&str>) -> bool {
+    match (current_tag, name.source_tag.as_deref()) {
+        (Some(curr), Some(tag)) => {
+            !curr.trim().is_empty() && tag.trim().eq_ignore_ascii_case(curr.trim())
+        }
+        _ => false,
+    }
+}
+
+fn partition_matching_custom_names(
+    candidates_for_char: &[(usize, usize)],
+    input: &SpanLookupInput,
+    env: &SpanLookupEnv<'_>,
+) -> (Vec<TermEntry>, Vec<TermEntry>) {
+    let span_len = input.span.len();
+    let is_mixed_kana = super::database::has_katakana(&input.sub_str)
+        && super::database::has_hiragana(&input.sub_str);
+    let alt_kana = (!is_mixed_kana)
+        .then(|| crate::dict::database::to_alternate_kana(&input.sub_str))
+        .flatten();
+
+    let (mut tagged, mut other) = (Vec::new(), Vec::new());
+    for &(clen, idx) in candidates_for_char {
+        if clen != span_len {
+            continue;
+        }
+        let n = &env.ctx.custom_names[idx];
+        let matched = n.kanji == input.sub_str
+            || n.furigana == input.sub_str
+            || alt_kana.as_deref() == Some(n.furigana.as_str());
+        if !matched {
+            continue;
+        }
+        let entry = custom_name_to_term_entry(n);
+        if custom_name_matches_tag(n, env.ctx.current_tag) {
+            tagged.push(entry);
+        } else {
+            other.push(entry);
+        }
+    }
+    (tagged, other)
+}
+
+fn match_custom_names_for_span(
+    input: &SpanLookupInput,
+    env: &SpanLookupEnv<'_>,
     acc: &mut ScanAccumulator,
 ) -> bool {
-    let span_len = span.1 - span.0;
+    let span_len = input.span.len();
+    let Some(candidates_for_char) = env
+        .custom_name_index
+        .and_then(|idx| idx.candidates_for(input.first_char))
+        .filter(|list| list.iter().any(|&(clen, _)| clen == span_len))
+    else {
+        return false;
+    };
 
-    // 0. Check custom names via first-char + length index (O(matches) instead of O(N_names)).
-    if let Some(candidates_for_char) =
-        custom_name_index.and_then(|idx| idx.candidates_for(first_char))
+    let (tagged_names, other_names) =
+        partition_matching_custom_names(candidates_for_char, input, env);
+    if !tagged_names.is_empty()
+        && acc.absorb(input.span, span_len, MatchTier::CustomTagged, tagged_names)
     {
-        if candidates_for_char
+        return true;
+    }
+    !other_names.is_empty() && acc.absorb(input.span, span_len, MatchTier::CustomOther, other_names)
+}
+
+fn build_exact_deinflection_candidates(
+    sub_str: &str,
+    deinflector: &Deinflector,
+) -> Vec<DeinflectionCandidate> {
+    let mut candidates = deinflector.deinflect(sub_str);
+    // Only pre-convert Katakana to Hiragana when the span has no Hiragana.
+    if super::database::has_hiragana(sub_str) {
+        return candidates;
+    }
+    let hira_str = super::database::katakana_to_hiragana(sub_str);
+    if hira_str == sub_str {
+        return candidates;
+    }
+    for cand in deinflector.deinflect(&hira_str) {
+        if !candidates
             .iter()
-            .any(|&(clen, _)| clen == span_len)
+            .any(|c| c.term == cand.term && c.rules == cand.rules)
         {
-            let is_mixed_kana =
-                super::database::has_katakana(sub_str) && super::database::has_hiragana(sub_str);
-            let alt_kana = (!is_mixed_kana)
-                .then(|| crate::dict::database::to_alternate_kana(sub_str))
-                .flatten();
+            candidates.push(cand);
+        }
+    }
+    candidates
+}
 
-            let mut matching_names: Vec<&CustomNameEntry> = Vec::new();
-            for &(clen, idx) in candidates_for_char {
-                if clen != span_len {
-                    continue;
-                }
-                let n = &custom_names[idx];
-                if n.kanji == sub_str
-                    || n.furigana == sub_str
-                    || alt_kana.as_deref() == Some(n.furigana.as_str())
-                {
-                    matching_names.push(n);
-                }
+fn deinflect_normalized_variant(
+    variant_pair: &(String, String),
+    deinflector: &Deinflector,
+) -> Vec<DeinflectionCandidate> {
+    let mut cands = deinflector.deinflect(&variant_pair.0);
+    for cand in &mut cands {
+        cand.reasons.insert(0, variant_pair.1.clone());
+    }
+    cands
+}
+
+#[derive(Default)]
+struct VariantTierOutcome {
+    full: bool,
+    matched_any: bool,
+    extra_candidates: Vec<DeinflectionCandidate>,
+}
+
+fn search_variant_tier(
+    input: &SpanLookupInput,
+    variants: &[(String, String)],
+    tier: MatchTier,
+    env_and_acc: (&SpanLookupEnv<'_>, &mut ScanAccumulator),
+) -> VariantTierOutcome {
+    let (env, acc) = env_and_acc;
+    let Some(db) = env.ctx.db else {
+        return VariantTierOutcome::default();
+    };
+    let mut out = VariantTierOutcome::default();
+    for pair in variants {
+        let eff_len = if tier == MatchTier::Elongation {
+            pair.0.chars().count()
+        } else {
+            input.span.len()
+        };
+        let cands = deinflect_normalized_variant(pair, env.ctx.deinflector);
+        if let Ok(entries) = db.find_terms(&cands) {
+            out.matched_any |= !entries.is_empty();
+            if acc.absorb(input.span, eff_len, tier, entries) {
+                out.full = true;
+                return out;
             }
+        }
+        out.extra_candidates.extend(cands);
+    }
+    out
+}
 
-            if !matching_names.is_empty() {
-                let matches_tag = |n: &&CustomNameEntry| -> bool {
-                    match (current_tag, n.source_tag.as_deref()) {
-                        (Some(curr), Some(tag)) => {
-                            !curr.trim().is_empty() && tag.trim().eq_ignore_ascii_case(curr.trim())
-                        }
-                        _ => false,
-                    }
-                };
+fn search_elongation_if_applicable(
+    input: &SpanLookupInput,
+    matched_exact_or_lv: bool,
+    candidates: &mut Vec<DeinflectionCandidate>,
+    env_and_acc: (&SpanLookupEnv<'_>, &mut ScanAccumulator),
+) -> bool {
+    let skip_elongation = matched_exact_or_lv
+        && !super::database::has_hiragana(&input.sub_str)
+        && super::database::has_katakana(&input.sub_str);
+    if skip_elongation {
+        return false;
+    }
+    let el_variants = elongation_variants(&input.sub_str);
+    if el_variants.is_empty() {
+        return false;
+    }
+    let out = search_variant_tier(input, &el_variants, MatchTier::Elongation, env_and_acc);
+    candidates.extend(out.extra_candidates);
+    out.full
+}
 
-                // Separate entries matching current tag (top priority) from other custom names
-                let mut tagged_names = Vec::new();
-                let mut other_names = Vec::new();
-                for name in matching_names {
-                    if matches_tag(&name) {
-                        tagged_names.push(custom_name_to_term_entry(name));
-                    } else {
-                        other_names.push(custom_name_to_term_entry(name));
-                    }
-                }
+fn search_particle_swap_tier(
+    input: &SpanLookupInput,
+    candidates: &[DeinflectionCandidate],
+    env: &SpanLookupEnv<'_>,
+    acc: &mut ScanAccumulator,
+) -> bool {
+    let (Some(db), Some(index), false) = (env.ctx.db, env.particle_index, acc.has_any()) else {
+        return false;
+    };
+    let swapped = index.swapped_candidates(candidates);
+    if swapped.is_empty() {
+        return false;
+    }
+    let Ok(mut entries) = db.find_terms(&swapped) else {
+        return false;
+    };
+    entries.retain(|e| index.is_allowed(&e.key()));
+    acc.absorb(
+        input.span,
+        input.span.len(),
+        MatchTier::ParticleSwap,
+        entries,
+    )
+}
 
-                if !tagged_names.is_empty() {
-                    if acc.absorb(span, span_len, MatchTier::CustomTagged, tagged_names) {
-                        return true;
-                    }
-                }
-                if !other_names.is_empty() {
-                    if acc.absorb(span, span_len, MatchTier::CustomOther, other_names) {
-                        return true;
-                    }
-                }
-            }
+/// Looks up dictionary entries for a single candidate span across all match tiers.
+fn find_span_entries(
+    input: &SpanLookupInput,
+    env: &SpanLookupEnv<'_>,
+    acc: &mut ScanAccumulator,
+) -> bool {
+    if match_custom_names_for_span(input, env, acc) {
+        return true;
+    }
+    let Some(db) = env.ctx.db else {
+        return false;
+    };
+
+    let mut candidates = build_exact_deinflection_candidates(&input.sub_str, env.ctx.deinflector);
+    let mut matched_exact_or_lv = false;
+    if let Ok(entries) = db.find_terms(&candidates) {
+        matched_exact_or_lv = !entries.is_empty();
+        if acc.absorb(input.span, input.span.len(), MatchTier::Exact, entries) {
+            return true;
         }
     }
 
-    // 1. Check Japanese dictionary (if available)
-    if let Some(db) = db {
-        let mut candidates = deinflector.deinflect(sub_str);
-        // Only pre-convert Katakana to Hiragana for deinflection when the span has no
-        // Hiragana (i.e. the conjugation ending itself is written in Katakana, e.g. "タベタ").
-        // If the span already contains Hiragana, any Hiragana inflection suffix is already
-        // deinflected directly on `sub_str` while preserving the Katakana/Hiragana boundary.
-        if !super::database::has_hiragana(sub_str) {
-            let hira_str = super::database::katakana_to_hiragana(sub_str);
-            if hira_str != sub_str {
-                for cand in deinflector.deinflect(&hira_str) {
-                    if !candidates
-                        .iter()
-                        .any(|c| c.term == cand.term && c.rules == cand.rules)
-                    {
-                        candidates.push(cand);
-                    }
-                }
-            }
-        }
-        let mut matched_exact_or_lv = false;
-        if let Ok(entries) = db.find_terms(&candidates) {
-            if !entries.is_empty() {
-                matched_exact_or_lv = true;
-            }
-            if acc.absorb(span, span_len, MatchTier::Exact, entries) {
-                return true;
-            }
-        }
-
-        // Tier 2: long-vowel (ー) normalization. Only does work if the span contains ー.
-        let variants = long_vowel_variants(sub_str);
-        if !variants.is_empty() {
-            let mut lv_candidates = Vec::new();
-            // Variants are in priority order (e.g. せー → せい before せえ); first hit wins.
-            for (variant, reason) in &variants {
-                let mut cands = deinflector.deinflect(variant);
-                for cand in &mut cands {
-                    // Normalization is applied to the surface text first, so it leads the trail.
-                    cand.reasons.insert(0, reason.clone());
-                }
-                if let Ok(entries) = db.find_terms(&cands) {
-                    if !entries.is_empty() {
-                        matched_exact_or_lv = true;
-                    }
-                    if acc.absorb(span, span_len, MatchTier::LongVowel, entries) {
-                        return true;
-                    }
-                }
-                lv_candidates.extend(cands);
-            }
-            candidates.extend(lv_candidates);
-        }
-
-        // Tier 2b: emphatic elongation (ぜっっったい, ぜーんぜん, い〜っぱい). Only does work if
-        // the span contains っ/ッ, ー or 〜.
-        // If a pure-Katakana word already matched in Tier 1/2 (e.g. "カード", "ビール"), do not
-        // strip its single standard Katakana long vowel ー to produce false-friend alternatives
-        // (e.g. "カド" / 角, "ビル").
-        let skip_elongation = matched_exact_or_lv
-            && !super::database::has_hiragana(sub_str)
-            && super::database::has_katakana(sub_str);
-        if !skip_elongation {
-            let variants = elongation_variants(sub_str);
-            if !variants.is_empty() {
-                let mut el_candidates = Vec::new();
-                for (variant, reason) in &variants {
-                    let eff_len = variant.chars().count();
-                    let mut cands = deinflector.deinflect(variant);
-                    for cand in &mut cands {
-                        cand.reasons.insert(0, reason.clone());
-                    }
-                    if let Ok(entries) = db.find_terms(&cands) {
-                        if acc.absorb(span, eff_len, MatchTier::Elongation, entries) {
-                            return true;
-                        }
-                    }
-                    el_candidates.extend(cands);
-                }
-                candidates.extend(el_candidates);
-            }
-        }
-
-        // Tier 3: particle swap for expressions. Unlike spelling normalizations, a swap yields a
-        // different expression (気がする vs 気もする), so it is only used when nothing else matched
-        // and never contributes alternatives.
-        if let (Some(index), false) = (particle_index, acc.has_any()) {
-            let swapped = index.swapped_candidates(&candidates);
-            if !swapped.is_empty() {
-                if let Ok(mut entries) = db.find_terms(&swapped) {
-                    entries.retain(|e| index.is_allowed(&e.term, &e.reading));
-                    return acc.absorb(span, span_len, MatchTier::ParticleSwap, entries);
-                }
-            }
+    let lv_variants = long_vowel_variants(&input.sub_str);
+    if !lv_variants.is_empty() {
+        let out = search_variant_tier(input, &lv_variants, MatchTier::LongVowel, (env, acc));
+        matched_exact_or_lv |= out.matched_any;
+        candidates.extend(out.extra_candidates);
+        if out.full {
+            return true;
         }
     }
 
-    false
+    if search_elongation_if_applicable(input, matched_exact_or_lv, &mut candidates, (env, acc)) {
+        return true;
+    }
+    search_particle_swap_tier(input, &candidates, env, acc)
 }
 
 /// Maximum number of lower-priority alternative entries appended after the primary match.
@@ -1071,20 +1119,13 @@ enum MatchTier {
 }
 
 struct ScanBatch {
-    span: (usize, usize),
+    span: CharSpan,
     effective_len: usize,
     tier: MatchTier,
     batch_idx: usize,
-    entries: Vec<super::models::TermEntry>,
+    entries: Vec<TermEntry>,
 }
 
-/// Collects entries over the whole scan (all tiers of all candidate spans).
-///
-/// Batches are ordered by `(Reverse(effective_len), tier, batch_idx)` so that:
-/// - Longer effective matches come before shorter ones,
-/// - At equal effective length, exact/deinflected matches beat long-vowel normalizations,
-///   which in turn beat character-removing elongation normalizations (e.g. a 3-char exact
-///   match `カード` beats a 4-char span `かーどで` reduced to 3 chars `かどで` by `ー→∅`).
 #[derive(Default)]
 struct ScanAccumulator {
     batches: Vec<ScanBatch>,
@@ -1097,12 +1138,12 @@ impl ScanAccumulator {
 
     fn absorb(
         &mut self,
-        span: (usize, usize),
+        span: CharSpan,
         effective_len: usize,
         tier: MatchTier,
-        found: Vec<super::models::TermEntry>,
+        found: Vec<TermEntry>,
     ) -> bool {
-        let current_span_len = span.1 - span.0;
+        let current_span_len = span.len();
         if !found.is_empty() {
             let batch_idx = self.batches.len();
             self.batches.push(ScanBatch {
@@ -1139,8 +1180,7 @@ impl ScanAccumulator {
         qualifying.sort_by_key(|b| (std::cmp::Reverse(b.effective_len), b.tier, b.batch_idx));
         for (i, batch) in qualifying.iter().enumerate() {
             for e in &batch.entries {
-                let key = Self::dedupe_key(e);
-                if seen.insert(key) {
+                if seen.insert(Self::dedupe_key(e)) {
                     total += 1;
                 }
             }
@@ -1154,7 +1194,7 @@ impl ScanAccumulator {
         false
     }
 
-    fn dedupe_key(e: &super::models::TermEntry) -> EntryDedupeKey {
+    fn dedupe_key(e: &TermEntry) -> EntryDedupeKey {
         if let Some(id) = e.custom_name_id {
             EntryDedupeKey::Custom(id)
         } else {
@@ -1162,7 +1202,7 @@ impl ScanAccumulator {
         }
     }
 
-    fn finish(mut self) -> Option<((usize, usize), Vec<super::models::TermEntry>, Vec<usize>)> {
+    fn finish(mut self) -> Option<FinishedScan> {
         if self.batches.is_empty() {
             return None;
         }
@@ -1170,36 +1210,48 @@ impl ScanAccumulator {
             .sort_by_key(|b| (std::cmp::Reverse(b.effective_len), b.tier, b.batch_idx));
 
         let primary_span = self.batches[0].span;
-        let mut entries = Vec::new();
-        let mut groups = Vec::new();
-        let mut next_group = 0usize;
-        let mut primary_len = 0usize;
-        let mut seen = std::collections::HashSet::new();
-
+        let mut state = FinishState::default();
         for batch in self.batches {
-            let is_primary = primary_len == 0;
-            let before = entries.len();
-            for e in batch.entries {
-                if !is_primary && entries.len() - primary_len >= MAX_ALTERNATES {
-                    break;
-                }
-                if seen.insert(Self::dedupe_key(&e)) {
-                    entries.push(e);
-                    groups.push(next_group);
-                }
-            }
-            if entries.len() > before {
-                next_group += 1;
-            }
-            if is_primary {
-                primary_len = entries.len();
-            }
-            if primary_len > 0 && entries.len() - primary_len >= MAX_ALTERNATES {
+            if state.absorb_batch(batch.entries) {
                 break;
             }
         }
+        Some(FinishedScan {
+            span: primary_span,
+            entries: state.entries,
+            groups: state.groups,
+        })
+    }
+}
 
-        Some((primary_span, entries, groups))
+#[derive(Default)]
+struct FinishState {
+    entries: Vec<TermEntry>,
+    groups: Vec<usize>,
+    seen: std::collections::HashSet<EntryDedupeKey>,
+    primary_len: usize,
+    next_group: usize,
+}
+
+impl FinishState {
+    fn absorb_batch(&mut self, batch_entries: Vec<TermEntry>) -> bool {
+        let before = self.entries.len();
+        for e in batch_entries {
+            if self.primary_len > 0 && self.entries.len() - self.primary_len >= MAX_ALTERNATES {
+                break;
+            }
+            if self.seen.insert(ScanAccumulator::dedupe_key(&e)) {
+                self.entries.push(e);
+                self.groups.push(self.next_group);
+            }
+        }
+        if self.entries.len() > before {
+            self.next_group += 1;
+        }
+        if self.primary_len == 0 {
+            self.primary_len = self.entries.len();
+        }
+        self.primary_len > 0 && self.entries.len() - self.primary_len >= MAX_ALTERNATES
     }
 }
 
@@ -1228,97 +1280,21 @@ pub fn is_japanese_lookup_char(c: char) -> bool {
     )
 }
 
+const PUNCT_CHARS: &[char] = &[
+    ' ', '\t', '\n', '\r', '、', '。', '，', '．', '！', '？', '「', '」', '『', '』', '【', '】',
+    '（', '）', '(', ')', '[', ']', '{', '}', '・', '：', '；', ':', ';', '—', '→', '⟶', '←', '-',
+    '…', '~', '～',
+];
+
 /// Checks if a character is punctuation or whitespace that cannot start or end a word.
 fn is_punct_char(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t'
-            | '\n'
-            | '\r'
-            | '、'
-            | '。'
-            | '，'
-            | '．'
-            | '！'
-            | '？'
-            | '「'
-            | '」'
-            | '『'
-            | '』'
-            | '【'
-            | '】'
-            | '（'
-            | '）'
-            | '('
-            | ')'
-            | '['
-            | ']'
-            | '{'
-            | '}'
-            | '・'
-            | '：'
-            | '；'
-            | ':'
-            | ';'
-            | '—'
-            | '→'
-            | '⟶'
-            | '←'
-            | '-'
-            | '…'
-            | '~'
-            | '～'
-    )
+    PUNCT_CHARS.contains(&c)
 }
 
 /// Checks if a string is punctuation or whitespace that shouldn't trigger dictionary lookup.
 fn is_ignorable_token(s: &str) -> bool {
     let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    trimmed.chars().all(|c| {
-        matches!(
-            c,
-            ' ' | '\t'
-                | '\n'
-                | '\r'
-                | '、'
-                | '。'
-                | '，'
-                | '．'
-                | '！'
-                | '？'
-                | '「'
-                | '」'
-                | '『'
-                | '』'
-                | '【'
-                | '】'
-                | '（'
-                | '）'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '・'
-                | '：'
-                | '；'
-                | ':'
-                | ';'
-                | '—'
-                | '→'
-                | '⟶'
-                | '←'
-                | 'ー'
-                | '-'
-                | '…'
-                | '~'
-                | '～'
-        )
-    })
+    trimmed.is_empty() || trimmed.chars().all(|c| c == 'ー' || is_punct_char(c))
 }
 
 #[cfg(test)]
@@ -1328,6 +1304,18 @@ mod tests {
     use crate::dict::deinflect::global_deinflector;
     use crate::ocr::{ParsedLine, WritingDirection};
     use tempfile::tempdir;
+
+    fn dict_ctx<'a>(db: Option<&'a DictDatabase>) -> LookupContext<'a> {
+        LookupContext {
+            db,
+            freq_db: None,
+            pitch_db: None,
+            deinflector: global_deinflector(),
+            custom_names: &[],
+            current_tag: None,
+            custom_names_gen: 0,
+        }
+    }
 
     #[test]
     fn test_lookup_word_at_pointer_multi_line() {
@@ -1387,14 +1375,9 @@ mod tests {
         // '林檎' at x = 250
         let popup = lookup_word_at_pointer(
             egui::pos2(250.0, 270.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup.is_some());
         let p = popup.unwrap();
@@ -1406,14 +1389,9 @@ mod tests {
         // Hover over line 1 over '食べた' (x = 550)
         let popup = lookup_word_at_pointer(
             egui::pos2(550.0, 270.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup.is_some());
         let p = popup.unwrap();
@@ -1426,14 +1404,9 @@ mod tests {
         // '林檎' at x = 600
         let popup = lookup_word_at_pointer(
             egui::pos2(600.0, 330.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup.is_some());
         let p = popup.unwrap();
@@ -1480,14 +1453,9 @@ mod tests {
         // 1. Hover on 'な' (x = 400) -> should match full "何か" (range 0..3) because len 3 beats len 1 'な'
         let popup1 = lookup_word_at_pointer(
             egui::pos2(400.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup1.is_some());
         let p1 = popup1.unwrap();
@@ -1497,14 +1465,9 @@ mod tests {
         // 2. Hover on 'に' (x = 500) when neither 'に' nor 'にか' is in the DB -> Phase 2 fallback lookbehind matches "何か"
         let popup2 = lookup_word_at_pointer(
             egui::pos2(500.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup2.is_some());
         let p2 = popup2.unwrap();
@@ -1560,14 +1523,9 @@ mod tests {
         // Hover over 'よ' (x = 200): must match "ような気がする" (range 0..7)
         let popup_yo = lookup_word_at_pointer(
             egui::pos2(200.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup_yo.is_some());
         let p_yo = popup_yo.unwrap();
@@ -1577,14 +1535,9 @@ mod tests {
         // Hover over '気' (x = 500): MUST match "気がする" (range 3..7), NOT "ような気がする"!
         let popup_ki = lookup_word_at_pointer(
             egui::pos2(500.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup_ki.is_some());
         let p_ki = popup_ki.unwrap();
@@ -1594,14 +1547,9 @@ mod tests {
         // Hover over 'す' (x = 700): MUST match "する" (range 5..7)
         let popup_su = lookup_word_at_pointer(
             egui::pos2(700.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup_su.is_some());
         let p_su = popup_su.unwrap();
@@ -1653,16 +1601,15 @@ mod tests {
         };
 
         let video_rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
+        let ctx = LookupContext {
+            freq_db: Some(&freq_db),
+            ..dict_ctx(Some(&dict_db))
+        };
         let popup = lookup_word_at_pointer(
             egui::pos2(500.0, 300.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&dict_db),
-            Some(&freq_db),
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &ctx,
         )
         .unwrap();
 
@@ -1717,16 +1664,15 @@ mod tests {
         };
 
         let video_rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
+        let ctx = LookupContext {
+            freq_db: Some(&freq_db),
+            ..dict_ctx(Some(&dict_db))
+        };
         let popup = lookup_word_at_pointer(
             egui::pos2(500.0, 300.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&dict_db),
-            Some(&freq_db),
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &ctx,
         )
         .unwrap();
 
@@ -1756,14 +1702,9 @@ mod tests {
         let x = 100.0 + (800.0 / n) * 0.5;
         lookup_word_at_pointer(
             egui::pos2(x, 300.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(db)),
         )
     }
 
@@ -1783,14 +1724,9 @@ mod tests {
         let x = 100.0 + (800.0 / n) * (idx as f32 + 0.5);
         lookup_word_at_pointer(
             egui::pos2(x, 300.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(db)),
         )
     }
 
@@ -2077,14 +2013,9 @@ mod tests {
         let x = 100.0 + 800.0 * (cho_idx as f32 + 0.5) / n1 as f32;
         let p = lookup_word_at_pointer(
             egui::pos2(x, 270.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         )
         .expect("should match across the line break");
         assert_eq!(p.matched_term, "調子が悪い");
@@ -2102,14 +2033,9 @@ mod tests {
         let x2 = 100.0 + 400.0 * 0.5 / n2;
         let p = lookup_word_at_pointer(
             egui::pos2(x2, 330.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         )
         .expect("lookbehind should cross the line break");
         assert_eq!(p.matched_term, "調子が悪い");
@@ -2151,16 +2077,17 @@ mod tests {
 
         // 1. Hover on '田' (x = 350, within 300..500) with current_tag = "Game B"
         // Should return both custom names, but "Game B" (id: 2) must be prioritized first
+        let ctx_b = LookupContext {
+            custom_names: &custom_names,
+            current_tag: Some("Game B"),
+            custom_names_gen: 1,
+            ..dict_ctx(None)
+        };
         let popup = lookup_word_at_pointer(
             egui::pos2(350.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            None,
-            None,
-            global_deinflector(),
-            &custom_names,
-            Some("Game B"),
-            1,
+            &ctx_b,
         )
         .expect("should find custom names");
 
@@ -2174,16 +2101,17 @@ mod tests {
         assert_eq!(popup.entries[1].custom_tag.as_deref(), Some("Game A"));
 
         // 2. Change current_tag to "Game A" -> now id: 1 should appear first
+        let ctx_a = LookupContext {
+            custom_names: &custom_names,
+            current_tag: Some("Game A"),
+            custom_names_gen: 1,
+            ..dict_ctx(None)
+        };
         let popup2 = lookup_word_at_pointer(
             egui::pos2(350.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            None,
-            None,
-            global_deinflector(),
-            &custom_names,
-            Some("Game A"),
-            1,
+            &ctx_a,
         )
         .expect("should find custom names");
 
@@ -2242,16 +2170,17 @@ mod tests {
         // Group 0: Custom name with tag "Game B" (id 20)
         // Group 1: Other custom name (id 10)
         // Group 2: Dict entry (sequence 10)
+        let ctx_b = LookupContext {
+            custom_names: &custom_names,
+            current_tag: Some("Game B"),
+            custom_names_gen: 1,
+            ..dict_ctx(Some(&db))
+        };
         let popup = lookup_word_at_pointer(
             egui::pos2(500.0, 300.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &custom_names,
-            Some("Game B"),
-            1,
+            &ctx_b,
         )
         .expect("should find custom names and dict entry");
 
@@ -2271,16 +2200,17 @@ mod tests {
             lines: Vec::new(),
             writing_direction: WritingDirection::LeftToRight,
         };
+        let ctx_no_tag = LookupContext {
+            custom_names: &custom_names,
+            current_tag: None,
+            custom_names_gen: 1,
+            ..dict_ctx(Some(&db))
+        };
         let popup_kana = lookup_word_at_pointer(
             egui::pos2(500.0, 300.0),
-            &[ocr_kana_box],
+            std::slice::from_ref(&ocr_kana_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &custom_names,
-            None,
-            1,
+            &ctx_no_tag,
         )
         .expect("should find custom name matching reading");
         assert_eq!(popup_kana.entries[0].custom_name_id, Some(20));
@@ -2349,14 +2279,9 @@ mod tests {
         // 1. Hover over "北条" on row 1 (x ~ 30px, y = 150px)
         let popup = lookup_word_at_pointer(
             egui::pos2(30.0, 150.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup.is_some(), "Hovering over 北条 should match");
         let p = popup.unwrap();
@@ -2367,14 +2292,9 @@ mod tests {
         // 2. Hover over whitespace gap between 北条 and 「 (x ~ 120px, y = 150px)
         let popup_gap = lookup_word_at_pointer(
             egui::pos2(120.0, 150.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(
             popup_gap.is_none(),
@@ -2385,14 +2305,9 @@ mod tests {
         // "魔性" is at char indices 8..10 -> approx x = 10 + 8.5 * 46.6 = 406px
         let popup_mashou = lookup_word_at_pointer(
             egui::pos2(406.0, 150.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup_mashou.is_some(), "Hovering over 魔性 should match");
         let p_m = popup_mashou.unwrap();
@@ -2405,14 +2320,9 @@ mod tests {
         // "殺" is 2nd character (after "が") -> x ~ 50..100px
         let popup_korosu = lookup_word_at_pointer(
             egui::pos2(68.0, 240.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(
             popup_korosu.is_some(),
@@ -2484,14 +2394,9 @@ mod tests {
         // Hover over '特' on Col 1: x = 850, y = 345
         let popup = lookup_word_at_pointer(
             egui::pos2(850.0, 345.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup.is_some(), "Hovering over vertical '特' should match");
         let p = popup.unwrap();
@@ -2507,14 +2412,9 @@ mod tests {
         // Hover over '東' on Col 1: x = 850, y = 165
         let popup_tokyo = lookup_word_at_pointer(
             egui::pos2(850.0, 165.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(
             popup_tokyo.is_some(),
@@ -2571,14 +2471,9 @@ mod tests {
         // Hover over '軍' at x = 225px -> must resolve to char_idx 2 ('軍') and highlight [200..250]
         let popup = lookup_word_at_pointer(
             egui::pos2(225.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         )
         .expect("should match 軍 using exact char_spans");
         assert_eq!(popup.matched_term, "軍");
@@ -2589,14 +2484,9 @@ mod tests {
         // Hovering over '……' at x = 160px must not match '軍'
         let popup_ellipsis = lookup_word_at_pointer(
             egui::pos2(160.0, 300.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         );
         assert!(popup_ellipsis.is_none());
     }
@@ -2627,15 +2517,9 @@ mod tests {
         // 1. Lookup without pitch_db -> pitches is empty
         let popup_no_pitch = lookup_word_at_pointer_with_pitch(
             egui::pos2(500.0, 300.0),
-            &[ocr_box.clone()],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &dict_ctx(Some(&db)),
         )
         .expect("should match 桜");
         assert!(popup_no_pitch.entries[0].pitches.is_empty());
@@ -2659,17 +2543,15 @@ mod tests {
             )
             .unwrap();
 
+        let ctx_pitch = LookupContext {
+            pitch_db: Some(&pitch_db),
+            ..dict_ctx(Some(&db))
+        };
         let popup_with_pitch = lookup_word_at_pointer_with_pitch(
             egui::pos2(500.0, 300.0),
-            &[ocr_box],
+            std::slice::from_ref(&ocr_box),
             video_rect,
-            Some(&db),
-            None,
-            Some(&pitch_db),
-            global_deinflector(),
-            &[],
-            None,
-            0,
+            &ctx_pitch,
         )
         .expect("should match 桜 with pitch");
         assert_eq!(popup_with_pitch.entries[0].pitches.len(), 1);
@@ -2736,18 +2618,13 @@ mod tests {
         let pointer = egui::pos2(500.0, 300.0);
 
         // 1. Lookup with freq_db1 -> '気' (rank 10) ranks ahead of '木' (rank 5000)
-        let popup1 = lookup_word_at_pointer(
-            pointer,
-            std::slice::from_ref(&ocr_box),
-            video_rect,
-            Some(&db),
-            Some(&freq_db1),
-            global_deinflector(),
-            &[],
-            None,
-            0,
-        )
-        .expect("should match き with freq_db1");
+        let ctx1 = LookupContext {
+            freq_db: Some(&freq_db1),
+            ..dict_ctx(Some(&db))
+        };
+        let popup1 =
+            lookup_word_at_pointer(pointer, std::slice::from_ref(&ocr_box), video_rect, &ctx1)
+                .expect("should match き with freq_db1");
         assert_eq!(popup1.entries.len(), 2);
         assert_eq!(popup1.entries[0].term, "気");
         assert_eq!(popup1.entries[0].frequency.as_ref().unwrap().rank, 10);
@@ -2756,18 +2633,13 @@ mod tests {
 
         // 2. Replace freq_db1 with freq_db2 at the exact same pointer and text ->
         // ScanCacheKey's freq_db_generation invalidates the cached result and re-sorts immediately.
-        let popup2 = lookup_word_at_pointer(
-            pointer,
-            std::slice::from_ref(&ocr_box),
-            video_rect,
-            Some(&db),
-            Some(&freq_db2),
-            global_deinflector(),
-            &[],
-            None,
-            0,
-        )
-        .expect("should match き with freq_db2");
+        let ctx2 = LookupContext {
+            freq_db: Some(&freq_db2),
+            ..dict_ctx(Some(&db))
+        };
+        let popup2 =
+            lookup_word_at_pointer(pointer, std::slice::from_ref(&ocr_box), video_rect, &ctx2)
+                .expect("should match き with freq_db2");
         assert_eq!(popup2.entries.len(), 2);
         assert_eq!(popup2.entries[0].term, "木");
         assert_eq!(popup2.entries[0].frequency.as_ref().unwrap().rank, 10);
@@ -2908,35 +2780,25 @@ mod tests {
         assert_eq!(idx.candidates_for('あ'), Some(&[(4, 251)][..]));
 
         // End-to-end scan: Katakana text "シノノメだ" matches Hiragana furigana "しののめ"
-        let res1 = scan_text_at_char(
-            "シノノメだ",
-            0,
-            None,
-            None,
-            None,
-            global_deinflector(),
-            &names,
-            Some("RPG"),
-            42,
-        )
-        .unwrap();
+        let ctx_rpg = LookupContext {
+            custom_names: &names,
+            current_tag: Some("RPG"),
+            custom_names_gen: 42,
+            ..dict_ctx(None)
+        };
+        let res1 = scan_text_at_char("シノノメだ", 0, &ctx_rpg).unwrap();
         assert_eq!((res1.0, res1.1), (0, 4));
         assert_eq!(res1.2[0].term, "東雲");
         assert_eq!(res1.2[0].custom_name_id, Some(1001));
 
         // End-to-end scan: Hiragana text "あるぷす山" matches Katakana furigana "アルプス"
-        let res2 = scan_text_at_char(
-            "あるぷす山",
-            0,
-            None,
-            None,
-            None,
-            global_deinflector(),
-            &names,
-            None,
-            42,
-        )
-        .unwrap();
+        let ctx_plain = LookupContext {
+            custom_names: &names,
+            current_tag: None,
+            custom_names_gen: 42,
+            ..dict_ctx(None)
+        };
+        let res2 = scan_text_at_char("あるぷす山", 0, &ctx_plain).unwrap();
         assert_eq!((res2.0, res2.1), (0, 4));
         assert_eq!(res2.2[0].term, "アルプス");
         assert_eq!(res2.2[0].custom_name_id, Some(1002));
@@ -2989,18 +2851,12 @@ mod tests {
             )
             .unwrap();
 
-        let (_, _, entries) = scan_text_at_char(
-            "見る",
-            0,
-            Some(&db),
-            Some(&freq_db),
-            Some(&pitch_db),
-            global_deinflector(),
-            &[],
-            None,
-            0,
-        )
-        .unwrap();
+        let ctx = LookupContext {
+            freq_db: Some(&freq_db),
+            pitch_db: Some(&pitch_db),
+            ..dict_ctx(Some(&db))
+        };
+        let (_, _, entries) = scan_text_at_char("見る", 0, &ctx).unwrap();
         assert_eq!(entries.len(), 3);
         for e in &entries {
             assert_eq!(e.frequency.as_ref().map(|f| f.rank), Some(45));
@@ -3015,7 +2871,7 @@ mod tests {
     #[test]
     fn test_scan_cache_shares_arc_and_resolve_ocr_hover_char() {
         let dir = tempdir().unwrap();
-        let db = DictDatabase::open_or_create(&dir.path().join("arc_cache.db")).unwrap();
+        let db = DictDatabase::open_or_create(dir.path().join("arc_cache.db")).unwrap();
         db.conn
             .execute(
                 "INSERT INTO terms VALUES ('猫', 'ねこ', 'n', '', 100.0, '[\"cat\"]', 1, '')",
@@ -3023,30 +2879,9 @@ mod tests {
             )
             .unwrap();
 
-        let (_, _, first_arc) = scan_text_at_char_shared(
-            "黒い猫がいる",
-            2,
-            Some(&db),
-            None,
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
-        )
-        .unwrap();
-        let (_, _, second_arc) = scan_text_at_char_shared(
-            "黒い猫がいる",
-            2,
-            Some(&db),
-            None,
-            None,
-            global_deinflector(),
-            &[],
-            None,
-            0,
-        )
-        .unwrap();
+        let ctx = dict_ctx(Some(&db));
+        let (_, _, first_arc) = scan_text_at_char_shared("黒い猫がいる", 2, &ctx).unwrap();
+        let (_, _, second_arc) = scan_text_at_char_shared("黒い猫がいる", 2, &ctx).unwrap();
         assert!(
             std::sync::Arc::ptr_eq(&first_arc, &second_arc),
             "Repeated scan_text_at_char_shared hit must share the exact same Arc<[TermEntry]> allocation"
@@ -3064,7 +2899,11 @@ mod tests {
         let video_rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
         // Box spans x: 350..650 (100px per char -> 0: 350..450, 1: 450..550, 2: 550..650)
         assert_eq!(
-            resolve_ocr_hover_char(egui::pos2(600.0, 300.0), &[ocr_box], video_rect),
+            resolve_ocr_hover_char(
+                egui::pos2(600.0, 300.0),
+                std::slice::from_ref(&ocr_box),
+                video_rect
+            ),
             Some((0, 2))
         );
     }

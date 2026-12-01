@@ -149,6 +149,24 @@ pub(crate) struct StreamContext {
     removed_buffers: Mutex<Vec<u32>>,
 }
 
+struct RemovedBufferEvent {
+    buffer_id: u32,
+    pool_generation: u64,
+}
+
+struct RawDmaFrameInput {
+    buffer_id: u32,
+    pool_generation: u64,
+    n_planes: u32,
+    fds: *const i32,
+    offsets: *const u32,
+    strides: *const u32,
+    width: u32,
+    height: u32,
+    drm_fourcc: u32,
+    modifier: u64,
+}
+
 impl StreamContext {
     fn new(
         capacity: usize,
@@ -172,6 +190,75 @@ impl StreamContext {
         (ctx, rx)
     }
 
+    fn mark_streaming_if_connecting(&self) {
+        let Ok(mut health) = self.health.lock() else {
+            return;
+        };
+        if matches!(*health, DmaCaptureHealth::Connecting) {
+            *health = DmaCaptureHealth::Streaming;
+        }
+    }
+
+    fn mark_streaming_if_not_failed(&self) {
+        let Ok(mut health) = self.health.lock() else {
+            return;
+        };
+        if !matches!(*health, DmaCaptureHealth::Failed(_)) {
+            *health = DmaCaptureHealth::Streaming;
+        }
+    }
+
+    fn mark_connecting_if_idle(&self) {
+        let Ok(mut health) = self.health.lock() else {
+            return;
+        };
+        if !matches!(
+            *health,
+            DmaCaptureHealth::Failed(_) | DmaCaptureHealth::Streaming
+        ) {
+            *health = DmaCaptureHealth::Connecting;
+        }
+    }
+
+    fn mark_stream_error(&self, err_str: &str) {
+        let msg = if !err_str.is_empty() && err_str != "none" {
+            format!("PipeWire DMA-BUF stream error: {err_str}")
+        } else {
+            "PipeWire DMA-BUF stream error".to_string()
+        };
+        if let Ok(mut health) = self.health.lock() {
+            *health = DmaCaptureHealth::Failed(msg);
+        }
+        (self.request_repaint)();
+    }
+
+    fn record_removed_buffer_id(&self, buffer_id: u32) {
+        let Ok(mut removed) = self.removed_buffers.lock() else {
+            return;
+        };
+        if removed.contains(&buffer_id) {
+            return;
+        }
+        if removed.len() >= MAX_REMOVED_BUFFER_HISTORY {
+            removed.remove(0);
+        }
+        removed.push(buffer_id);
+    }
+
+    fn mark_failed_if_unimported(&self, failures: u64, reason: &str) {
+        if failures <= 3 || self.frames_imported.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let Ok(mut health) = self.health.lock() else {
+            return;
+        };
+        if !matches!(*health, DmaCaptureHealth::Failed(_)) {
+            *health = DmaCaptureHealth::Failed(format!(
+                "DMA-BUF import failed {failures} times without a valid frame: {reason}"
+            ));
+        }
+    }
+
     fn enqueue_frame(&self, frame: DmaBufFrame) {
         if self.stopping.load(Ordering::Acquire) {
             return;
@@ -182,11 +269,7 @@ impl StreamContext {
             .store(frame.pool_generation.max(1), Ordering::Release);
         let prev = self.frames_received.fetch_add(1, Ordering::Relaxed);
         if prev == 0 {
-            if let Ok(mut health) = self.health.lock() {
-                if matches!(*health, DmaCaptureHealth::Connecting) {
-                    *health = DmaCaptureHealth::Streaming;
-                }
-            }
+            self.mark_streaming_if_connecting();
         }
 
         // Try sending frame to UI, tracking drops if channel is full
@@ -204,86 +287,43 @@ impl StreamContext {
             return;
         }
         match state_code {
-            3 => {
-                if let Ok(mut health) = self.health.lock() {
-                    if !matches!(*health, DmaCaptureHealth::Failed(_)) {
-                        *health = DmaCaptureHealth::Streaming;
-                    }
-                }
-            }
-            2 | 1 | 0 => {
-                if let Ok(mut health) = self.health.lock() {
-                    if !matches!(
-                        *health,
-                        DmaCaptureHealth::Failed(_) | DmaCaptureHealth::Streaming
-                    ) {
-                        *health = DmaCaptureHealth::Connecting;
-                    }
-                }
-            }
-            -1 => {
-                let msg = if !err_str.is_empty() && err_str != "none" {
-                    format!("PipeWire DMA-BUF stream error: {err_str}")
-                } else {
-                    "PipeWire DMA-BUF stream error".to_string()
-                };
-                if let Ok(mut health) = self.health.lock() {
-                    *health = DmaCaptureHealth::Failed(msg);
-                }
-                (self.request_repaint)();
-            }
+            3 => self.mark_streaming_if_not_failed(),
+            0..=2 => self.mark_connecting_if_idle(),
+            -1 => self.mark_stream_error(err_str),
             _ => {}
         }
     }
 
-    fn handle_buffer_removed(&self, buffer_id: u32, pool_generation: u64) {
-        if buffer_id == 0 {
+    fn handle_buffer_removed(&self, event: RemovedBufferEvent) {
+        if event.buffer_id == 0 {
             return;
         }
-        if pool_generation > 0 {
+        if event.pool_generation > 0 {
             self.pool_generation
-                .store(pool_generation, Ordering::Release);
+                .store(event.pool_generation, Ordering::Release);
         }
-        if let Ok(mut removed) = self.removed_buffers.lock() {
-            if !removed.contains(&buffer_id) {
-                if removed.len() >= MAX_REMOVED_BUFFER_HISTORY {
-                    removed.remove(0);
-                }
-                removed.push(buffer_id);
-            }
-        }
-        crate::gamescope::egl::notify_dma_buffer_removed(buffer_id);
+        self.record_removed_buffer_id(event.buffer_id);
+        crate::gamescope::egl::notify_dma_buffer_removed(event.buffer_id);
     }
 
     fn record_import_failure(&self, reason: &str) {
         let failures = self.import_failures.fetch_add(1, Ordering::AcqRel) + 1;
         let active_mod = self.last_modifier.load(Ordering::Acquire);
-        if active_mod != DRM_FORMAT_MOD_LINEAR && active_mod != DRM_FORMAT_MOD_INVALID {
-            if !FORCE_LINEAR_MODIFIER.swap(true, Ordering::AcqRel) {
-                tracing::warn!(
-                    "DMA-BUF import failed with non-linear modifier 0x{:016x} ({reason}); forcing linear fallback on stream restart",
-                    active_mod
-                );
-            }
+        if active_mod != DRM_FORMAT_MOD_LINEAR
+            && active_mod != DRM_FORMAT_MOD_INVALID
+            && !FORCE_LINEAR_MODIFIER.swap(true, Ordering::AcqRel)
+        {
+            tracing::warn!(
+                "DMA-BUF import failed with non-linear modifier 0x{:016x} ({reason}); forcing linear fallback on stream restart",
+                active_mod
+            );
         }
-        if failures > 3 && self.frames_imported.load(Ordering::Acquire) == 0 {
-            if let Ok(mut health) = self.health.lock() {
-                if !matches!(*health, DmaCaptureHealth::Failed(_)) {
-                    *health = DmaCaptureHealth::Failed(format!(
-                        "DMA-BUF import failed {failures} times without a valid frame: {reason}"
-                    ));
-                }
-            }
-        }
+        self.mark_failed_if_unimported(failures, reason);
     }
 
     fn record_import_success(&self) {
         self.frames_imported.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut health) = self.health.lock() {
-            if matches!(*health, DmaCaptureHealth::Connecting) {
-                *health = DmaCaptureHealth::Streaming;
-            }
-        }
+        self.mark_streaming_if_connecting();
     }
 
     fn health(&self) -> DmaCaptureHealth {
@@ -301,79 +341,84 @@ impl StreamContext {
     }
 }
 
-unsafe fn handle_raw_frame_with_dup<F>(
-    ctx: &StreamContext,
-    buffer_id: u32,
-    pool_generation: u64,
-    n_planes: u32,
-    fds: *const i32,
-    offsets: *const u32,
-    strides: *const u32,
-    width: u32,
-    height: u32,
-    drm_fourcc: u32,
-    modifier: u64,
+unsafe fn duplicate_dma_planes<F>(
+    raw: &RawDmaFrameInput,
+    plane_count: usize,
     mut dup_fn: F,
-) where
+) -> Option<([Option<DmaBufPlane>; MAX_DMA_PLANES], u32)>
+where
+    F: FnMut(i32) -> i32,
+{
+    let fds_slice = std::slice::from_raw_parts(raw.fds, plane_count);
+    let offsets_slice = std::slice::from_raw_parts(raw.offsets, plane_count);
+    let strides_slice = std::slice::from_raw_parts(raw.strides, plane_count);
+
+    let mut planes: [Option<DmaBufPlane>; MAX_DMA_PLANES] = [None, None, None, None];
+    for (i, slot) in planes.iter_mut().enumerate().take(plane_count) {
+        let raw_fd = fds_slice[i];
+        if raw_fd < 0 {
+            return None;
+        }
+        let dup_fd = dup_fn(raw_fd);
+        if dup_fd < 0 {
+            return None;
+        }
+        *slot = Some(DmaBufPlane {
+            fd: OwnedFd::from_raw_fd(dup_fd),
+            offset: offsets_slice[i],
+            stride: strides_slice[i],
+        });
+    }
+    Some((planes, strides_slice[0]))
+}
+
+impl RawDmaFrameInput {
+    fn validated_plane_count(&self) -> Option<usize> {
+        let count = self.n_planes as usize;
+        if count == 0
+            || count > MAX_DMA_PLANES
+            || self.fds.is_null()
+            || self.offsets.is_null()
+            || self.strides.is_null()
+        {
+            return None;
+        }
+        Some(count)
+    }
+}
+
+unsafe fn handle_raw_frame_with_dup<F>(ctx: &StreamContext, raw: &RawDmaFrameInput, dup_fn: F)
+where
     F: FnMut(i32) -> i32,
 {
     if ctx.stopping.load(Ordering::Acquire) {
         return;
     }
-    let plane_count = n_planes as usize;
-    if plane_count == 0 || plane_count > MAX_DMA_PLANES {
+    let Some(plane_count) = raw.validated_plane_count() else {
         return;
-    }
-    if fds.is_null() || offsets.is_null() || strides.is_null() {
-        return;
-    }
-
-    ctx.last_modifier.store(modifier, Ordering::Release);
-
+    };
+    ctx.last_modifier.store(raw.modifier, Ordering::Release);
     // Check channel fullness BEFORE issuing dup() syscalls so dropped frames never pay
     // dup() + close() kernel file-table overhead.
     if ctx.tx.is_full() {
         ctx.queue_drops.fetch_add(1, Ordering::Relaxed);
         return;
     }
-
-    let fds_slice = std::slice::from_raw_parts(fds, plane_count);
-    let offsets_slice = std::slice::from_raw_parts(offsets, plane_count);
-    let strides_slice = std::slice::from_raw_parts(strides, plane_count);
-
-    let mut planes: [Option<DmaBufPlane>; MAX_DMA_PLANES] = [None, None, None, None];
-    for i in 0..plane_count {
-        let raw_fd = fds_slice[i];
-        if raw_fd < 0 {
-            // Dropping `planes` automatically closes any fds already duplicated in 0..i.
-            return;
-        }
-        let dup_fd = dup_fn(raw_fd);
-        if dup_fd < 0 {
-            // Dropping `planes` automatically closes any fds already duplicated in 0..i.
-            return;
-        }
-        planes[i] = Some(DmaBufPlane {
-            fd: OwnedFd::from_raw_fd(dup_fd),
-            offset: offsets_slice[i],
-            stride: strides_slice[i],
-        });
-    }
-
-    let frame = DmaBufFrame {
-        buffer_id,
-        pool_generation: pool_generation.max(1),
-        n_planes,
-        planes,
-        width,
-        height,
-        stride: strides_slice[0],
-        drm_fourcc,
-        modifier,
-        captured_at: crate::replay::now_us(),
+    let Some((planes, stride)) = duplicate_dma_planes(raw, plane_count, dup_fn) else {
+        return;
     };
-
-    ctx.enqueue_frame(frame);
+    ctx.enqueue_frame(DmaBufFrame {
+        buffer_id: raw.buffer_id,
+        pool_generation: raw.pool_generation.max(1),
+        n_planes: raw.n_planes,
+        planes,
+        width: raw.width,
+        height: raw.height,
+        stride,
+        drm_fourcc: raw.drm_fourcc,
+        modifier: raw.modifier,
+        captured_at: crate::replay::now_us(),
+    });
 }
 
 unsafe extern "C" fn on_frame_trampoline(
@@ -390,8 +435,7 @@ unsafe extern "C" fn on_frame_trampoline(
     modifier: u64,
 ) {
     let ctx = &*(user_data as *const StreamContext);
-    handle_raw_frame_with_dup(
-        ctx,
+    let raw = RawDmaFrameInput {
         buffer_id,
         pool_generation,
         n_planes,
@@ -402,8 +446,8 @@ unsafe extern "C" fn on_frame_trampoline(
         height,
         drm_fourcc,
         modifier,
-        |fd| libc::dup(fd),
-    );
+    };
+    handle_raw_frame_with_dup(ctx, &raw, |fd| libc::dup(fd));
 }
 
 unsafe extern "C" fn on_state_trampoline(
@@ -434,7 +478,10 @@ unsafe extern "C" fn on_remove_buffer_trampoline(
     pool_generation: u64,
 ) {
     let ctx = &*(user_data as *const StreamContext);
-    ctx.handle_buffer_removed(buffer_id, pool_generation);
+    ctx.handle_buffer_removed(RemovedBufferEvent {
+        buffer_id,
+        pool_generation,
+    });
 }
 
 pub struct GamescopeDmaBufHandle {
@@ -505,30 +552,30 @@ impl Drop for GamescopeDmaBufHandle {
     }
 }
 
+fn negotiated_stream_modifiers() -> Vec<u64> {
+    if FORCE_LINEAR_MODIFIER.load(Ordering::Acquire) {
+        tracing::info!(
+            "FORCE_LINEAR_MODIFIER active; starting Gamescope DMA-BUF stream with DRM_FORMAT_MOD_LINEAR"
+        );
+        return vec![DRM_FORMAT_MOD_LINEAR];
+    }
+    effective_stream_modifiers(
+        crate::gamescope::egl::query_supported_dmabuf_modifiers(),
+        false,
+    )
+}
+
 pub fn start_gamescope_dma_stream(
     target_object: Option<&str>,
     request_repaint: Arc<dyn Fn() + Send + Sync>,
     queue_drops: Arc<AtomicU64>,
 ) -> Option<GamescopeDmaBufHandle> {
     let (ctx, rx) = StreamContext::new(DMA_CHANNEL_CAPACITY, request_repaint, queue_drops);
-
     if let Ok(mut active) = ACTIVE_STREAM_CONTEXT.lock() {
         *active = Some(Arc::downgrade(&ctx));
     }
 
-    let force_linear = FORCE_LINEAR_MODIFIER.load(Ordering::Acquire);
-    let modifiers = if force_linear {
-        tracing::info!(
-            "FORCE_LINEAR_MODIFIER active; starting Gamescope DMA-BUF stream with DRM_FORMAT_MOD_LINEAR"
-        );
-        vec![DRM_FORMAT_MOD_LINEAR]
-    } else {
-        effective_stream_modifiers(
-            crate::gamescope::egl::query_supported_dmabuf_modifiers(),
-            false,
-        )
-    };
-
+    let modifiers = negotiated_stream_modifiers();
     let target_c = target_object.and_then(|s| CString::new(s).ok());
     let target_ptr = target_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
 
@@ -654,9 +701,18 @@ mod tests {
             rx,
         };
 
-        ctx.handle_buffer_removed(4, 2);
-        ctx.handle_buffer_removed(5, 2);
-        ctx.handle_buffer_removed(4, 2); // duplicate ignored
+        ctx.handle_buffer_removed(RemovedBufferEvent {
+            buffer_id: 4,
+            pool_generation: 2,
+        });
+        ctx.handle_buffer_removed(RemovedBufferEvent {
+            buffer_id: 5,
+            pool_generation: 2,
+        });
+        ctx.handle_buffer_removed(RemovedBufferEvent {
+            buffer_id: 4,
+            pool_generation: 2,
+        }); // duplicate ignored
         assert_eq!(handle.pool_generation(), 2);
         assert_eq!(handle.take_removed_buffers(), vec![4, 5]);
         assert!(handle.take_removed_buffers().is_empty());
@@ -675,46 +731,44 @@ mod tests {
         unsafe {
             // Fill capacity (2 multi-plane frames -> 4 dup calls)
             for buf_id in 1..=2 {
-                handle_raw_frame_with_dup(
-                    &ctx,
-                    buf_id,
-                    1,
-                    2,
-                    fds.as_ptr(),
-                    offsets.as_ptr(),
-                    strides.as_ptr(),
-                    1920,
-                    1080,
-                    0x34325258,
-                    0x0200_0000_0020_6b03,
-                    |fd| {
-                        dup_calls.fetch_add(1, Ordering::SeqCst);
-                        libc::dup(fd)
-                    },
-                );
+                let raw = RawDmaFrameInput {
+                    buffer_id: buf_id,
+                    pool_generation: 1,
+                    n_planes: 2,
+                    fds: fds.as_ptr(),
+                    offsets: offsets.as_ptr(),
+                    strides: strides.as_ptr(),
+                    width: 1920,
+                    height: 1080,
+                    drm_fourcc: 0x34325258,
+                    modifier: 0x0200_0000_0020_6b03,
+                };
+                handle_raw_frame_with_dup(&ctx, &raw, |fd| {
+                    dup_calls.fetch_add(1, Ordering::SeqCst);
+                    libc::dup(fd)
+                });
             }
             assert_eq!(dup_calls.load(Ordering::SeqCst), 4);
             assert_eq!(queue_drops.load(Ordering::Relaxed), 0);
             assert!(ctx.tx.is_full());
 
             // 3rd frame arrives while channel is full: MUST drop BEFORE calling dup()!
-            handle_raw_frame_with_dup(
-                &ctx,
-                3,
-                1,
-                2,
-                fds.as_ptr(),
-                offsets.as_ptr(),
-                strides.as_ptr(),
-                1920,
-                1080,
-                0x34325258,
-                0x0200_0000_0020_6b03,
-                |fd| {
-                    dup_calls.fetch_add(1, Ordering::SeqCst);
-                    libc::dup(fd)
-                },
-            );
+            let raw = RawDmaFrameInput {
+                buffer_id: 3,
+                pool_generation: 1,
+                n_planes: 2,
+                fds: fds.as_ptr(),
+                offsets: offsets.as_ptr(),
+                strides: strides.as_ptr(),
+                width: 1920,
+                height: 1080,
+                drm_fourcc: 0x34325258,
+                modifier: 0x0200_0000_0020_6b03,
+            };
+            handle_raw_frame_with_dup(&ctx, &raw, |fd| {
+                dup_calls.fetch_add(1, Ordering::SeqCst);
+                libc::dup(fd)
+            });
         }
 
         // Verify zero extra dup() calls occurred and drop counter incremented
@@ -740,29 +794,28 @@ mod tests {
         let mut step = 0usize;
 
         unsafe {
-            handle_raw_frame_with_dup(
-                &ctx,
-                7,
-                1,
-                3,
-                fds.as_ptr(),
-                offsets.as_ptr(),
-                strides.as_ptr(),
-                1920,
-                1080,
-                0x34325258,
-                1,
-                |fd| {
-                    step += 1;
-                    if step == 3 {
-                        -1
-                    } else {
-                        let d = libc::dup(fd);
-                        recorded_dups.push(d);
-                        d
-                    }
-                },
-            );
+            let raw = RawDmaFrameInput {
+                buffer_id: 7,
+                pool_generation: 1,
+                n_planes: 3,
+                fds: fds.as_ptr(),
+                offsets: offsets.as_ptr(),
+                strides: strides.as_ptr(),
+                width: 1920,
+                height: 1080,
+                drm_fourcc: 0x34325258,
+                modifier: 1,
+            };
+            handle_raw_frame_with_dup(&ctx, &raw, |fd| {
+                step += 1;
+                if step == 3 {
+                    -1
+                } else {
+                    let d = libc::dup(fd);
+                    recorded_dups.push(d);
+                    d
+                }
+            });
         }
 
         assert!(rx.try_recv().is_err());

@@ -247,28 +247,31 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Checks whether `data` contains an actual FAT directory entry for `IO      SYS`
-/// (as opposed to the `IO      SYSMSDOS   SYS` literal string inside a FAT boot sector).
-pub fn has_io_sys_dir_entry(data: &[u8]) -> bool {
+fn find_io_sys_dir_offset(data: &[u8]) -> Option<usize> {
     let needle = b"IO      SYS";
     if data.len() < needle.len() {
-        return false;
+        return None;
     }
     let mut idx = 0;
     while idx + needle.len() <= data.len() {
-        if let Some(pos) = data[idx..].windows(needle.len()).position(|w| w == needle) {
-            let abs = idx + pos;
-            let after_start = abs + needle.len();
-            let after_end = (after_start + 11).min(data.len());
-            if &data[after_start..after_end] != b"MSDOS   SYS" {
-                return true;
-            }
-            idx = abs + needle.len();
-        } else {
-            break;
+        let pos = data[idx..]
+            .windows(needle.len())
+            .position(|w| w == needle)?;
+        let abs = idx + pos;
+        let after_start = abs + needle.len();
+        let after_end = (after_start + 11).min(data.len());
+        if &data[after_start..after_end] != b"MSDOS   SYS" {
+            return Some(abs);
         }
+        idx = abs + needle.len();
     }
-    false
+    None
+}
+
+/// Checks whether `data` contains an actual FAT directory entry for `IO      SYS`
+/// (as opposed to the `IO      SYSMSDOS   SYS` literal string inside a FAT boot sector).
+pub fn has_io_sys_dir_entry(data: &[u8]) -> bool {
+    find_io_sys_dir_offset(data).is_some()
 }
 
 fn read_prefix_from_file(path: &Path, max_bytes: usize) -> Option<(String, Vec<u8>)> {
@@ -283,107 +286,97 @@ fn read_prefix_from_file(path: &Path, max_bytes: usize) -> Option<(String, Vec<u
     Some((ext, buf))
 }
 
+fn extract_fdi_payload(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 4096 + 1024 {
+        return None;
+    }
+    let hdr = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let offset = if (512..=65536).contains(&hdr) {
+        hdr
+    } else {
+        4096
+    };
+    data.get(offset..).map(|s| s.to_vec())
+}
+
+fn extract_d88_payload(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 0x2b0 + 512 {
+        return None;
+    }
+    let t0 = u32::from_le_bytes([data[0x20], data[0x21], data[0x22], data[0x23]]) as usize;
+    if t0 == 0 || t0 + 16 >= data.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(65536);
+    let mut pos = t0;
+    while pos + 16 <= data.len() && out.len() < 65536 {
+        let sec_size = u16::from_le_bytes([data[pos + 14], data[pos + 15]]) as usize;
+        if sec_size == 0 || sec_size > 4096 || pos + 16 + sec_size > data.len() {
+            break;
+        }
+        out.extend_from_slice(&data[pos + 16..pos + 16 + sec_size]);
+        pos += 16 + sec_size;
+    }
+    Some(out)
+}
+
+fn extract_nfd_payload(data: &[u8]) -> Option<Vec<u8>> {
+    if !data.starts_with(b"T98FDDIMAGE.R0") && !data.starts_with(b"T98FDDIMAGE.R1") {
+        return None;
+    }
+    if data.len() < 0x114 {
+        return None;
+    }
+    let hdr = u32::from_le_bytes([data[0x110], data[0x111], data[0x112], data[0x113]]) as usize;
+    data.get(hdr..).map(|s| s.to_vec())
+}
+
+fn slice_after_header(data: &[u8], header_len: usize) -> Option<Vec<u8>> {
+    (data.len() > header_len).then(|| data[header_len..].to_vec())
+}
+
 /// Extracts the logical sector payload (starting at Track 0 Sector 1) from a floppy image header.
 fn extract_floppy_payload(ext: &str, data: &[u8]) -> Option<Vec<u8>> {
     match ext {
-        "fdi" => {
-            if data.len() < 4096 + 1024 {
-                return None;
-            }
-            let hdr = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-            let offset = if (512..=65536).contains(&hdr) {
-                hdr
-            } else {
-                4096
-            };
-            if offset >= data.len() {
-                return None;
-            }
-            Some(data[offset..].to_vec())
-        }
-        "d88" | "88d" | "d98" | "98d" => {
-            if data.len() < 0x2b0 + 512 {
-                return None;
-            }
-            let t0 = u32::from_le_bytes([data[0x20], data[0x21], data[0x22], data[0x23]]) as usize;
-            if t0 == 0 || t0 + 16 >= data.len() {
-                return None;
-            }
-            let mut out = Vec::with_capacity(65536);
-            let mut pos = t0;
-            while pos + 16 <= data.len() && out.len() < 65536 {
-                let sec_size = u16::from_le_bytes([data[pos + 14], data[pos + 15]]) as usize;
-                if sec_size == 0 || sec_size > 4096 || pos + 16 + sec_size > data.len() {
-                    break;
-                }
-                out.extend_from_slice(&data[pos + 16..pos + 16 + sec_size]);
-                pos += 16 + sec_size;
-            }
-            Some(out)
-        }
-        "nfd" => {
-            if data.starts_with(b"T98FDDIMAGE.R0") || data.starts_with(b"T98FDDIMAGE.R1") {
-                if data.len() < 0x114 {
-                    return None;
-                }
-                let hdr = u32::from_le_bytes([data[0x110], data[0x111], data[0x112], data[0x113]])
-                    as usize;
-                if hdr >= data.len() {
-                    return None;
-                }
-                Some(data[hdr..].to_vec())
-            } else {
-                None
-            }
-        }
-        "fim" => {
-            if data.len() <= 256 {
-                None
-            } else {
-                Some(data[256..].to_vec())
-            }
-        }
-        "fdd" => {
-            if data.len() <= 220 {
-                None
-            } else {
-                Some(data[220..].to_vec())
-            }
-        }
+        "fdi" => extract_fdi_payload(data),
+        "d88" | "88d" | "d98" | "98d" => extract_d88_payload(data),
+        "nfd" => extract_nfd_payload(data),
+        "fim" => slice_after_header(data, 256),
+        "fdd" => slice_after_header(data, 220),
         _ => Some(data.to_vec()),
     }
+}
+
+fn has_unbootable_short_jmp_stub(bs: &[u8]) -> bool {
+    if bs[0] != 0xEB || (bs[1] as usize) >= 0x80 {
+        return false;
+    }
+    let target = 2 + (bs[1] as usize);
+    let Some(code) = bs.get(target..target + 16) else {
+        return false;
+    };
+    code.starts_with(&[0xEB, 0xFE])
+        || code.starts_with(&[0xF4, 0xEB, 0xFE])
+        || code.iter().all(|&b| b == 0)
+}
+
+fn has_non_system_message(bs: &[u8]) -> bool {
+    contains_bytes(bs, b"Non-System disk")
+        || contains_bytes(bs, b"NO SYSTEM")
+        || contains_bytes(bs, b"\xbc\xbd\xc3\xd1\xc3\xde\xa8\xbd\xb8")
+        || contains_bytes(bs, b"\x83\x56\x83\x58\x83\x65\x83\x80")
 }
 
 fn is_floppy_payload_self_bootable(payload: &[u8]) -> bool {
     if payload.len() < 2048 {
         return false;
     }
-
-    let bs = &payload[..1024];
-    let rest = &payload[1024..];
-
-    // Blank / unformatted boot sector
+    let (bs, rest) = (&payload[..1024], &payload[1024..]);
     if bs[..64].iter().all(|&b| b == 0) || bs[..64].iter().all(|&b| b == 0xE5) {
         return false;
     }
-
-    // Immediate infinite loop (`JMP $` = 0xEB 0xFE) or `HLT` (0xF4) stub at start of boot sector
-    if bs.starts_with(&[0xEB, 0xFE]) || bs[0] == 0xF4 {
+    if bs.starts_with(&[0xEB, 0xFE]) || bs[0] == 0xF4 || has_unbootable_short_jmp_stub(bs) {
         return false;
-    }
-
-    // Short JMP over BPB to an infinite-loop/halt/zero stub
-    if bs[0] == 0xEB && (bs[1] as usize) < 0x80 {
-        let target = 2 + (bs[1] as usize);
-        if target + 16 <= bs.len() {
-            let code = &bs[target..target + 16];
-            if code.starts_with(&[0xEB, 0xFE])
-                || code.starts_with(&[0xF4, 0xEB, 0xFE])
-                || code.iter().all(|&b| b == 0)
-            {
-                return false;
-            }
-        }
     }
 
     let has_io_in_dir = has_io_sys_dir_entry(rest)
@@ -394,15 +387,7 @@ fn is_floppy_payload_self_bootable(payload: &[u8]) -> bool {
         return false;
     }
 
-    let has_nonsys_msg = contains_bytes(bs, b"Non-System disk")
-        || contains_bytes(bs, b"NO SYSTEM")
-        || contains_bytes(bs, b"\xbc\xbd\xc3\xd1\xc3\xde\xa8\xbd\xb8")
-        || contains_bytes(bs, b"\x83\x56\x83\x58\x83\x65\x83\x80");
-    if has_nonsys_msg && !has_io_in_dir {
-        return false;
-    }
-
-    true
+    has_io_in_dir || !has_non_system_message(bs)
 }
 
 fn floppy_payload_has_autoexec(payload: &[u8]) -> bool {
@@ -468,57 +453,59 @@ pub fn has_boot_floppy_keyword(filename: &str) -> bool {
         .any(|k| lower.contains(k))
 }
 
+fn is_base_dos_hdd_path(hdd1_path: &Path, dos_hdd_path: &str) -> bool {
+    let dos_str = dos_hdd_path.trim();
+    if !dos_str.is_empty() && Path::new(dos_str) == hdd1_path {
+        return true;
+    }
+    hdd1_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("master_msdos"))
+}
+
+fn existing_non_empty_path(raw: &str) -> Option<&Path> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    path.exists().then_some(path)
+}
+
 /// Determines whether `FDD 1` / `FDD 2` should be omitted at initial power-on and mounted
 /// after POST (so the PC-98 BIOS boots from `HDD 1`), or mounted immediately at power-on
 /// (so the PC-98 BIOS boots from `FDD 1` with `HDD 1` attached as `C:`).
 pub fn should_defer_fdd_boot(config: &Pc98Config) -> bool {
-    let hdd1_str = config.hdd1_path.trim();
-    if hdd1_str.is_empty() {
+    let Some(hdd1_path) = existing_non_empty_path(&config.hdd1_path) else {
         return false;
+    };
+    if is_base_dos_hdd_path(hdd1_path, &config.dos_hdd_path) {
+        return true;
     }
-    let hdd1_path = Path::new(hdd1_str);
-    if !hdd1_path.exists() {
-        return false;
-    }
+    let Some(fdd1_path) = existing_non_empty_path(&config.fdd1_path) else {
+        return true;
+    };
 
-    // If HDD 1 is the configured Base DOS HDD, always boot from HDD 1 first.
-    let dos_str = config.dos_hdd_path.trim();
-    if !dos_str.is_empty() && Path::new(dos_str) == hdd1_path {
-        return true;
-    }
-    if hdd1_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().contains("master_msdos"))
-    {
-        return true;
-    }
-
-    let fdd1_str = config.fdd1_path.trim();
-    if fdd1_str.is_empty() {
-        return true;
-    }
-    let fdd1_path = Path::new(fdd1_str);
-    if !fdd1_path.exists() {
-        return true;
-    }
-
-    // Read FDD 1 prefix once to determine both self-bootability and AUTOEXEC presence.
     let (fdd_bootable, fdd_has_autoexec) = inspect_floppy_image(fdd1_path);
     if !fdd_bootable {
         return true;
     }
 
-    // FDD 1 is self-bootable; check whether HDD 1 needs FDD 1 as its boot disk.
     let fdd1_name = fdd1_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let (hdd_bootable, hdd_has_autoexec) = inspect_hdd_image(hdd1_path);
     let fdd_is_dedicated_boot = has_boot_floppy_keyword(fdd1_name) && fdd_has_autoexec;
-    if !hdd_bootable || !hdd_has_autoexec || fdd_is_dedicated_boot {
-        // Boot from FDD 1 (A:) with HDD 1 mounted at power-on (C:).
-        return false;
-    }
+    hdd_bootable && hdd_has_autoexec && !fdd_is_dedicated_boot
+}
 
-    true
+fn detect_base_dos_startup_command(config: &Pc98Config) -> Option<String> {
+    if let Some(fdd1_path) = existing_non_empty_path(&config.fdd1_path) {
+        return Some(detect_floppy_startup_command(fdd1_path));
+    }
+    if !config.hdd2_path.trim().is_empty() {
+        return Some("b:\ndir /w\n".to_string());
+    }
+    None
 }
 
 /// Determines the DOS command sequence to auto-type if the emulated PC-98 boots `HDD 1`
@@ -526,36 +513,10 @@ pub fn should_defer_fdd_boot(config: &Pc98Config) -> bool {
 /// `Master_MSDOS62.hdi`, or `SelfBootHdd` games like `EVE.hdi` whose `AUTOEXEC.BAT` only
 /// runs `echo off` / `cls`).
 pub fn detect_startup_command(config: &Pc98Config) -> Option<String> {
-    let hdd1_str = config.hdd1_path.trim();
-    if hdd1_str.is_empty() {
-        return None;
+    let hdd1_path = existing_non_empty_path(&config.hdd1_path)?;
+    if is_base_dos_hdd_path(hdd1_path, &config.dos_hdd_path) {
+        return detect_base_dos_startup_command(config);
     }
-    let hdd1_path = Path::new(hdd1_str);
-    if !hdd1_path.exists() {
-        return None;
-    }
-
-    let dos_str = config.dos_hdd_path.trim();
-    let is_base_dos = (!dos_str.is_empty() && Path::new(dos_str) == hdd1_path)
-        || hdd1_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().contains("master_msdos"));
-
-    if is_base_dos {
-        let fdd1_str = config.fdd1_path.trim();
-        if !fdd1_str.is_empty() {
-            let fdd1_path = Path::new(fdd1_str);
-            if fdd1_path.exists() {
-                return Some(detect_floppy_startup_command(fdd1_path));
-            }
-        }
-        if !config.hdd2_path.trim().is_empty() {
-            return Some("b:\ndir /w\n".to_string());
-        }
-        return None;
-    }
-
     detect_hdd_fallback_command(hdd1_path)
 }
 
@@ -610,6 +571,191 @@ fn is_installer_stem(stem_upper: &str) -> bool {
         || stem_upper.starts_with("COPY")
 }
 
+struct Fat12Layout {
+    bps: usize,
+    spc: usize,
+    rdir_off: usize,
+    rdir_len: usize,
+    data_off: usize,
+}
+
+impl Fat12Layout {
+    fn parse(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 0x2c00 {
+            return None;
+        }
+        let bps = u16::from_le_bytes([payload[0x0b], payload[0x0c]]) as usize;
+        let spc = (payload[0x0d] as usize).max(1);
+        let res = u16::from_le_bytes([payload[0x0e], payload[0x0f]]) as usize;
+        let nfats = payload[0x10] as usize;
+        let rent = u16::from_le_bytes([payload[0x11], payload[0x12]]) as usize;
+        let spf = u16::from_le_bytes([payload[0x16], payload[0x17]]) as usize;
+
+        let valid = matches!(bps, 512 | 1024)
+            && (1..=2).contains(&nfats)
+            && (16..=512).contains(&rent)
+            && (1..=32).contains(&spf);
+        let (bps, spc, res, nfats, rent, spf) = if valid {
+            (bps, spc, res, nfats, rent, spf)
+        } else {
+            (1024, 1, 1, 2, 192, 2)
+        };
+
+        let rdir_off = (res + nfats * spf) * bps;
+        let rdir_len = rent * 32;
+        if rdir_off >= payload.len() {
+            return None;
+        }
+        Some(Self {
+            bps,
+            spc,
+            rdir_off,
+            rdir_len,
+            data_off: rdir_off + rdir_len,
+        })
+    }
+}
+
+struct InstallerEntry {
+    stem: String,
+    ext: String,
+    body: Vec<u8>,
+}
+
+#[derive(Default)]
+struct FloppyRootEntries {
+    has_autoexec: bool,
+    bats: Vec<String>,
+    exes: Vec<String>,
+    installers: Vec<InstallerEntry>,
+}
+
+fn parse_fat_dos_name(ent: &[u8; 32]) -> Option<(String, String)> {
+    let raw_name = std::str::from_utf8(&ent[0..8]).ok()?;
+    let raw_ext = std::str::from_utf8(&ent[8..11]).ok()?;
+    let stem = raw_name.trim().to_ascii_uppercase();
+    let fext = raw_ext.trim().to_ascii_uppercase();
+    is_ascii_dos_ident(&stem).then_some((stem, fext))
+}
+
+fn read_fat_bat_body(payload: &[u8], layout: &Fat12Layout, ent: &[u8; 32]) -> Vec<u8> {
+    let clus = u16::from_le_bytes([ent[26], ent[27]]) as usize;
+    let fsize = u32::from_le_bytes([ent[28], ent[29], ent[30], ent[31]]) as usize;
+    if clus < 2 {
+        return Vec::new();
+    }
+    let foff = layout.data_off + (clus - 2) * layout.spc * layout.bps;
+    let fend = (foff + fsize.min(2048)).min(payload.len());
+    payload
+        .get(foff..fend)
+        .map(|s| s.to_vec())
+        .unwrap_or_default()
+}
+
+fn classify_floppy_root_entry(
+    payload: &[u8],
+    layout: &Fat12Layout,
+    ent: &[u8; 32],
+    entries: &mut FloppyRootEntries,
+) {
+    if ent[0] == 0xE5 || (ent[11] & 0x18) != 0 {
+        return;
+    }
+    let Some((stem, fext)) = parse_fat_dos_name(ent) else {
+        return;
+    };
+    if !matches!(fext.as_str(), "BAT" | "EXE" | "COM") {
+        return;
+    }
+    if stem == "AUTOEXEC" {
+        entries.has_autoexec = true;
+    } else if is_installer_stem(&stem) {
+        let body = if fext == "BAT" {
+            read_fat_bat_body(payload, layout, ent)
+        } else {
+            Vec::new()
+        };
+        entries.installers.push(InstallerEntry {
+            stem,
+            ext: fext,
+            body,
+        });
+    } else if fext == "BAT" {
+        entries.bats.push(stem);
+    } else if !is_utility_or_driver_exe(&stem) {
+        entries.exes.push(stem);
+    }
+}
+
+fn scan_floppy_root_entries(payload: &[u8], layout: &Fat12Layout) -> FloppyRootEntries {
+    let mut entries = FloppyRootEntries::default();
+    let rdir_end = (layout.rdir_off + layout.rdir_len).min(payload.len());
+    for ent in payload[layout.rdir_off..rdir_end].as_chunks::<32>().0 {
+        if ent[0] == 0x00 {
+            break;
+        }
+        classify_floppy_root_entry(payload, layout, ent, &mut entries);
+    }
+    entries
+}
+
+fn find_preferred_stem<'a>(candidates: &[String], preferred: &[&'a str]) -> Option<&'a str> {
+    preferred
+        .iter()
+        .copied()
+        .find(|pref| candidates.iter().any(|c| c == pref))
+}
+
+fn select_installer_command(installers: &[InstallerEntry]) -> Option<String> {
+    if installers.iter().any(|i| i.stem == "WINSTALL") {
+        return Some("b:\nwinstall\n".to_string());
+    }
+    let inst_bat = installers
+        .iter()
+        .find(|i| i.stem == "INSTALL" && i.ext == "BAT")?;
+    if contains_bytes(&inst_bat.body, b"%1") && contains_bytes(&inst_bat.body, b"%2") {
+        Some("b:\ninstall b: a:\n".to_string())
+    } else {
+        Some("b:\ninstall\n".to_string())
+    }
+}
+
+fn select_fallback_installer_command(installers: &[InstallerEntry]) -> Option<String> {
+    for pref in ["INSTALL", "HDINST", "INST", "SETUP"] {
+        if installers.iter().any(|i| i.stem == pref) {
+            return Some(format!("b:\n{}\n", pref.to_ascii_lowercase()));
+        }
+    }
+    installers
+        .first()
+        .map(|i| format!("b:\n{}\n", i.stem.to_ascii_lowercase()))
+}
+
+fn select_floppy_startup_command(entries: &FloppyRootEntries) -> String {
+    if entries.has_autoexec {
+        return "b:\nautoexec\n".to_string();
+    }
+    let bat_prefs = ["START", "GAME", "MAIN", "GO", "RUN", "PLAY", "MENU", "CG98"];
+    if let Some(pref) = find_preferred_stem(&entries.bats, &bat_prefs) {
+        return format!("b:\n{}\n", pref.to_ascii_lowercase());
+    }
+    if entries.bats.len() == 1 {
+        return format!("b:\n{}\n", entries.bats[0].to_ascii_lowercase());
+    }
+    if let Some(cmd) = select_installer_command(&entries.installers) {
+        return cmd;
+    }
+    if entries.exes.len() == 1 {
+        return format!("b:\n{}\n", entries.exes[0].to_ascii_lowercase());
+    }
+    let exe_prefs = ["START", "GAME", "MAIN", "PLAY", "MENU"];
+    if let Some(pref) = find_preferred_stem(&entries.exes, &exe_prefs) {
+        return format!("b:\n{}\n", pref.to_ascii_lowercase());
+    }
+    select_fallback_installer_command(&entries.installers)
+        .unwrap_or_else(|| "b:\ndir /w\n".to_string())
+}
+
 /// Inspects the FAT12 root directory of a floppy image mounted in `FDD 1` (`B:`)
 /// and returns the command sequence to switch to `B:` and start the game or installer.
 pub fn detect_floppy_startup_command(fdd1_path: &Path) -> String {
@@ -619,207 +765,54 @@ pub fn detect_floppy_startup_command(fdd1_path: &Path) -> String {
     let Some(payload) = extract_floppy_payload(&ext, &raw) else {
         return "b:\ndir /w\n".to_string();
     };
-    if payload.len() < 0x2c00 {
+    let Some(layout) = Fat12Layout::parse(&payload) else {
         return "b:\ndir /w\n".to_string();
-    }
-
-    let bps = u16::from_le_bytes([payload[0x0b], payload[0x0c]]) as usize;
-    let spc = (payload[0x0d] as usize).max(1);
-    let res = u16::from_le_bytes([payload[0x0e], payload[0x0f]]) as usize;
-    let nfats = payload[0x10] as usize;
-    let rent = u16::from_le_bytes([payload[0x11], payload[0x12]]) as usize;
-    let spf = u16::from_le_bytes([payload[0x16], payload[0x17]]) as usize;
-
-    let (bps, spc, res, nfats, rent, spf) = if matches!(bps, 512 | 1024)
-        && (1..=2).contains(&nfats)
-        && (16..=512).contains(&rent)
-        && (1..=32).contains(&spf)
-    {
-        (bps, spc, res, nfats, rent, spf)
-    } else {
-        (1024, 1, 1, 2, 192, 2)
     };
+    let entries = scan_floppy_root_entries(&payload, &layout);
+    select_floppy_startup_command(&entries)
+}
 
-    let rdir_off = (res + nfats * spf) * bps;
-    let rdir_len = rent * 32;
-    let data_off = rdir_off + rdir_len;
-    if rdir_off >= payload.len() {
-        return "b:\ndir /w\n".to_string();
-    }
+fn is_valid_hdd_root_entry(ent: &[u8; 32]) -> bool {
+    ent[0] != 0x00
+        && ent[0] != 0xE5
+        && (ent[11] & 0x18) == 0
+        && matches!(ent[11], 0x20 | 0x27 | 0x07 | 0x00 | 0x01)
+        && ent[0..11].iter().all(|&b| (0x20..=0x7E).contains(&b))
+}
 
-    let mut has_autoexec = false;
-    let mut bats: Vec<String> = Vec::new();
-    let mut exes: Vec<String> = Vec::new();
-    let mut installers: Vec<(String, String, Vec<u8>)> = Vec::new();
-
-    let rdir_end = (rdir_off + rdir_len).min(payload.len());
-    for ent in payload[rdir_off..rdir_end].chunks_exact(32) {
-        if ent[0] == 0x00 {
-            break;
-        }
-        if ent[0] == 0xE5 || (ent[11] & 0x18) != 0 {
+fn collect_hdd_root_executables(dir_slice: &[u8]) -> (Vec<String>, Vec<String>) {
+    let mut bats = Vec::new();
+    let mut exes = Vec::new();
+    for ent in dir_slice.as_chunks::<32>().0 {
+        if !is_valid_hdd_root_entry(ent) {
             continue;
         }
-        let Ok(raw_name) = std::str::from_utf8(&ent[0..8]) else {
+        let Some((stem, fext)) = parse_fat_dos_name(ent) else {
             continue;
         };
-        let Ok(raw_ext) = std::str::from_utf8(&ent[8..11]) else {
-            continue;
-        };
-        let stem = raw_name.trim().to_ascii_uppercase();
-        let fext = raw_ext.trim().to_ascii_uppercase();
-        if !is_ascii_dos_ident(&stem) {
+        if stem == "AUTOEXEC" || is_installer_stem(&stem) {
             continue;
         }
-        if !matches!(fext.as_str(), "BAT" | "EXE" | "COM") {
-            continue;
-        }
-
-        let clus = u16::from_le_bytes([ent[26], ent[27]]) as usize;
-        let fsize = u32::from_le_bytes([ent[28], ent[29], ent[30], ent[31]]) as usize;
-        let body = if clus >= 2 && fext == "BAT" {
-            let foff = data_off + (clus - 2) * spc * bps;
-            let fend = (foff + fsize.min(2048)).min(payload.len());
-            if foff < fend {
-                payload[foff..fend].to_vec()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        if stem == "AUTOEXEC" {
-            has_autoexec = true;
-        } else if is_installer_stem(&stem) {
-            installers.push((stem, fext, body));
-        } else if fext == "BAT" {
+        if fext == "BAT" {
             bats.push(stem);
-        } else if !is_utility_or_driver_exe(&stem) {
+        } else if matches!(fext.as_str(), "EXE" | "COM") && !is_utility_or_driver_exe(&stem) {
             exes.push(stem);
         }
     }
-
-    // 1. AUTOEXEC.BAT / AUTOEXEC.EXE on floppy
-    if has_autoexec {
-        return "b:\nautoexec\n".to_string();
-    }
-
-    // 2. Non-installer launcher .BAT on floppy
-    for pref in ["START", "GAME", "MAIN", "GO", "RUN", "PLAY", "MENU", "CG98"] {
-        if bats.iter().any(|b| b == pref) {
-            return format!("b:\n{}\n", pref.to_ascii_lowercase());
-        }
-    }
-    if bats.len() == 1 {
-        return format!("b:\n{}\n", bats[0].to_ascii_lowercase());
-    }
-
-    // 3. Dedicated WINSTALL.EXE (Wizardry 6) or INSTALL.BAT taking source/dest drives (Ukiuki Island)
-    if installers.iter().any(|(s, _, _)| s == "WINSTALL") {
-        return "b:\nwinstall\n".to_string();
-    }
-    if let Some((_, _, body)) = installers
-        .iter()
-        .find(|(s, e, _)| s == "INSTALL" && e == "BAT")
-    {
-        if contains_bytes(body, b"%1") && contains_bytes(body, b"%2") {
-            return "b:\ninstall b: a:\n".to_string();
-        }
-        return "b:\ninstall\n".to_string();
-    }
-
-    // 4. Single main game executable on floppy
-    if exes.len() == 1 {
-        return format!("b:\n{}\n", exes[0].to_ascii_lowercase());
-    }
-    for pref in ["START", "GAME", "MAIN", "PLAY", "MENU"] {
-        if exes.iter().any(|e| e == pref) {
-            return format!("b:\n{}\n", pref.to_ascii_lowercase());
-        }
-    }
-
-    // 5. Fallback to installer if present
-    for pref in ["INSTALL", "HDINST", "INST", "SETUP"] {
-        if installers.iter().any(|(s, _, _)| s == pref) {
-            return format!("b:\n{}\n", pref.to_ascii_lowercase());
-        }
-    }
-    if let Some((stem, _, _)) = installers.first() {
-        return format!("b:\n{}\n", stem.to_ascii_lowercase());
-    }
-
-    // 6. Otherwise switch to B: and display directory listing
-    "b:\ndir /w\n".to_string()
+    (bats, exes)
 }
 
 fn detect_hdd_fallback_command(hdd1_path: &Path) -> Option<String> {
-    let Some((_ext, data)) = read_prefix_from_file(hdd1_path, 262_144) else {
-        return None;
-    };
+    let (_ext, data) = read_prefix_from_file(hdd1_path, 262_144)?;
     if data.len() < 8192 {
         return None;
     }
-
-    // Locate IO.SYS directory entry to find the start of the root directory
-    let needle = b"IO      SYS";
-    let mut io_pos = None;
-    let mut idx = 0;
-    while idx + needle.len() <= data.len() {
-        if let Some(pos) = data[idx..].windows(needle.len()).position(|w| w == needle) {
-            let abs = idx + pos;
-            let after_start = abs + needle.len();
-            let after_end = (after_start + 11).min(data.len());
-            if &data[after_start..after_end] != b"MSDOS   SYS" {
-                io_pos = Some(abs);
-                break;
-            }
-            idx = abs + needle.len();
-        } else {
-            break;
-        }
-    }
-    let dir_start = (io_pos? / 1024) * 1024;
+    let dir_start = (find_io_sys_dir_offset(&data)? / 1024) * 1024;
     let dir_end = (dir_start + 24576).min(data.len());
+    let (bats, exes) = collect_hdd_root_executables(&data[dir_start..dir_end]);
 
-    let mut bats: Vec<String> = Vec::new();
-    let mut exes: Vec<String> = Vec::new();
-
-    for ent in data[dir_start..dir_end].chunks_exact(32) {
-        if ent[0] == 0x00 || ent[0] == 0xE5 || (ent[11] & 0x18) != 0 {
-            continue;
-        }
-        if !matches!(ent[11], 0x20 | 0x27 | 0x07 | 0x00 | 0x01) {
-            continue;
-        }
-        if !ent[0..11].iter().all(|&b| (0x20..=0x7E).contains(&b)) {
-            continue;
-        }
-        let Ok(raw_name) = std::str::from_utf8(&ent[0..8]) else {
-            continue;
-        };
-        let Ok(raw_ext) = std::str::from_utf8(&ent[8..11]) else {
-            continue;
-        };
-        let stem = raw_name.trim().to_ascii_uppercase();
-        let fext = raw_ext.trim().to_ascii_uppercase();
-        if !is_ascii_dos_ident(&stem) || stem == "AUTOEXEC" {
-            continue;
-        }
-        if fext == "BAT" && !is_installer_stem(&stem) {
-            bats.push(stem);
-        } else if matches!(fext.as_str(), "EXE" | "COM")
-            && !is_installer_stem(&stem)
-            && !is_utility_or_driver_exe(&stem)
-        {
-            exes.push(stem);
-        }
-    }
-
-    for pref in ["START", "GAME", "MAIN", "RUN"] {
-        if bats.iter().any(|b| b == pref) {
-            return Some(format!("{}\n", pref.to_ascii_lowercase()));
-        }
+    if let Some(pref) = find_preferred_stem(&bats, &["START", "GAME", "MAIN", "RUN"]) {
+        return Some(format!("{}\n", pref.to_ascii_lowercase()));
     }
     if bats.len() == 1 {
         return Some(format!("{}\n", bats[0].to_ascii_lowercase()));
@@ -830,67 +823,124 @@ fn detect_hdd_fallback_command(hdd1_path: &Path) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalSortKey(pub String);
+
+impl NaturalSortKey {
+    pub fn new(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+fn take_ascii_number(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (u64, usize) {
+    let mut value: u64 = 0;
+    let mut digits: usize = 0;
+    while let Some(&ch) = iter.peek() {
+        if !ch.is_ascii_digit() {
+            break;
+        }
+        value = value
+            .saturating_mul(10)
+            .saturating_add((ch as u8 - b'0') as u64);
+        digits += 1;
+        iter.next();
+    }
+    (value, digits)
+}
+
+fn compare_char_step(
+    ia: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ib: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ca: char,
+    cb: char,
+) -> std::cmp::Ordering {
+    if ca.is_ascii_digit() && cb.is_ascii_digit() {
+        let (na, len_a) = take_ascii_number(ia);
+        let (nb, len_b) = take_ascii_number(ib);
+        return na.cmp(&nb).then_with(|| len_a.cmp(&len_b));
+    }
+    let la = ca.to_lowercase().next().unwrap_or(ca);
+    let lb = cb.to_lowercase().next().unwrap_or(cb);
+    ia.next();
+    ib.next();
+    la.cmp(&lb)
+}
+
 /// Case-insensitive natural string comparison (compares embedded numbers numerically).
-pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
+pub fn natural_cmp(lhs: &NaturalSortKey, rhs: &NaturalSortKey) -> std::cmp::Ordering {
+    let mut ia = lhs.0.chars().peekable();
+    let mut ib = rhs.0.chars().peekable();
 
     loop {
-        match (ia.peek(), ib.peek()) {
+        match (ia.peek().copied(), ib.peek().copied()) {
             (None, None) => return std::cmp::Ordering::Equal,
             (None, Some(_)) => return std::cmp::Ordering::Less,
             (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(&ca), Some(&cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut na: u64 = 0;
-                    let mut len_a = 0;
-                    while let Some(&d) = ia.peek() {
-                        if d.is_ascii_digit() {
-                            na = na
-                                .saturating_mul(10)
-                                .saturating_add((d as u8 - b'0') as u64);
-                            len_a += 1;
-                            ia.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut nb: u64 = 0;
-                    let mut len_b = 0;
-                    while let Some(&d) = ib.peek() {
-                        if d.is_ascii_digit() {
-                            nb = nb
-                                .saturating_mul(10)
-                                .saturating_add((d as u8 - b'0') as u64);
-                            len_b += 1;
-                            ib.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    match na.cmp(&nb) {
-                        std::cmp::Ordering::Equal => {
-                            if len_a != len_b {
-                                return len_a.cmp(&len_b);
-                            }
-                        }
-                        ord => return ord,
-                    }
-                } else {
-                    let la = ca.to_lowercase().next().unwrap_or(ca);
-                    let lb = cb.to_lowercase().next().unwrap_or(cb);
-                    match la.cmp(&lb) {
-                        std::cmp::Ordering::Equal => {
-                            ia.next();
-                            ib.next();
-                        }
-                        ord => return ord,
-                    }
+            (Some(ca), Some(cb)) => {
+                let ord = compare_char_step(&mut ia, &mut ib, ca, cb);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
                 }
             }
         }
     }
 }
+
+const TIER4_USER_KEYWORDS: &[&str] = &[
+    "user",
+    "usr",
+    "ﾕｰｻﾞ",
+    "ユーザ",
+    "save",
+    "sav",
+    "ｾｰﾌﾞ",
+    "セーブ",
+    "解答",
+    "マップ",
+    "エディタ",
+    "brefing",
+    "briefing",
+    "hd起動",
+    "hd_起動",
+    "hdd起動",
+    "hdboot",
+    "hdinstall",
+    "hdインストール",
+    "hdｲﾝｽﾄｰﾙ",
+];
+
+const TIER3_ENDING_KEYWORDS: &[&str] =
+    &["end", "ending", "エンディング", "ｴﾝﾃﾞｨﾝｸﾞ", "vis", "visual"];
+
+const TIER0_BOOT_KEYWORDS: &[&str] = &[
+    "起動",
+    "boot",
+    "kidou",
+    "sys",
+    "system",
+    "ｼｽﾃﾑ",
+    "システム",
+    "prog",
+    "program",
+    "ﾌﾟﾛｸﾞﾗﾑ",
+    "プログラム",
+    "start",
+    "open",
+    "opening",
+    "opn",
+    "main",
+];
+
+const TIER2_DATA_KEYWORDS: &[&str] = &[
+    "data",
+    "dat",
+    "ﾃﾞｰﾀ",
+    "データ",
+    "scen",
+    "sinario",
+    "ｼﾅﾘｵ",
+    "シナリオ",
+];
 
 /// Assigns a role priority tier to a floppy disk filename so system/boot/opening/program
 /// disks are mounted in FDD 1, game/numbered/data disks in FDD 2, and user/save/utility disks last.
@@ -901,64 +951,13 @@ pub fn floppy_role_tier(filename: &str) -> u8 {
         .unwrap_or(filename)
         .to_lowercase();
 
-    // Tier 4: User / Save / Solution / Utility / Briefing / HD-Boot utility disks
-    if [
-        "user",
-        "usr",
-        "ﾕｰｻﾞ",
-        "ユーザ",
-        "save",
-        "sav",
-        "ｾｰﾌﾞ",
-        "セーブ",
-        "解答",
-        "マップ",
-        "エディタ",
-        "brefing",
-        "briefing",
-        "hd起動",
-        "hd_起動",
-        "hdd起動",
-        "hdboot",
-        "hdinstall",
-        "hdインストール",
-        "hdｲﾝｽﾄｰﾙ",
-    ]
-    .iter()
-    .any(|k| stem.contains(k))
-    {
+    if TIER4_USER_KEYWORDS.iter().any(|k| stem.contains(k)) {
         return 4;
     }
-
-    // Tier 3: Ending / Visual disks
-    if ["end", "ending", "エンディング", "ｴﾝﾃﾞｨﾝｸﾞ", "vis", "visual"]
-        .iter()
-        .any(|k| stem.contains(k))
-    {
+    if TIER3_ENDING_KEYWORDS.iter().any(|k| stem.contains(k)) {
         return 3;
     }
-
-    // Tier 0: Explicit Boot / System / Program / Opening / Start disks
-    if [
-        "起動",
-        "boot",
-        "kidou",
-        "sys",
-        "system",
-        "ｼｽﾃﾑ",
-        "システム",
-        "prog",
-        "program",
-        "ﾌﾟﾛｸﾞﾗﾑ",
-        "プログラム",
-        "start",
-        "open",
-        "opening",
-        "opn",
-        "main",
-    ]
-    .iter()
-    .any(|k| stem.contains(k))
+    if TIER0_BOOT_KEYWORDS.iter().any(|k| stem.contains(k))
         || stem.ends_with("_s")
         || stem.ends_with("-s")
         || stem.ends_with("sy")
@@ -966,82 +965,56 @@ pub fn floppy_role_tier(filename: &str) -> u8 {
     {
         return 0;
     }
-
-    // Tier 2: Explicit Data / Scenario disks (placed just after Game / numbered disks)
-    if [
-        "data",
-        "dat",
-        "ﾃﾞｰﾀ",
-        "データ",
-        "scen",
-        "sinario",
-        "ｼﾅﾘｵ",
-        "シナリオ",
-    ]
-    .iter()
-    .any(|k| stem.contains(k))
-        || stem.ends_with("da")
-    {
+    if TIER2_DATA_KEYWORDS.iter().any(|k| stem.contains(k)) || stem.ends_with("da") {
         return 2;
     }
-
-    // Tier 1: Standard numbered / lettered / game disks (Disk 1, Disk A, Game Disk, etc.)
     1
 }
 
 /// Orders floppy disk paths so the boot/system/first disk is at index 0 (`FDD 1`)
 /// and the second disk (`Disk 2` / `Disk B` / `Game` / `Data`) is at index 1 (`FDD 2`).
 /// Also returns whether at least one floppy in the set is self-bootable.
-pub fn order_floppies_and_check_bootable(floppies: &mut Vec<PathBuf>) -> bool {
+pub fn order_floppies_and_check_bootable(floppies: &mut [PathBuf]) -> bool {
     let mut cache = Pc98DiskMetadataCache::new();
     order_floppies_and_check_bootable_with_cache(floppies, &mut cache)
 }
 
-fn order_floppies_and_check_bootable_with_cache(
-    floppies: &mut Vec<PathBuf>,
-    cache: &mut Pc98DiskMetadataCache,
-) -> bool {
+fn sort_floppies_by_role(floppies: &mut [PathBuf]) {
     floppies.sort_by(|a, b| {
         let name_a = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let name_b = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let tier_a = floppy_role_tier(name_a);
-        let tier_b = floppy_role_tier(name_b);
-        tier_a
-            .cmp(&tier_b)
-            .then_with(|| natural_cmp(name_a, name_b))
+        floppy_role_tier(name_a)
+            .cmp(&floppy_role_tier(name_b))
+            .then_with(|| natural_cmp(&NaturalSortKey::new(name_a), &NaturalSortKey::new(name_b)))
     });
+}
 
+fn is_promotable_boot_candidate(path: &Path, cache: &mut Pc98DiskMetadataCache) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if floppy_role_tier(name) >= 3 || is_numbered_continuation_disk(name) {
+        return false;
+    }
+    inspect_floppy_image_cached(path, cache).0
+}
+
+fn order_floppies_and_check_bootable_with_cache(
+    floppies: &mut [PathBuf],
+    cache: &mut Pc98DiskMetadataCache,
+) -> bool {
+    sort_floppies_by_role(floppies);
     if floppies.is_empty() {
         return false;
     }
-
     if inspect_floppy_image_cached(&floppies[0], cache).0 {
         return true;
     }
-
-    // If floppies[0] is not self-bootable, check if another non-save/non-user disk in the folder
-    // is a genuine self-bootable disk (e.g., `ウルティマⅣ_Ultima.fdi` after `ウルティマⅣ_Britania.fdi`,
-    // or `Avgﾂｸﾙ_m.D88` after `AVGﾂｸﾙ_A.D88`).
-    for idx in 1..floppies.len() {
-        let name = floppies[idx]
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if floppy_role_tier(name) >= 3 {
-            continue;
-        }
-        // Do not promote a sequentially numbered disk 2..9 above disk 1 when disk 1 is non-bootable
-        if is_numbered_continuation_disk(name) {
-            continue;
-        }
-        if inspect_floppy_image_cached(&floppies[idx], cache).0 {
-            let boot_disk = floppies.remove(idx);
-            floppies.insert(0, boot_disk);
-            return true;
-        }
-    }
-
-    false
+    let Some(idx) =
+        (1..floppies.len()).find(|&i| is_promotable_boot_candidate(&floppies[i], cache))
+    else {
+        return false;
+    };
+    floppies[..=idx].rotate_right(1);
+    true
 }
 
 fn is_numbered_continuation_disk(filename: &str) -> bool {
@@ -1051,12 +1024,9 @@ fn is_numbered_continuation_disk(filename: &str) -> bool {
         .unwrap_or(filename)
         .trim();
     // Ends with digit 2..=9 or 10..
-    if let Some(last_char) = stem.chars().last() {
-        if last_char.is_ascii_digit() && last_char != '1' && last_char != '0' {
-            return true;
-        }
-    }
-    false
+    stem.chars()
+        .last()
+        .is_some_and(|ch| ch.is_ascii_digit() && ch != '1' && ch != '0')
 }
 
 fn is_format_subfolder_name(name: &str) -> bool {
@@ -1097,6 +1067,22 @@ impl RawFolderMedia {
     }
 }
 
+fn is_msdos_hdd_candidate(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    (name.contains("master_msdos") || name.starts_with("msdos"))
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(is_hdd_ext)
+}
+
 /// Attempts to automatically locate a master bootable MS-DOS hard disk image
 /// (such as `Master_MSDOS62.hdi`) inside `root_dir`.
 pub fn detect_default_dos_hdd(root_dir: &Path) -> Option<PathBuf> {
@@ -1108,39 +1094,24 @@ pub fn detect_default_dos_hdd(root_dir: &Path) -> Option<PathBuf> {
         return Some(direct);
     }
     if let Ok(entries) = fs::read_dir(root_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                let name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if (name.contains("master_msdos") || name.starts_with("msdos"))
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(is_hdd_ext)
-                {
-                    return Some(p);
-                }
-            }
+        if let Some(found) = entries
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| is_msdos_hdd_candidate(p))
+        {
+            return Some(found);
         }
     }
     let os_sub = root_dir
         .join("ＯＳ")
         .join("Master_MSDOS62")
         .join("Master_MSDOS62.hdi");
-    if os_sub.is_file() {
-        return Some(os_sub);
-    }
-    None
+    os_sub.is_file().then_some(os_sub)
 }
 
 fn is_master_dos_file(path: &Path, dos_hdd_path: Option<&Path>) -> bool {
-    if let Some(dos_p) = dos_hdd_path {
-        if path == dos_p {
-            return true;
-        }
+    if dos_hdd_path.is_some_and(|dos_p| path == dos_p) {
+        return true;
     }
     path.file_name()
         .and_then(|n| n.to_str())
@@ -1167,35 +1138,67 @@ pub fn scan_games_directory(root_dir: &Path, dos_hdd_path: &str) -> Result<Vec<P
     Ok(games)
 }
 
-pub fn scan_games_directory_with_cache(
-    root_dir: &Path,
-    dos_hdd_path: &str,
-    cache: &mut Pc98DiskMetadataCache,
-) -> Result<Vec<Pc98GameEntry>> {
-    if !root_dir.exists() {
-        anyhow::bail!("Directory does not exist: {}", root_dir.display());
-    }
-    if !root_dir.is_dir() {
-        anyhow::bail!("Path is not a directory: {}", root_dir.display());
-    }
+enum MediaKind {
+    Hdd,
+    Fdd,
+    CdRom,
+}
 
-    let dos_path_opt = {
-        let trimmed = dos_hdd_path.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(Path::new(trimmed))
+fn classify_media_extension(path: &Path) -> Option<MediaKind> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if is_hdd_ext(ext) {
+        Some(MediaKind::Hdd)
+    } else if is_fdd_ext(ext) {
+        Some(MediaKind::Fdd)
+    } else if is_cdrom_ext(ext) {
+        Some(MediaKind::CdRom)
+    } else {
+        None
+    }
+}
+
+fn resolve_media_group_key(root_dir: &Path, current_dir: &Path, file_path: &Path) -> PathBuf {
+    if current_dir == root_dir {
+        return file_path.to_path_buf();
+    }
+    let dir_name = current_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if is_format_subfolder_name(dir_name) {
+        current_dir.parent().unwrap_or(current_dir).to_path_buf()
+    } else {
+        current_dir.to_path_buf()
+    }
+}
+
+struct FolderWalkContext {
+    root_dir: PathBuf,
+    dos_path_opt: Option<PathBuf>,
+    folder_map: BTreeMap<PathBuf, RawFolderMedia>,
+}
+
+impl FolderWalkContext {
+    fn record_file(&mut self, current_dir: &Path, path: PathBuf) {
+        if is_master_dos_file(&path, self.dos_path_opt.as_deref()) {
+            return;
         }
-    };
-
-    let mut folder_map: BTreeMap<PathBuf, RawFolderMedia> = BTreeMap::new();
-    let mut dirs_to_visit = vec![root_dir.to_path_buf()];
-
-    while let Some(current_dir) = dirs_to_visit.pop() {
-        let Ok(read_dir) = fs::read_dir(&current_dir) else {
-            continue;
+        let Some(kind) = classify_media_extension(&path) else {
+            return;
         };
+        let group_key = resolve_media_group_key(&self.root_dir, current_dir, &path);
+        let media = self.folder_map.entry(group_key).or_default();
+        match kind {
+            MediaKind::Hdd => media.hdds.push(path),
+            MediaKind::Fdd => media.floppies.push(path),
+            MediaKind::CdRom => media.cdroms.push(path),
+        }
+    }
 
+    fn scan_directory(&mut self, current_dir: &Path) -> Vec<PathBuf> {
+        let Ok(read_dir) = fs::read_dir(current_dir) else {
+            return Vec::new();
+        };
         let mut subdirs = Vec::new();
         for entry in read_dir.flatten() {
             let path = entry.path();
@@ -1208,218 +1211,239 @@ pub fn scan_games_directory_with_cache(
                     subdirs.push(path);
                 }
             } else if ft.is_file() {
-                if is_master_dos_file(&path, dos_path_opt) {
-                    continue;
-                }
-                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                    continue;
-                };
-                let is_fdd = is_fdd_ext(ext);
-                let is_hdd = is_hdd_ext(ext);
-                let is_cd = is_cdrom_ext(ext);
-
-                if !is_fdd && !is_hdd && !is_cd {
-                    continue;
-                }
-
-                // Determine which logical game folder owns this media file.
-                let group_key = if current_dir == root_dir {
-                    // Loose disk image directly in root_dir: treat the file itself as its own entry
-                    path.clone()
-                } else {
-                    let dir_name = current_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-                    if is_format_subfolder_name(dir_name) {
-                        current_dir.parent().unwrap_or(&current_dir).to_path_buf()
-                    } else {
-                        current_dir.clone()
-                    }
-                };
-
-                let media = folder_map.entry(group_key).or_default();
-                if is_hdd {
-                    media.hdds.push(path);
-                } else if is_fdd {
-                    media.floppies.push(path);
-                } else if is_cd {
-                    media.cdroms.push(path);
-                }
+                self.record_file(current_dir, path);
             }
         }
-
         subdirs.sort();
-        for d in subdirs.into_iter().rev() {
-            dirs_to_visit.push(d);
+        subdirs
+    }
+}
+
+fn collect_raw_folder_media(
+    root_dir: &Path,
+    dos_path_opt: Option<&Path>,
+) -> BTreeMap<PathBuf, RawFolderMedia> {
+    let mut ctx = FolderWalkContext {
+        root_dir: root_dir.to_path_buf(),
+        dos_path_opt: dos_path_opt.map(Path::to_path_buf),
+        folder_map: BTreeMap::new(),
+    };
+    let mut dirs_to_visit = vec![root_dir.to_path_buf()];
+    while let Some(current_dir) = dirs_to_visit.pop() {
+        let subdirs = ctx.scan_directory(&current_dir);
+        dirs_to_visit.extend(subdirs.into_iter().rev());
+    }
+    ctx.folder_map
+}
+
+fn sort_paths_naturally(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        let na = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let nb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        natural_cmp(&NaturalSortKey::new(na), &NaturalSortKey::new(nb))
+    });
+}
+
+fn detect_game_boot_mode(
+    hdds: &[PathBuf],
+    floppies: &[PathBuf],
+    any_fdd_bootable: bool,
+    cache: &mut Pc98DiskMetadataCache,
+) -> Pc98BootMode {
+    if let Some(first_hdd) = hdds.first() {
+        let (hdd_bootable, hdd_has_autoexec) = inspect_hdd_image_cached(first_hdd, cache);
+        let fdd_has_boot_kw = floppies.iter().any(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(has_boot_floppy_keyword)
+                && inspect_floppy_image_cached(f, cache).1
+        });
+        if any_fdd_bootable && (!hdd_bootable || !hdd_has_autoexec || fdd_has_boot_kw) {
+            return Pc98BootMode::FloppyBootWithGameHdd;
         }
+        return if hdd_bootable {
+            Pc98BootMode::SelfBootHdd
+        } else {
+            Pc98BootMode::DosHddWithGameHdd
+        };
+    }
+    if !floppies.is_empty() {
+        return if any_fdd_bootable {
+            Pc98BootMode::SelfBootFloppy
+        } else {
+            Pc98BootMode::DosHddWithFloppy
+        };
+    }
+    Pc98BootMode::CdRom
+}
+
+fn derive_game_title(group_path: &Path, fallback_id: &str) -> String {
+    let os_name = if group_path.is_file() {
+        group_path.file_stem()
+    } else {
+        group_path.file_name()
+    };
+    os_name
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback_id)
+        .to_string()
+}
+
+fn derive_game_category(rel: &Path) -> Option<String> {
+    rel.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+fn build_game_entry(
+    root_dir: &Path,
+    group_path: PathBuf,
+    mut raw: RawFolderMedia,
+    cache: &mut Pc98DiskMetadataCache,
+) -> Option<Pc98GameEntry> {
+    if raw.is_empty() {
+        return None;
+    }
+    sort_paths_naturally(&mut raw.hdds);
+    sort_paths_naturally(&mut raw.cdroms);
+    let any_fdd_bootable = order_floppies_and_check_bootable_with_cache(&mut raw.floppies, cache);
+    let boot_mode = detect_game_boot_mode(&raw.hdds, &raw.floppies, any_fdd_bootable, cache);
+
+    let rel = group_path.strip_prefix(root_dir).unwrap_or(&group_path);
+    let id = rel.to_string_lossy().to_string();
+    let title = derive_game_title(&group_path, &id);
+    let category = derive_game_category(rel);
+    let search_input = super::search::Pc98SearchIndexInput::from_media_groups(
+        &title,
+        category.as_deref(),
+        &[&raw.floppies, &raw.hdds, &raw.cdroms],
+    );
+    let search_index = super::search::Pc98SearchIndex::build(&search_input);
+
+    Some(Pc98GameEntry {
+        id,
+        title,
+        category,
+        root_path: group_path,
+        boot_mode,
+        floppies: raw.floppies,
+        hdds: raw.hdds,
+        cdroms: raw.cdroms,
+        search_index,
+    })
+}
+
+pub fn scan_games_directory_with_cache(
+    root_dir: &Path,
+    dos_hdd_path: &str,
+    cache: &mut Pc98DiskMetadataCache,
+) -> Result<Vec<Pc98GameEntry>> {
+    if !root_dir.exists() {
+        anyhow::bail!("Directory does not exist: {}", root_dir.display());
+    }
+    if !root_dir.is_dir() {
+        anyhow::bail!("Path is not a directory: {}", root_dir.display());
     }
 
-    let mut games = Vec::with_capacity(folder_map.len());
-    for (group_path, raw) in folder_map {
-        if raw.is_empty() {
-            continue;
-        }
+    let dos_path_opt = Some(dos_hdd_path.trim())
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let folder_map = collect_raw_folder_media(root_dir, dos_path_opt);
 
-        let mut hdds = raw.hdds;
-        let mut floppies = raw.floppies;
-        let mut cdroms = raw.cdroms;
-
-        hdds.sort_by(|a, b| {
-            natural_cmp(
-                a.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                b.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            )
-        });
-        cdroms.sort_by(|a, b| {
-            natural_cmp(
-                a.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                b.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            )
-        });
-        let any_fdd_bootable = order_floppies_and_check_bootable_with_cache(&mut floppies, cache);
-
-        let boot_mode = if !hdds.is_empty() {
-            let (hdd_bootable, hdd_has_autoexec) = inspect_hdd_image_cached(&hdds[0], cache);
-            let fdd_has_boot_kw = floppies.iter().any(|f| {
-                f.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(has_boot_floppy_keyword)
-                    && inspect_floppy_image_cached(f, cache).1
-            });
-            if any_fdd_bootable && (!hdd_bootable || !hdd_has_autoexec || fdd_has_boot_kw) {
-                Pc98BootMode::FloppyBootWithGameHdd
-            } else if hdd_bootable {
-                Pc98BootMode::SelfBootHdd
-            } else {
-                Pc98BootMode::DosHddWithGameHdd
-            }
-        } else if !floppies.is_empty() {
-            if any_fdd_bootable {
-                Pc98BootMode::SelfBootFloppy
-            } else {
-                Pc98BootMode::DosHddWithFloppy
-            }
-        } else {
-            Pc98BootMode::CdRom
-        };
-
-        let rel = group_path.strip_prefix(root_dir).unwrap_or(&group_path);
-        let id = rel.to_string_lossy().to_string();
-        let title = if group_path.is_file() {
-            group_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&id)
-                .to_string()
-        } else {
-            group_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&id)
-                .to_string()
-        };
-
-        let category = rel
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_string_lossy().replace('\\', "/"));
-
-        let search_index = super::search::Pc98SearchIndex::build(
-            &title,
-            category.as_deref(),
-            &floppies,
-            &hdds,
-            &cdroms,
-        );
-
-        games.push(Pc98GameEntry {
-            id,
-            title,
-            category,
-            root_path: group_path,
-            boot_mode,
-            floppies,
-            hdds,
-            cdroms,
-            search_index,
-        });
-    }
+    let mut games: Vec<Pc98GameEntry> = folder_map
+        .into_iter()
+        .filter_map(|(group_path, raw)| build_game_entry(root_dir, group_path, raw, cache))
+        .collect();
 
     games.sort_by(|a, b| {
         a.category
             .as_deref()
             .unwrap_or("")
             .cmp(b.category.as_deref().unwrap_or(""))
-            .then_with(|| natural_cmp(&a.title, &b.title))
+            .then_with(|| {
+                natural_cmp(
+                    &NaturalSortKey::new(&a.title),
+                    &NaturalSortKey::new(&b.title),
+                )
+            })
     });
 
     Ok(games)
 }
 
-/// Configures `config`'s `hdd1_path`, `hdd2_path`, `fdd1_path`, `fdd2_path`, and `cdrom_path`
-/// for the given `game` entry according to its detected `Pc98BootMode`.
-pub fn apply_game_to_config(game: &mut Pc98GameEntry, config: &mut Pc98Config) -> Result<()> {
-    let path_str = |p: &Path| -> String { p.to_string_lossy().to_string() };
+fn path_to_string(path: &Path) -> String {
+    path.to_string_lossy().to_string()
+}
 
-    let effective_floppies: Vec<PathBuf> = if game.boot_mode == Pc98BootMode::SelfBootHdd {
-        game.floppies
-            .iter()
-            .filter(|f| {
-                let is_generic_boot = f
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(has_boot_floppy_keyword)
-                    && !floppy_has_autoexec(f);
-                !is_generic_boot
-            })
-            .cloned()
-            .collect()
-    } else {
-        game.floppies.clone()
-    };
+fn is_generic_boot_floppy_without_autoexec(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(has_boot_floppy_keyword)
+        && !floppy_has_autoexec(path)
+}
 
-    let fdd1 = effective_floppies
-        .first()
-        .map(|p| path_str(p))
-        .unwrap_or_default();
-    let fdd2 = effective_floppies
-        .get(1)
-        .map(|p| path_str(p))
-        .unwrap_or_default();
-    let cdrom = game.cdroms.first().map(|p| path_str(p)).unwrap_or_default();
+fn effective_game_floppies(game: &Pc98GameEntry) -> Vec<PathBuf> {
+    if game.boot_mode != Pc98BootMode::SelfBootHdd {
+        return game.floppies.clone();
+    }
+    game.floppies
+        .iter()
+        .filter(|f| !is_generic_boot_floppy_without_autoexec(f))
+        .cloned()
+        .collect()
+}
 
+fn apply_hdd_paths_for_boot_mode(game: &Pc98GameEntry, config: &mut Pc98Config) {
     match game.boot_mode {
         Pc98BootMode::SelfBootHdd | Pc98BootMode::FloppyBootWithGameHdd => {
-            config.hdd1_path = game.hdds.first().map(|p| path_str(p)).unwrap_or_default();
-            config.hdd2_path = game.hdds.get(1).map(|p| path_str(p)).unwrap_or_default();
-            config.fdd1_path = fdd1;
-            config.fdd2_path = fdd2;
-            config.cdrom_path = cdrom;
+            config.hdd1_path = game
+                .hdds
+                .first()
+                .map(|p| path_to_string(p))
+                .unwrap_or_default();
+            config.hdd2_path = game
+                .hdds
+                .get(1)
+                .map(|p| path_to_string(p))
+                .unwrap_or_default();
         }
         Pc98BootMode::DosHddWithGameHdd => {
             config.hdd1_path = config.dos_hdd_path.trim().to_string();
-            config.hdd2_path = game.hdds.first().map(|p| path_str(p)).unwrap_or_default();
-            config.fdd1_path = fdd1;
-            config.fdd2_path = fdd2;
-            config.cdrom_path = cdrom;
+            config.hdd2_path = game
+                .hdds
+                .first()
+                .map(|p| path_to_string(p))
+                .unwrap_or_default();
         }
         Pc98BootMode::SelfBootFloppy => {
             config.hdd1_path.clear();
             config.hdd2_path.clear();
-            config.fdd1_path = fdd1;
-            config.fdd2_path = fdd2;
-            config.cdrom_path = cdrom;
         }
         Pc98BootMode::DosHddWithFloppy | Pc98BootMode::CdRom => {
             config.hdd1_path = config.dos_hdd_path.trim().to_string();
             config.hdd2_path.clear();
-            config.fdd1_path = fdd1;
-            config.fdd2_path = fdd2;
-            config.cdrom_path = cdrom;
         }
     }
+}
 
+/// Configures `config`'s `hdd1_path`, `hdd2_path`, `fdd1_path`, `fdd2_path`, and `cdrom_path`
+/// for the given `game` entry according to its detected `Pc98BootMode`.
+pub fn apply_game_to_config(game: &mut Pc98GameEntry, config: &mut Pc98Config) -> Result<()> {
+    let effective_floppies = effective_game_floppies(game);
+    apply_hdd_paths_for_boot_mode(game, config);
+    config.fdd1_path = effective_floppies
+        .first()
+        .map(|p| path_to_string(p))
+        .unwrap_or_default();
+    config.fdd2_path = effective_floppies
+        .get(1)
+        .map(|p| path_to_string(p))
+        .unwrap_or_default();
+    config.cdrom_path = game
+        .cdroms
+        .first()
+        .map(|p| path_to_string(p))
+        .unwrap_or_default();
     config.selected_game = game.id.clone();
     Ok(())
 }

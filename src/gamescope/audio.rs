@@ -53,31 +53,36 @@ pub fn ensure_gamescope_sink() -> Result<Option<String>> {
     Ok(Some(mod_id))
 }
 
-pub fn start_gamescope_audio(
-    peak_amplitude_shared: Arc<AtomicU64>,
-    audio_latency_ms: Arc<AtomicU64>,
-    buffer_size: u32,
-    sample_rate: u32,
-    sample_format: String,
-    request_repaint: Arc<dyn Fn() + Send + Sync>,
-    replay: Arc<crate::replay::AudioTap>,
-) -> Result<GamescopeAudioHandle> {
+pub struct GamescopeAudioConfig {
+    pub peak_amplitude_shared: Arc<AtomicU64>,
+    pub audio_latency_ms: Arc<AtomicU64>,
+    pub buffer_size: u32,
+    pub sample_rate: u32,
+    pub sample_format: String,
+    pub request_repaint: Arc<dyn Fn() + Send + Sync>,
+    pub replay: Arc<crate::replay::AudioTap>,
+}
+
+pub fn start_gamescope_audio(config: GamescopeAudioConfig) -> Result<GamescopeAudioHandle> {
     let module_id = ensure_gamescope_sink().unwrap_or(None);
 
     let monitor_source = format!("{GAMESCOPE_SINK_NAME}.monitor");
     let alsa_device = format!("pulse:DEVICE={monitor_source}");
 
-    let stream = crate::devices::audio::start_audio_stream(
-        &alsa_device,
-        peak_amplitude_shared,
-        audio_latency_ms,
-        buffer_size,
-        sample_rate,
-        sample_format,
-        request_repaint,
-        replay,
-    )
-    .context("Failed to start audio capture stream for Gamescope monitor")?;
+    let stream =
+        crate::devices::audio::start_audio_stream(crate::devices::audio::AudioStreamParams {
+            source_name: alsa_device,
+            format: crate::devices::audio::AudioCaptureFormat {
+                buffer_size: config.buffer_size,
+                sample_rate: config.sample_rate,
+                sample_format: config.sample_format,
+            },
+            peak_amplitude_shared: config.peak_amplitude_shared,
+            audio_latency_ms: config.audio_latency_ms,
+            request_repaint: config.request_repaint,
+            replay: config.replay,
+        })
+        .context("Failed to start audio capture stream for Gamescope monitor")?;
 
     Ok(GamescopeAudioHandle { stream, module_id })
 }

@@ -1,4 +1,8 @@
-use super::programs::VS_SRC;
+use super::geometry::TexDims;
+use super::programs::{
+    bind_fbo_color_texture, compile_program, configure_tex_2d_sampling, create_fullscreen_quad,
+    ShaderSourcePair, VS_SRC,
+};
 use eframe::glow::{self, HasContext};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8,14 +12,97 @@ pub enum Anime4kVariant {
     Large,
 }
 
+/// Per-frame upscale request for `Anime4kUpscaler::upscale`.
+#[derive(Clone, Copy, Debug)]
+pub struct Anime4kUpscaleRequest {
+    pub input_tex: glow::Texture,
+    pub source: TexDims,
+    pub target: TexDims,
+}
+
+#[derive(Clone, Copy)]
+struct CascadePassTarget {
+    size: TexDims,
+    is_last: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Anime4kPassCtx {
+    pass_idx: usize,
+    input_tex: glow::Texture,
+    target_size: TexDims,
+}
+
+struct SavedGlState {
+    draw_fbo: i32,
+    vao: i32,
+    blend_enabled: bool,
+}
+
+impl SavedGlState {
+    unsafe fn capture(gl: &glow::Context) -> Self {
+        let mut draw_fbo = [0; 1];
+        gl.get_parameter_i32_slice(glow::DRAW_FRAMEBUFFER_BINDING, &mut draw_fbo);
+        let vao = gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING);
+        let blend_enabled = gl.is_enabled(glow::BLEND);
+        gl.disable(glow::BLEND);
+        Self {
+            draw_fbo: draw_fbo[0],
+            vao,
+            blend_enabled,
+        }
+    }
+
+    unsafe fn restore(self, gl: &glow::Context) {
+        let fbo = std::num::NonZero::new(self.draw_fbo as u32)
+            .map(|nz| glow::Framebuffer::from(glow::NativeFramebuffer(nz)));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
+
+        let vao = std::num::NonZero::new(self.vao as u32)
+            .map(|nz| glow::VertexArray::from(glow::NativeVertexArray(nz)));
+        gl.bind_vertex_array(vao);
+
+        if self.blend_enabled {
+            gl.enable(glow::BLEND);
+        }
+    }
+}
+
+unsafe fn alloc_cascade_pass_target(
+    gl: &glow::Context,
+    tex: glow::Texture,
+    fbo: glow::Framebuffer,
+    target: CascadePassTarget,
+) {
+    let (internal_fmt, pixel_ty) = if target.is_last {
+        (glow::RGBA8 as i32, glow::UNSIGNED_BYTE)
+    } else {
+        (glow::RGBA16F as i32, glow::HALF_FLOAT)
+    };
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        internal_fmt,
+        target.size.width as i32,
+        target.size.height as i32,
+        0,
+        glow::RGBA,
+        pixel_ty,
+        None,
+    );
+    configure_tex_2d_sampling(gl, glow::LINEAR);
+    bind_fbo_color_texture(gl, fbo, tex);
+}
+
 struct CascadeData {
     fbos: Vec<glow::Framebuffer>,
     texs: Vec<glow::Texture>,
-    input_size: (u32, u32),
+    input_size: TexDims,
 }
 
 impl CascadeData {
-    unsafe fn new(gl: &glow::Context, width: u32, height: u32, num_passes: usize) -> Self {
+    unsafe fn new(gl: &glow::Context, input_size: TexDims, num_passes: usize) -> Self {
         let texs: Vec<glow::Texture> = (0..num_passes)
             .map(|_| gl.create_texture().unwrap())
             .collect();
@@ -26,88 +113,27 @@ impl CascadeData {
         let mut data = Self {
             fbos,
             texs,
-            input_size: (0, 0),
+            input_size: TexDims::default(),
         };
-        data.setup_textures(gl, width, height, num_passes);
+        data.setup_textures(gl, input_size);
         data
     }
 
-    unsafe fn setup_textures(
-        &mut self,
-        gl: &glow::Context,
-        width: u32,
-        height: u32,
-        num_passes: usize,
-    ) {
-        let out_w = width * 2;
-        let out_h = height * 2;
-
-        for i in 0..num_passes {
-            let is_last = i == num_passes - 1;
-            let (target_w, target_h) = if is_last {
-                (out_w, out_h)
-            } else {
-                (width, height)
+    unsafe fn setup_textures(&mut self, gl: &glow::Context, input_size: TexDims) {
+        let out_size = TexDims {
+            width: input_size.width * 2,
+            height: input_size.height * 2,
+        };
+        let last_idx = self.texs.len().saturating_sub(1);
+        for (i, (&tex, &fbo)) in self.texs.iter().zip(self.fbos.iter()).enumerate() {
+            let is_last = i == last_idx;
+            let target = CascadePassTarget {
+                size: if is_last { out_size } else { input_size },
+                is_last,
             };
-
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.texs[i]));
-            if is_last {
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA8 as i32,
-                    target_w as i32,
-                    target_h as i32,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    None,
-                );
-            } else {
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA16F as i32,
-                    target_w as i32,
-                    target_h as i32,
-                    0,
-                    glow::RGBA,
-                    glow::HALF_FLOAT,
-                    None,
-                );
-            }
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[i]));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(self.texs[i]),
-                0,
-            );
+            alloc_cascade_pass_target(gl, tex, fbo, target);
         }
-
-        self.input_size = (width, height);
+        self.input_size = input_size;
     }
 
     unsafe fn destroy(&self, gl: &glow::Context) {
@@ -126,6 +152,133 @@ struct PassUniforms {
     save_bindings: Vec<(u32, usize)>,
 }
 
+const SMALL_SOURCES: &[&str] = &[
+    include_str!("../shaders/fs_anime4k_small_in.glsl"),
+    include_str!("../shaders/fs_anime4k_small_conv2.glsl"),
+    include_str!("../shaders/fs_anime4k_small_conv3.glsl"),
+    include_str!("../shaders/fs_anime4k_small_conv4.glsl"),
+    include_str!("../shaders/fs_anime4k_small_out.glsl"),
+];
+
+const MEDIUM_SOURCES: &[&str] = &[
+    include_str!("../shaders/fs_anime4k_medium_in.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_conv2.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_conv3.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_conv4.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_conv5.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_conv6.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_conv7.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_conv8.glsl"),
+    include_str!("../shaders/fs_anime4k_medium_out.glsl"),
+];
+
+const LARGE_SOURCES: &[&str] = &[
+    include_str!("../shaders/fs_anime4k_large_in.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv2.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv3.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv4.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv5.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv6.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv7.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv8.glsl"),
+    include_str!("../shaders/fs_anime4k_large_conv9.glsl"),
+    include_str!("../shaders/fs_anime4k_large_out.glsl"),
+];
+
+const SMALL_SAVES: &[&str] = &[
+    "conv2d_tf",
+    "conv2d_1_tf",
+    "conv2d_2_tf",
+    "conv2d_last_tf",
+    "MAIN",
+];
+
+const MEDIUM_SAVES: &[&str] = &[
+    "conv2d_tf",
+    "conv2d_1_tf",
+    "conv2d_2_tf",
+    "conv2d_3_tf",
+    "conv2d_4_tf",
+    "conv2d_5_tf",
+    "conv2d_6_tf",
+    "conv2d_last_tf",
+    "MAIN",
+];
+
+const LARGE_SAVES: &[&str] = &[
+    "conv2d_tf",
+    "conv2d_tf1",
+    "conv2d_1_tf",
+    "conv2d_1_tf1",
+    "conv2d_2_tf",
+    "conv2d_2_tf1",
+    "conv2d_last_tf",
+    "conv2d_last_tf1",
+    "conv2d_last_tf2",
+    "MAIN",
+];
+
+fn variant_shaders(variant: Anime4kVariant) -> (&'static [&'static str], &'static [&'static str]) {
+    match variant {
+        Anime4kVariant::Small => (SMALL_SOURCES, SMALL_SAVES),
+        Anime4kVariant::Medium => (MEDIUM_SOURCES, MEDIUM_SAVES),
+        Anime4kVariant::Large => (LARGE_SOURCES, LARGE_SAVES),
+    }
+}
+
+unsafe fn bind_prior_save_uniforms(
+    gl: &glow::Context,
+    prog: glow::Program,
+    prior_saves: &[&str],
+) -> Vec<(u32, usize)> {
+    let mut bind_unit = 2u32;
+    prior_saves
+        .iter()
+        .enumerate()
+        .filter_map(|(pass_idx, name)| {
+            let loc = gl.get_uniform_location(prog, name)?;
+            gl.uniform_1_i32(Some(&loc), bind_unit as i32);
+            let binding = (bind_unit, pass_idx);
+            bind_unit += 1;
+            Some(binding)
+        })
+        .collect()
+}
+
+unsafe fn compile_anime4k_pass(
+    gl: &glow::Context,
+    fragment: &'static str,
+    prior_saves: &[&str],
+) -> (glow::Program, PassUniforms) {
+    let prog = compile_program(
+        gl,
+        ShaderSourcePair {
+            vertex: VS_SRC,
+            fragment,
+        },
+    );
+    let input_tex = gl.get_uniform_location(prog, "input_tex");
+    let main_tex = gl.get_uniform_location(prog, "MAIN");
+
+    gl.use_program(Some(prog));
+    if let Some(ref loc) = input_tex {
+        gl.uniform_1_i32(Some(loc), 1);
+    }
+    if let Some(ref loc) = main_tex {
+        gl.uniform_1_i32(Some(loc), 1);
+    }
+
+    let save_bindings = bind_prior_save_uniforms(gl, prog, prior_saves);
+    (
+        prog,
+        PassUniforms {
+            input_tex,
+            main_tex,
+            save_bindings,
+        },
+    )
+}
+
 struct Anime4kGpu {
     programs: Vec<glow::Program>,
     pass_uniforms: Vec<PassUniforms>,
@@ -137,135 +290,15 @@ struct Anime4kGpu {
 
 impl Anime4kGpu {
     unsafe fn new(gl: &glow::Context, variant: Anime4kVariant) -> Self {
-        let sources: &[&str] = match variant {
-            Anime4kVariant::Small => &[
-                include_str!("../shaders/fs_anime4k_small_in.glsl"),
-                include_str!("../shaders/fs_anime4k_small_conv2.glsl"),
-                include_str!("../shaders/fs_anime4k_small_conv3.glsl"),
-                include_str!("../shaders/fs_anime4k_small_conv4.glsl"),
-                include_str!("../shaders/fs_anime4k_small_out.glsl"),
-            ],
-            Anime4kVariant::Medium => &[
-                include_str!("../shaders/fs_anime4k_medium_in.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_conv2.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_conv3.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_conv4.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_conv5.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_conv6.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_conv7.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_conv8.glsl"),
-                include_str!("../shaders/fs_anime4k_medium_out.glsl"),
-            ],
-            Anime4kVariant::Large => &[
-                include_str!("../shaders/fs_anime4k_large_in.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv2.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv3.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv4.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv5.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv6.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv7.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv8.glsl"),
-                include_str!("../shaders/fs_anime4k_large_conv9.glsl"),
-                include_str!("../shaders/fs_anime4k_large_out.glsl"),
-            ],
-        };
-
-        let save_names: &[&str] = match variant {
-            Anime4kVariant::Small => &[
-                "conv2d_tf",
-                "conv2d_1_tf",
-                "conv2d_2_tf",
-                "conv2d_last_tf",
-                "MAIN",
-            ],
-            Anime4kVariant::Medium => &[
-                "conv2d_tf",
-                "conv2d_1_tf",
-                "conv2d_2_tf",
-                "conv2d_3_tf",
-                "conv2d_4_tf",
-                "conv2d_5_tf",
-                "conv2d_6_tf",
-                "conv2d_last_tf",
-                "MAIN",
-            ],
-            Anime4kVariant::Large => &[
-                "conv2d_tf",
-                "conv2d_tf1",
-                "conv2d_1_tf",
-                "conv2d_1_tf1",
-                "conv2d_2_tf",
-                "conv2d_2_tf1",
-                "conv2d_last_tf",
-                "conv2d_last_tf1",
-                "conv2d_last_tf2",
-                "MAIN",
-            ],
-        };
-
-        let mut programs = Vec::with_capacity(sources.len());
-        let mut pass_uniforms = Vec::with_capacity(sources.len());
-
-        for (i, &src) in sources.iter().enumerate() {
-            let prog = super::programs::compile_program(gl, VS_SRC, src);
-            let input_tex = gl.get_uniform_location(prog, "input_tex");
-            let main_tex = gl.get_uniform_location(prog, "MAIN");
-
-            gl.use_program(Some(prog));
-            if let Some(ref l) = input_tex {
-                gl.uniform_1_i32(Some(l), 1);
-            }
-            if let Some(ref l) = main_tex {
-                gl.uniform_1_i32(Some(l), 1);
-            }
-
-            let mut bind_unit = 2u32;
-            let mut save_bindings = Vec::new();
-            for (pass_idx, name) in save_names.iter().enumerate().take(i) {
-                if let Some(loc) = gl.get_uniform_location(prog, name) {
-                    gl.uniform_1_i32(Some(&loc), bind_unit as i32);
-                    save_bindings.push((bind_unit, pass_idx));
-                    bind_unit += 1;
-                }
-            }
-
-            programs.push(prog);
-            pass_uniforms.push(PassUniforms {
-                input_tex,
-                main_tex,
-                save_bindings,
-            });
-        }
+        let (sources, save_names) = variant_shaders(variant);
+        let (programs, pass_uniforms): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .enumerate()
+            .map(|(i, &src)| compile_anime4k_pass(gl, src, &save_names[..i]))
+            .unzip();
         gl.use_program(None);
 
-        let vao = gl.create_vertex_array().unwrap();
-        let vbo = gl.create_buffer().unwrap();
-
-        gl.bind_vertex_array(Some(vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-
-        let sq: [f32; 16] = [
-            -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        ];
-
-        let sq_u8: &[u8] = bytemuck::cast_slice(&sq);
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, sq_u8, glow::STATIC_DRAW);
-
-        let stride = 4 * std::mem::size_of::<f32>() as i32;
-        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(
-            1,
-            2,
-            glow::FLOAT,
-            false,
-            stride,
-            2 * std::mem::size_of::<f32>() as i32,
-        );
-        gl.enable_vertex_attrib_array(1);
-        gl.bind_buffer(glow::ARRAY_BUFFER, None);
-        gl.bind_vertex_array(None);
-
+        let (vao, vbo) = create_fullscreen_quad(gl);
         Self {
             passes: programs.len(),
             programs,
@@ -274,6 +307,67 @@ impl Anime4kGpu {
             vao,
             vbo,
         }
+    }
+
+    unsafe fn ensure_cascade(&mut self, gl: &glow::Context, idx: usize, input_size: TexDims) {
+        if idx >= self.cascades.len() {
+            self.cascades
+                .push(CascadeData::new(gl, input_size, self.passes));
+        } else if self.cascades[idx].input_size != input_size {
+            self.cascades[idx].setup_textures(gl, input_size);
+        }
+    }
+
+    unsafe fn run_pass(&self, gl: &glow::Context, cascade: &CascadeData, ctx: Anime4kPassCtx) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(cascade.fbos[ctx.pass_idx]));
+        gl.viewport(
+            0,
+            0,
+            ctx.target_size.width as i32,
+            ctx.target_size.height as i32,
+        );
+        gl.use_program(Some(self.programs[ctx.pass_idx]));
+
+        let uniforms = &self.pass_uniforms[ctx.pass_idx];
+        if uniforms.input_tex.is_some() || uniforms.main_tex.is_some() {
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(ctx.input_tex));
+        }
+
+        for &(bind_unit, save_idx) in &uniforms.save_bindings {
+            gl.active_texture(glow::TEXTURE0 + bind_unit);
+            gl.bind_texture(glow::TEXTURE_2D, Some(cascade.texs[save_idx]));
+        }
+
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
+
+    unsafe fn run_cascade(
+        &self,
+        gl: &glow::Context,
+        cascade_idx: usize,
+        input_tex: glow::Texture,
+        input_size: TexDims,
+    ) -> glow::Texture {
+        let cascade = &self.cascades[cascade_idx];
+        let out_size = TexDims {
+            width: input_size.width * 2,
+            height: input_size.height * 2,
+        };
+        for pass_idx in 0..self.passes {
+            let target_size = if pass_idx == self.passes - 1 {
+                out_size
+            } else {
+                input_size
+            };
+            let ctx = Anime4kPassCtx {
+                pass_idx,
+                input_tex,
+                target_size,
+            };
+            self.run_pass(gl, cascade, ctx);
+        }
+        cascade.texs[self.passes - 1]
     }
 
     unsafe fn destroy(&self, gl: &glow::Context) {
@@ -293,117 +387,46 @@ pub struct Anime4kUpscaler {
     gpu: Option<Anime4kGpu>,
 }
 
+fn needs_another_cascade(current: TexDims, target: TexDims) -> bool {
+    current.width * 6 < target.width * 5 && current.height * 6 < target.height * 5
+}
+
 impl Anime4kUpscaler {
     pub fn new(_gl: &glow::Context, variant: Anime4kVariant) -> Self {
         Self { variant, gpu: None }
     }
 
-    pub fn get_upscaled_size(
-        &self,
-        width: u32,
-        height: u32,
-        target_width: u32,
-        target_height: u32,
-    ) -> (u32, u32) {
-        super::geometry::anime4k_size((width, height), (target_width, target_height))
+    pub fn get_upscaled_size(&self, source: TexDims, target: TexDims) -> (u32, u32) {
+        super::geometry::anime4k_size(source.as_tuple(), target.as_tuple())
     }
 
     pub fn upscale(
         &mut self,
         gl: &glow::Context,
-        mut input_tex: glow::Texture,
-        width: u32,
-        height: u32,
-        target_width: u32,
-        target_height: u32,
+        req: Anime4kUpscaleRequest,
     ) -> (glow::Texture, u32, u32) {
-        let mut current_w = width;
-        let mut current_h = height;
+        let mut input_tex = req.input_tex;
+        let mut current = req.source;
 
         unsafe {
             let variant = self.variant;
             let gpu = self.gpu.get_or_insert_with(|| Anime4kGpu::new(gl, variant));
-
-            // Save state
-            let mut current_fbo = [0; 1];
-            gl.get_parameter_i32_slice(glow::DRAW_FRAMEBUFFER_BINDING, &mut current_fbo);
-
-            let old_vao = gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING);
-            let blend_enabled = gl.is_enabled(glow::BLEND);
-            gl.disable(glow::BLEND);
+            let saved = SavedGlState::capture(gl);
 
             gl.bind_vertex_array(Some(gpu.vao));
-
-            // Configure initial source texture sampling state once outside the pass loop
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(input_tex));
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
+            configure_tex_2d_sampling(gl, glow::LINEAR);
 
-            let mut pass_idx_loop = 0;
-
-            // Ensure same hysteresis check is applied during cascades
-            while current_w * 6 < target_width * 5 && current_h * 6 < target_height * 5 {
-                if pass_idx_loop >= gpu.cascades.len() {
-                    gpu.cascades
-                        .push(CascadeData::new(gl, current_w, current_h, gpu.passes));
-                } else if gpu.cascades[pass_idx_loop].input_size != (current_w, current_h) {
-                    gpu.cascades[pass_idx_loop]
-                        .setup_textures(gl, current_w, current_h, gpu.passes);
-                }
-
-                let cascade = &gpu.cascades[pass_idx_loop];
-                let out_w = current_w * 2;
-                let out_h = current_h * 2;
-
-                for i in 0..gpu.passes {
-                    let is_last = i == gpu.passes - 1;
-                    let (target_w, target_h) = if is_last {
-                        (out_w, out_h)
-                    } else {
-                        (current_w, current_h)
-                    };
-
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(cascade.fbos[i]));
-                    gl.viewport(0, 0, target_w as i32, target_h as i32);
-                    gl.use_program(Some(gpu.programs[i]));
-
-                    let uniforms = &gpu.pass_uniforms[i];
-                    if uniforms.input_tex.is_some() || uniforms.main_tex.is_some() {
-                        gl.active_texture(glow::TEXTURE1);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(input_tex));
-                    }
-
-                    for &(bind_unit, pass_idx) in &uniforms.save_bindings {
-                        gl.active_texture(glow::TEXTURE0 + bind_unit);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(cascade.texs[pass_idx]));
-                    }
-
-                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                }
-
-                input_tex = cascade.texs[gpu.passes - 1];
-                current_w = out_w;
-                current_h = out_h;
-                pass_idx_loop += 1;
+            let mut cascade_idx = 0;
+            while needs_another_cascade(current, req.target) {
+                gpu.ensure_cascade(gl, cascade_idx, current);
+                input_tex = gpu.run_cascade(gl, cascade_idx, input_tex, current);
+                current = TexDims {
+                    width: current.width * 2,
+                    height: current.height * 2,
+                };
+                cascade_idx += 1;
             }
 
             for unit in (0..=8).rev() {
@@ -411,32 +434,9 @@ impl Anime4kUpscaler {
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
             gl.use_program(None);
+            saved.restore(gl);
 
-            // Restore FBO state
-            if current_fbo[0] == 0 {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            } else {
-                gl.bind_framebuffer(
-                    glow::FRAMEBUFFER,
-                    Some(glow::Framebuffer::from(glow::NativeFramebuffer(
-                        std::num::NonZero::new(current_fbo[0] as u32).unwrap(),
-                    ))),
-                );
-            }
-
-            if old_vao == 0 {
-                gl.bind_vertex_array(None);
-            } else {
-                gl.bind_vertex_array(Some(glow::VertexArray::from(glow::NativeVertexArray(
-                    std::num::NonZero::new(old_vao as u32).unwrap(),
-                ))));
-            }
-
-            if blend_enabled {
-                gl.enable(glow::BLEND);
-            }
-
-            (input_tex, current_w, current_h)
+            (input_tex, current.width, current.height)
         }
     }
 

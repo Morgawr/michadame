@@ -54,7 +54,23 @@ impl TermFrequency {
     pub fn is_kana_freq(&self) -> bool {
         self.display_value
             .as_deref()
-            .map_or(false, |dv| dv.contains('㋕'))
+            .is_some_and(|dv| dv.contains('㋕'))
+    }
+}
+
+/// A dictionary headword paired with its kana reading, preventing accidental argument swaps.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TermKey {
+    pub term: String,
+    pub reading: String,
+}
+
+impl TermKey {
+    pub fn new(term: impl Into<String>, reading: impl Into<String>) -> Self {
+        Self {
+            term: term.into(),
+            reading: reading.into(),
+        }
     }
 }
 
@@ -116,6 +132,13 @@ pub struct TermEntry {
     pub custom_name_id: Option<i64>,
     /// Source tag if this entry is from the custom name dictionary.
     pub custom_tag: Option<String>,
+}
+
+impl TermEntry {
+    /// Returns the `(term, reading)` lookup key for this entry.
+    pub fn key(&self) -> TermKey {
+        TermKey::new(&self.term, &self.reading)
+    }
 }
 
 /// A candidate produced by the Japanese deinflector.
@@ -181,10 +204,8 @@ impl DictPopupState {
 
     /// Returns the 0-based depth of the topmost (deepest) popup layer whose `popup_rect` contains `pos`.
     pub fn topmost_layer_at(&self, pos: egui::Pos2) -> Option<usize> {
-        if let Some(child) = &self.child {
-            if let Some(d) = child.topmost_layer_at(pos) {
-                return Some(d + 1);
-            }
+        if let Some(d) = self.child.as_deref().and_then(|c| c.topmost_layer_at(pos)) {
+            return Some(d + 1);
         }
         self.popup_rect.filter(|r| r.contains(pos)).map(|_| 0)
     }
@@ -203,10 +224,12 @@ impl DictPopupState {
     /// Returns `true` if this popup itself is now empty.
     pub fn remove_custom_name(&mut self, id: i64) -> bool {
         self.entries.retain(|e| e.custom_name_id != Some(id));
-        if let Some(child) = &mut self.child {
-            if child.remove_custom_name(id) {
-                self.child = None;
-            }
+        if self
+            .child
+            .as_deref_mut()
+            .is_some_and(|c| c.remove_custom_name(id))
+        {
+            self.child = None;
         }
         self.entries.is_empty()
     }
@@ -225,10 +248,12 @@ impl DictPopupState {
                 const { std::cell::RefCell::new(None) };
         }
         SENTENCE_CACHE.with(|cache| {
-            if let Some(hit) = cache.borrow().as_ref() {
-                if hit.char_range == self.char_range && hit.source_text == self.source_text {
-                    return (hit.sentence.clone(), hit.word_range);
-                }
+            if let Some(hit) = cache
+                .borrow()
+                .as_ref()
+                .filter(|h| h.char_range == self.char_range && h.source_text == self.source_text)
+            {
+                return (hit.sentence.clone(), hit.word_range);
             }
             let (sentence_str, word_range) =
                 crate::bank::sentence::extract_sentence(&self.source_text, self.char_range);
@@ -248,13 +273,6 @@ impl DictPopupState {
     pub fn with_cached_sentence<R>(&self, f: impl FnOnce(&str, (usize, usize)) -> R) -> R {
         let (sentence, word_range) = self.cached_sentence_rc();
         f(&sentence, word_range)
-    }
-
-    /// Convenience helper returning `(sentence, word_range)` as an owned `(String, (usize, usize))`.
-    #[allow(dead_code)]
-    pub fn cached_sentence(&self) -> (String, (usize, usize)) {
-        let (sentence, word_range) = self.cached_sentence_rc();
-        (sentence.to_string(), word_range)
     }
 }
 

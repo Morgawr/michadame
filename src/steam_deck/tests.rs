@@ -837,10 +837,12 @@ fn deck_preset_import_preserves_existing_presets_and_ignores_hdmi_hardware() {
         .profiles
         .insert("My preset".into(), config::Profile::default());
     let mut configuration = config::MichadameConfig::default();
-    let mut profile = config::Profile::default();
-    profile.video_format_fourcc = Some("MJPG".into());
-    profile.video_resolution = Some((3840, 2160));
-    profile.scaler_filter = Some(3);
+    let profile = config::Profile {
+        video_format_fourcc: Some("MJPG".into()),
+        video_resolution: Some((3840, 2160)),
+        scaler_filter: Some(3),
+        ..Default::default()
+    };
     configuration.profiles.insert("My preset".into(), profile);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("desktop-config.toml");
@@ -863,15 +865,16 @@ fn controller_buttons_triggers_and_both_sticks_reach_libretro() {
         analog_axes: axes,
         ..Default::default()
     };
-    assert_eq!(input.controller_value(1, 0, 256) as u16, u16::MAX);
+    let query = |device, index, id| crate::pc98::ControllerQuery { device, index, id };
+    assert_eq!(input.controller_value(query(1, 0, 256)) as u16, u16::MAX);
     for id in 0..16 {
-        assert_eq!(input.controller_value(1, 0, id), 1);
+        assert_eq!(input.controller_value(query(1, 0, id)), 1);
     }
-    assert_eq!(input.controller_value(5, 0, 0), -32768);
-    assert_eq!(input.controller_value(5, 1, 1), -23456);
+    assert_eq!(input.controller_value(query(5, 0, 0)), -32768);
+    assert_eq!(input.controller_value(query(5, 1, 1)), -23456);
     input.release_all();
-    assert_eq!(input.controller_value(1, 0, 256), 0);
-    assert_eq!(input.controller_value(5, 1, 1), 0);
+    assert_eq!(input.controller_value(query(1, 0, 256)), 0);
+    assert_eq!(input.controller_value(query(5, 1, 1)), 0);
 }
 
 #[test]
@@ -937,17 +940,41 @@ fn mapped_video_rows_are_converted_without_padding_or_channel_swaps() {
     let bytes = [
         10, 20, 30, 0, 40, 50, 60, 0, 99, 99, 99, 99, 70, 80, 90, 0, 100, 110, 120, 0,
     ];
+    let bgr_layout = capture::PixelLayout {
+        width: 2,
+        height: 2,
+        stride: 12,
+        order: capture::PixelOrder::Bgrx,
+    };
+    let rgb_layout = capture::PixelLayout {
+        order: capture::PixelOrder::Rgbx,
+        ..bgr_layout
+    };
     assert_eq!(
-        capture::rgba_pixels(&bytes, 2, 2, 12, true).unwrap(),
+        capture::rgba_pixels(&bytes, bgr_layout).unwrap(),
         [30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 255]
     );
     assert_eq!(
-        capture::rgba_pixels(&bytes, 2, 2, 12, false).unwrap()[..4],
+        capture::rgba_pixels(&bytes, rgb_layout).unwrap()[..4],
         [10, 20, 30, 255]
     );
-    assert!(capture::rgba_pixels(&bytes[..19], 2, 2, 12, true).is_none());
-    assert!(capture::rgba_pixels(&bytes, 2, 2, 4, true).is_none());
-    assert!(capture::rgba_pixels(&bytes, 0, 2, 12, true).is_none());
+    assert!(capture::rgba_pixels(&bytes[..19], bgr_layout).is_none());
+    assert!(capture::rgba_pixels(
+        &bytes,
+        capture::PixelLayout {
+            stride: 4,
+            ..bgr_layout
+        }
+    )
+    .is_none());
+    assert!(capture::rgba_pixels(
+        &bytes,
+        capture::PixelLayout {
+            width: 0,
+            ..bgr_layout
+        }
+    )
+    .is_none());
 }
 
 #[test]

@@ -39,6 +39,35 @@ pub struct HardwareState {
     pub video_hwdec: bool,
 }
 
+impl Default for HardwareState {
+    fn default() -> Self {
+        Self {
+            video_queue_drops: Arc::new(AtomicU64::new(0)),
+            audio_peak_amplitude: Arc::new(AtomicU64::new(0)),
+            audio_latency_ms: Arc::new(AtomicU64::new(0)),
+            audio_buffer_size: 1024,
+            audio_sample_rate: 48000,
+            audio_sample_format: "S16LE".to_string(),
+            master_volume: 1.0,
+            live_audio_peak: 0.0,
+            live_audio_db_peak: 0.0,
+            live_mic_peak: 0.0,
+            video_devices: Vec::new(),
+            usb_devices: Vec::new(),
+            selected_usb_device: None,
+            selected_video_device: String::new(),
+            audio_sources: Vec::new(),
+            selected_audio_source_name: None,
+            active_audio_stream: None,
+            supported_formats: Vec::new(),
+            selected_format_index: 0,
+            selected_resolution: (0, 0),
+            selected_framerate: 0,
+            video_hwdec: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
@@ -72,11 +101,36 @@ pub struct UiState {
     pub any_pointer_down: bool,
     pub is_window_focused: bool,
     pub last_cursor_grab: Option<egui::CursorGrab>,
-    pub last_cursor_visible: Option<bool>,
     /// Guards async native file dialogs (`rfd::FileDialog`) so only one opens at a time.
     pub file_dialog_in_flight: Arc<AtomicBool>,
     /// Resolution-aware UI scale (desktop only).
     pub scale: crate::ui::scaling::UiScaleState,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            debug_open: false,
+            is_fullscreen: false,
+            reset_usb_on_startup: false,
+            show_first_run_dialog: false,
+            show_quit_dialog: false,
+            show_stop_stream_dialog: false,
+            video_window_open: false,
+            control_window_open: true,
+            studio_window_open: false,
+            dismissed_config_error: false,
+            active_settings_tab: SettingsTab::default(),
+            config_save_pending: false,
+            config_save_deadline: None,
+            in_egui_frame: false,
+            any_pointer_down: false,
+            is_window_focused: true,
+            last_cursor_grab: None,
+            file_dialog_in_flight: Arc::new(AtomicBool::new(false)),
+            scale: Default::default(),
+        }
+    }
 }
 
 impl UiState {
@@ -92,17 +146,8 @@ impl UiState {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_cursor_visible(&mut self, ctx: &egui::Context, visible: bool) {
-        if self.last_cursor_visible != Some(visible) {
-            self.last_cursor_visible = Some(visible);
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(visible));
-        }
-    }
-
     pub fn reset_cursor_state_cache(&mut self) {
         self.last_cursor_grab = None;
-        self.last_cursor_visible = None;
     }
 }
 
@@ -117,6 +162,32 @@ pub struct CrtSettings {
     pub bloom_amount: f32,
     pub shape: f32,
     pub hard_pix: f32,
+}
+
+impl Default for CrtSettings {
+    fn default() -> Self {
+        Self {
+            hard_scan: -8.0,
+            warp_x: 0.031,
+            warp_y: 0.041,
+            shadow_mask: 3.0,
+            brightboost: 1.0,
+            hard_bloom_pix: -1.5,
+            hard_bloom_scan: -2.0,
+            bloom_amount: 0.15,
+            shape: 2.0,
+            hard_pix: -3.0,
+        }
+    }
+}
+
+fn clamp_finite(value: f32, range: std::ops::RangeInclusive<f32>, fallback: f32) -> f32 {
+    let (min, max) = (*range.start(), *range.end());
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
 }
 
 pub const HALO_PRESET_SONY_WEGA: &str = "Sony Trinitron WEGA";
@@ -594,11 +665,10 @@ impl HaloSettings {
     }
 
     pub fn builtin_presets() -> BTreeMap<String, Self> {
-        let mut map = BTreeMap::new();
-        for (name, preset) in Self::builtin_preset_list() {
-            map.insert(name.to_string(), preset);
-        }
-        map
+        Self::builtin_preset_list()
+            .into_iter()
+            .map(|(name, preset)| (name.to_string(), preset))
+            .collect()
     }
 
     pub fn builtin_preset(name: &str) -> Option<Self> {
@@ -614,35 +684,28 @@ impl HaloSettings {
 
     pub fn sanitized(&self) -> Self {
         let def = Self::default();
-        let clean = |v: f32, fallback: f32, min: f32, max: f32| -> f32 {
-            if v.is_finite() {
-                v.clamp(min, max)
-            } else {
-                fallback.clamp(min, max)
-            }
-        };
         Self {
-            brightboost: clean(self.brightboost, def.brightboost, 0.5, 3.0),
-            brightboost1: clean(self.brightboost1, def.brightboost1, 0.5, 3.0),
-            beam_min: clean(self.beam_min, def.beam_min, 0.5, 3.0),
-            beam_max: clean(self.beam_max, def.beam_max, 0.2, 2.0),
-            beam_size: clean(self.beam_size, def.beam_size, 0.0, 2.0),
-            h_sharp: clean(self.h_sharp, def.h_sharp, 1.0, 10.0),
-            vibrance: clean(self.vibrance, def.vibrance, 0.0, 3.0),
-            glow: clean(self.glow, def.glow, 0.0, 1.0),
-            bloom: clean(self.bloom, def.bloom, 0.0, 1.0),
-            halation: clean(self.halation, def.halation, 0.0, 0.5),
-            shadow_mask: clean(self.shadow_mask, def.shadow_mask, 0.0, 6.0),
-            masksize: clean(self.masksize, def.masksize, 1.0, 4.0),
-            maskstr: clean(self.maskstr, def.maskstr, 0.0, 1.0),
-            mcut: clean(self.mcut, def.mcut, 0.0, 1.0),
-            slotmask: clean(self.slotmask, def.slotmask, 0.0, 1.0),
-            slotmask1: clean(self.slotmask1, def.slotmask1, 0.0, 1.0),
-            double_slot: clean(self.double_slot, def.double_slot, 1.0, 4.0),
-            smoothmask: clean(self.smoothmask, def.smoothmask, 0.0, 2.0),
-            halo_zoom: clean(self.halo_zoom, def.halo_zoom, 50.0, 100.0),
-            halo_intensity: clean(self.halo_intensity, def.halo_intensity, 0.0, 2.0),
-            corner_size: clean(self.corner_size, def.corner_size, 0.0, 0.1),
+            brightboost: clamp_finite(self.brightboost, 0.5..=3.0, def.brightboost),
+            brightboost1: clamp_finite(self.brightboost1, 0.5..=3.0, def.brightboost1),
+            beam_min: clamp_finite(self.beam_min, 0.5..=3.0, def.beam_min),
+            beam_max: clamp_finite(self.beam_max, 0.2..=2.0, def.beam_max),
+            beam_size: clamp_finite(self.beam_size, 0.0..=2.0, def.beam_size),
+            h_sharp: clamp_finite(self.h_sharp, 1.0..=10.0, def.h_sharp),
+            vibrance: clamp_finite(self.vibrance, 0.0..=3.0, def.vibrance),
+            glow: clamp_finite(self.glow, 0.0..=1.0, def.glow),
+            bloom: clamp_finite(self.bloom, 0.0..=1.0, def.bloom),
+            halation: clamp_finite(self.halation, 0.0..=0.5, def.halation),
+            shadow_mask: clamp_finite(self.shadow_mask, 0.0..=6.0, def.shadow_mask),
+            masksize: clamp_finite(self.masksize, 1.0..=4.0, def.masksize),
+            maskstr: clamp_finite(self.maskstr, 0.0..=1.0, def.maskstr),
+            mcut: clamp_finite(self.mcut, 0.0..=1.0, def.mcut),
+            slotmask: clamp_finite(self.slotmask, 0.0..=1.0, def.slotmask),
+            slotmask1: clamp_finite(self.slotmask1, 0.0..=1.0, def.slotmask1),
+            double_slot: clamp_finite(self.double_slot, 1.0..=4.0, def.double_slot),
+            smoothmask: clamp_finite(self.smoothmask, 0.0..=2.0, def.smoothmask),
+            halo_zoom: clamp_finite(self.halo_zoom, 50.0..=100.0, def.halo_zoom),
+            halo_intensity: clamp_finite(self.halo_intensity, 0.0..=2.0, def.halo_intensity),
+            corner_size: clamp_finite(self.corner_size, 0.0..=0.1, def.corner_size),
             curvature: self.curvature,
         }
     }
@@ -1028,11 +1091,10 @@ impl BeamMaskPreset {
     }
 
     pub fn builtin_presets() -> BTreeMap<String, Self> {
-        let mut map = BTreeMap::new();
-        for (name, preset) in Self::builtin_preset_list() {
-            map.insert(name.to_string(), preset);
-        }
-        map
+        Self::builtin_preset_list()
+            .into_iter()
+            .map(|(name, preset)| (name.to_string(), preset))
+            .collect()
     }
 
     pub fn builtin_preset(name: &str) -> Option<Self> {
@@ -1048,32 +1110,29 @@ impl BeamMaskPreset {
 
     pub fn sanitized(&self) -> Self {
         let def = Self::default();
-        let clean = |v: f32, fallback: f32, min: f32, max: f32| -> f32 {
-            if v.is_finite() {
-                v.clamp(min, max)
-            } else {
-                fallback.clamp(min, max)
-            }
-        };
         Self {
             curvature: self.curvature,
-            warp_x: clean(self.warp_x, def.warp_x, 0.0, 0.25),
-            warp_y: clean(self.warp_y, def.warp_y, 0.0, 0.25),
-            corner_size: clean(self.corner_size, def.corner_size, 0.0, 0.10),
-            screen_scale: clean(self.screen_scale, def.screen_scale, 50.0, 100.0),
-            scanline_strength: clean(self.scanline_strength, def.scanline_strength, 0.0, 1.0),
-            beam_min: clean(self.beam_min, def.beam_min, 0.3, 3.0),
-            beam_max: clean(self.beam_max, def.beam_max, 0.2, 3.0),
-            h_sharp: clean(self.h_sharp, def.h_sharp, 1.0, 10.0),
-            brightboost: clean(self.brightboost, def.brightboost, 0.5, 2.5),
-            shadow_mask: clean(self.shadow_mask, def.shadow_mask, 0.0, 6.0).round(),
-            mask_strength: clean(self.mask_strength, def.mask_strength, 0.0, 1.0),
-            mask_size: clean(self.mask_size, def.mask_size, 1.0, 4.0).round(),
-            mask_cutoff: clean(self.mask_cutoff, def.mask_cutoff, 0.0, 1.0),
-            slot_mask: clean(self.slot_mask, def.slot_mask, 0.0, 1.0),
-            double_slot: clean(self.double_slot, def.double_slot, 1.0, 4.0).round(),
-            smooth_mask: clean(self.smooth_mask, def.smooth_mask, 0.0, 1.5),
-            halation: clean(self.halation, def.halation, 0.0, 1.0),
+            warp_x: clamp_finite(self.warp_x, 0.0..=0.25, def.warp_x),
+            warp_y: clamp_finite(self.warp_y, 0.0..=0.25, def.warp_y),
+            corner_size: clamp_finite(self.corner_size, 0.0..=0.10, def.corner_size),
+            screen_scale: clamp_finite(self.screen_scale, 50.0..=100.0, def.screen_scale),
+            scanline_strength: clamp_finite(
+                self.scanline_strength,
+                0.0..=1.0,
+                def.scanline_strength,
+            ),
+            beam_min: clamp_finite(self.beam_min, 0.3..=3.0, def.beam_min),
+            beam_max: clamp_finite(self.beam_max, 0.2..=3.0, def.beam_max),
+            h_sharp: clamp_finite(self.h_sharp, 1.0..=10.0, def.h_sharp),
+            brightboost: clamp_finite(self.brightboost, 0.5..=2.5, def.brightboost),
+            shadow_mask: clamp_finite(self.shadow_mask, 0.0..=6.0, def.shadow_mask).round(),
+            mask_strength: clamp_finite(self.mask_strength, 0.0..=1.0, def.mask_strength),
+            mask_size: clamp_finite(self.mask_size, 1.0..=4.0, def.mask_size).round(),
+            mask_cutoff: clamp_finite(self.mask_cutoff, 0.0..=1.0, def.mask_cutoff),
+            slot_mask: clamp_finite(self.slot_mask, 0.0..=1.0, def.slot_mask),
+            double_slot: clamp_finite(self.double_slot, 1.0..=4.0, def.double_slot).round(),
+            smooth_mask: clamp_finite(self.smooth_mask, 0.0..=1.5, def.smooth_mask),
+            halation: clamp_finite(self.halation, 0.0..=1.0, def.halation),
         }
     }
 }
@@ -1152,6 +1211,40 @@ impl Default for BeamSettings {
             smooth_mask: 0.50,
             halation: 0.08,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SweepCommitContext {
+    pub got_frame_this_sweep: bool,
+    pub stream_active: bool,
+}
+
+struct SweepBlendSample {
+    old_ns: f64,
+    prev_candidate_ns: f64,
+    new_ns: f64,
+}
+
+fn compute_blend_target_and_alpha(sample: SweepBlendSample) -> (f64, f64) {
+    let delta_prev = sample.prev_candidate_ns - sample.old_ns;
+    let delta_curr = sample.new_ns - sample.old_ns;
+
+    if delta_prev * delta_curr < 0.0 && delta_curr.abs() > 150_000.0 {
+        // Opposite-sign bounce (e.g. a delayed frame `T + d` followed by an
+        // on-schedule catch-up frame `T - d`): blend toward the 2-frame midpoint
+        // `(prev + curr) / 2` so transit/scheduling jitter cancels out to zero!
+        (0.5 * (sample.prev_candidate_ns + sample.new_ns), 0.65)
+    } else if delta_prev * delta_curr > 0.0
+        && delta_prev.abs() > 200_000.0
+        && delta_curr.abs() > 200_000.0
+    {
+        // 2+ consecutive frames shifted in the same direction: genuine framerate
+        // change (e.g. 60 -> 48 FPS or 48 -> 40 FPS), lock on rapidly.
+        (sample.new_ns, 0.65)
+    } else {
+        // Isolated 1-frame deviation or sub-200us steady-state ripple: filter gently.
+        (sample.new_ns, 0.25)
     }
 }
 
@@ -1323,116 +1416,121 @@ impl BeamLockstepState {
         arrival: Instant,
         just_after_sub0: bool,
     ) {
-        let mut measured_raw_dt = None;
-
-        if captured_at_us > 0 {
-            if let Some(prev_us) = self.last_captured_at_us {
-                let diff_us = captured_at_us.saturating_sub(prev_us);
-                if (4_000..=200_000).contains(&diff_us) {
-                    measured_raw_dt = Some(std::time::Duration::from_micros(diff_us as u64));
-                }
-            }
-            self.last_captured_at_us = Some(captured_at_us);
-        }
-
-        if measured_raw_dt.is_none() {
-            if let Some(prev_arrival) = self.last_source_frame_arrival {
-                let dt = arrival.saturating_duration_since(prev_arrival);
-                if dt >= std::time::Duration::from_micros(4_000)
-                    && dt <= std::time::Duration::from_micros(200_000)
-                {
-                    let sweeps = self.sweeps_since_live_arrival.max(1);
-                    if captured_at_us <= 0 && sweeps > 1 && sweeps <= 4 {
-                        let per_sweep = dt / sweeps;
-                        if per_sweep >= self.min_sweep_duration()
-                            && per_sweep <= std::time::Duration::from_micros(21_000)
-                        {
-                            measured_raw_dt = Some(per_sweep);
-                        } else {
-                            measured_raw_dt = Some(dt);
-                        }
-                    } else {
-                        measured_raw_dt = Some(dt);
-                    }
-                }
-            }
-        }
+        let measured_raw_dt = self.measure_source_frame_dt(captured_at_us, arrival);
 
         self.last_source_frame_arrival = Some(arrival);
         self.last_live_frame_arrival = Some(arrival);
         self.staged_just_after_sub0 = just_after_sub0;
 
         if let Some(raw_dt) = measured_raw_dt {
-            self.last_raw_frame_dt = raw_dt;
-            let min_sweep = self.min_sweep_duration();
-            let max_sweep = self.max_sweep_duration();
-
-            let new_k = self.choose_sweeps_per_frame(raw_dt);
-            let k_changed = new_k != self.sweeps_per_frame;
-            self.sweeps_per_frame = new_k;
-            let candidate_sweep_dt =
-                (raw_dt / self.sweeps_per_frame.max(1)).clamp(min_sweep, max_sweep);
-
-            if !self.has_measured_interval {
-                self.smoothed_sweep_duration = candidate_sweep_dt;
-                self.current_sweep_duration = candidate_sweep_dt;
-                self.prev_candidate_sweep_dt = Some(candidate_sweep_dt);
-                self.frame_jitter_ema = std::time::Duration::ZERO;
-                self.has_measured_interval = true;
-            } else if k_changed {
-                self.smoothed_sweep_duration = candidate_sweep_dt;
-                self.prev_candidate_sweep_dt = Some(candidate_sweep_dt);
-            } else {
-                let old_ns = self.smoothed_sweep_duration.as_nanos() as f64;
-                let new_ns = candidate_sweep_dt.as_nanos() as f64;
-                let diff_ns = (new_ns - old_ns).abs();
-                let jitter_ns = self.frame_jitter_ema.as_nanos() as f64 * 0.70 + diff_ns * 0.30;
-                self.frame_jitter_ema = std::time::Duration::from_nanos(jitter_ns.round() as u64)
-                    .min(std::time::Duration::from_millis(6));
-
-                let prev_cand_ns = self
-                    .prev_candidate_sweep_dt
-                    .map(|d| d.as_nanos() as f64)
-                    .unwrap_or(old_ns);
-                self.prev_candidate_sweep_dt = Some(candidate_sweep_dt);
-
-                let delta_prev = prev_cand_ns - old_ns;
-                let delta_curr = new_ns - old_ns;
-
-                let (target_ns, alpha) =
-                    if delta_prev * delta_curr < 0.0 && delta_curr.abs() > 150_000.0 {
-                        // Opposite-sign bounce (e.g. a delayed frame `T + d` followed by an
-                        // on-schedule catch-up frame `T - d`): blend toward the 2-frame midpoint
-                        // `(prev + curr) / 2` so transit/scheduling jitter cancels out to zero!
-                        (0.5 * (prev_cand_ns + new_ns), 0.65)
-                    } else if delta_prev * delta_curr > 0.0
-                        && delta_prev.abs() > 200_000.0
-                        && delta_curr.abs() > 200_000.0
-                    {
-                        // 2+ consecutive frames shifted in the same direction: genuine framerate
-                        // change (e.g. 60 -> 48 FPS or 48 -> 40 FPS), lock on rapidly.
-                        (new_ns, 0.65)
-                    } else {
-                        // Isolated 1-frame deviation or sub-200us steady-state ripple: filter gently.
-                        (new_ns, 0.25)
-                    };
-
-                let blended = (old_ns * (1.0 - alpha) + target_ns * alpha).round() as u64;
-                self.smoothed_sweep_duration =
-                    std::time::Duration::from_nanos(blended).clamp(min_sweep, max_sweep);
-            }
+            self.update_sweep_duration_from_dt(raw_dt);
         }
 
         self.sweeps_since_live_arrival = 0;
         self.phase_locked = true;
     }
 
+    fn measure_source_frame_dt(
+        &mut self,
+        captured_at_us: i64,
+        arrival: Instant,
+    ) -> Option<std::time::Duration> {
+        self.measure_dt_from_captured_at(captured_at_us)
+            .or_else(|| self.measure_dt_from_arrival(captured_at_us, arrival))
+    }
+
+    fn measure_dt_from_captured_at(&mut self, captured_at_us: i64) -> Option<std::time::Duration> {
+        if captured_at_us <= 0 {
+            return None;
+        }
+        let prev_us = self.last_captured_at_us.replace(captured_at_us)?;
+        let diff_us = captured_at_us.saturating_sub(prev_us);
+        (4_000..=200_000)
+            .contains(&diff_us)
+            .then(|| std::time::Duration::from_micros(diff_us as u64))
+    }
+
+    fn measure_dt_from_arrival(
+        &self,
+        captured_at_us: i64,
+        arrival: Instant,
+    ) -> Option<std::time::Duration> {
+        let prev_arrival = self.last_source_frame_arrival?;
+        let dt = arrival.saturating_duration_since(prev_arrival);
+        if dt < std::time::Duration::from_micros(4_000)
+            || dt > std::time::Duration::from_micros(200_000)
+        {
+            return None;
+        }
+        let sweeps = self.sweeps_since_live_arrival.max(1);
+        if captured_at_us <= 0 && (2..=4).contains(&sweeps) {
+            let per_sweep = dt / sweeps;
+            if per_sweep >= self.min_sweep_duration()
+                && per_sweep <= std::time::Duration::from_micros(21_000)
+            {
+                return Some(per_sweep);
+            }
+        }
+        Some(dt)
+    }
+
+    fn update_sweep_duration_from_dt(&mut self, raw_dt: std::time::Duration) {
+        self.last_raw_frame_dt = raw_dt;
+        let min_sweep = self.min_sweep_duration();
+        let max_sweep = self.max_sweep_duration();
+
+        let new_k = self.choose_sweeps_per_frame(raw_dt);
+        let k_changed = new_k != self.sweeps_per_frame;
+        self.sweeps_per_frame = new_k;
+        let candidate_sweep_dt =
+            (raw_dt / self.sweeps_per_frame.max(1)).clamp(min_sweep, max_sweep);
+
+        if !self.has_measured_interval {
+            self.smoothed_sweep_duration = candidate_sweep_dt;
+            self.current_sweep_duration = candidate_sweep_dt;
+            self.prev_candidate_sweep_dt = Some(candidate_sweep_dt);
+            self.frame_jitter_ema = std::time::Duration::ZERO;
+            self.has_measured_interval = true;
+        } else if k_changed {
+            self.smoothed_sweep_duration = candidate_sweep_dt;
+            self.prev_candidate_sweep_dt = Some(candidate_sweep_dt);
+        } else {
+            self.blend_steady_sweep_duration(candidate_sweep_dt, (min_sweep, max_sweep));
+        }
+    }
+
+    fn blend_steady_sweep_duration(
+        &mut self,
+        candidate_sweep_dt: std::time::Duration,
+        bounds: (std::time::Duration, std::time::Duration),
+    ) {
+        let old_ns = self.smoothed_sweep_duration.as_nanos() as f64;
+        let new_ns = candidate_sweep_dt.as_nanos() as f64;
+        let diff_ns = (new_ns - old_ns).abs();
+        let jitter_ns = self.frame_jitter_ema.as_nanos() as f64 * 0.70 + diff_ns * 0.30;
+        self.frame_jitter_ema = std::time::Duration::from_nanos(jitter_ns.round() as u64)
+            .min(std::time::Duration::from_millis(6));
+
+        let prev_candidate_ns = self
+            .prev_candidate_sweep_dt
+            .replace(candidate_sweep_dt)
+            .map_or(old_ns, |d| d.as_nanos() as f64);
+
+        let (target_ns, alpha) = compute_blend_target_and_alpha(SweepBlendSample {
+            old_ns,
+            prev_candidate_ns,
+            new_ns,
+        });
+        let blended = (old_ns * (1.0 - alpha) + target_ns * alpha).round() as u64;
+        self.smoothed_sweep_duration =
+            std::time::Duration::from_nanos(blended).clamp(bounds.0, bounds.1);
+    }
+
     /// Commits the exact duration for the CRT sweep starting at `sweep_start`.
     pub fn commit_next_sweep_duration(
         &mut self,
         _sweep_start: Instant,
-        got_frame_this_sweep: bool,
-        stream_active: bool,
+        ctx: SweepCommitContext,
     ) -> std::time::Duration {
         let min_sweep = self.min_sweep_duration();
         let max_sweep = self.max_sweep_duration();
@@ -1442,7 +1540,8 @@ impl BeamLockstepState {
         // Only apply a small phase nudge (+0.25ms) if a frame arrived in the narrow window
         // immediately after Sub-frame 0 started (`staged_just_after_sub0`). For the remaining
         // ~92% of the sweep cycle, `trim_s = 0.0` so the UI maintains an exact 1:1 frequency lock.
-        let trim_s = if stream_active && got_frame_this_sweep && self.staged_just_after_sub0 {
+        let trim_s = if ctx.stream_active && ctx.got_frame_this_sweep && self.staged_just_after_sub0
+        {
             0.000_25
         } else {
             0.0
@@ -1471,51 +1570,28 @@ impl BeamLockstepState {
 impl BeamSettings {
     pub fn sanitized(&self) -> Self {
         let def = Self::default();
-        let clean = |v: f32, fallback: f32, min: f32, max: f32| -> f32 {
-            if v.is_finite() {
-                v.clamp(min, max)
-            } else {
-                fallback.clamp(min, max)
-            }
-        };
-        Self {
-            frames_per_hz: clean(self.frames_per_hz, def.frames_per_hz, 1.0, 16.0),
+        let mut clean = Self {
+            frames_per_hz: clamp_finite(self.frames_per_hz, 1.0..=16.0, def.frames_per_hz),
             target_hz: self.target_hz.clamp(60, 480),
-            gamma: clean(self.gamma, def.gamma, 1.0, 5.0),
-            gain_vs_blur: clean(self.gain_vs_blur, def.gain_vs_blur, 0.01, 1.0),
-            fps_divisor: clean(self.fps_divisor, def.fps_divisor, 0.05, 1.0),
+            gamma: clamp_finite(self.gamma, 1.0..=5.0, def.gamma),
+            gain_vs_blur: clamp_finite(self.gain_vs_blur, 0.01..=1.0, def.gain_vs_blur),
+            fps_divisor: clamp_finite(self.fps_divisor, 0.05..=1.0, def.fps_divisor),
             lcd_anti_retention: self.lcd_anti_retention,
-            lcd_inversion_compensation_slew: clean(
+            lcd_inversion_compensation_slew: clamp_finite(
                 self.lcd_inversion_compensation_slew,
+                0.0..=0.05,
                 def.lcd_inversion_compensation_slew,
-                0.0,
-                0.05,
             ),
             scan_direction: self.scan_direction.min(4),
             splitscreen: self.splitscreen,
-            splitscreen_x: clean(self.splitscreen_x, def.splitscreen_x, 0.0, 1.0),
-            splitscreen_y: clean(self.splitscreen_y, def.splitscreen_y, 0.0, 1.0),
+            splitscreen_x: clamp_finite(self.splitscreen_x, 0.0..=1.0, def.splitscreen_x),
+            splitscreen_y: clamp_finite(self.splitscreen_y, 0.0..=1.0, def.splitscreen_y),
             splitscreen_border_px: self.splitscreen_border_px.min(32),
             splitscreen_match_brightness: self.splitscreen_match_brightness,
-            curvature: self.curvature,
-            warp_x: clean(self.warp_x, def.warp_x, 0.0, 0.25),
-            warp_y: clean(self.warp_y, def.warp_y, 0.0, 0.25),
-            corner_size: clean(self.corner_size, def.corner_size, 0.0, 0.10),
-            screen_scale: clean(self.screen_scale, def.screen_scale, 50.0, 100.0),
-            scanline_strength: clean(self.scanline_strength, def.scanline_strength, 0.0, 1.0),
-            beam_min: clean(self.beam_min, def.beam_min, 0.3, 3.0),
-            beam_max: clean(self.beam_max, def.beam_max, 0.2, 3.0),
-            h_sharp: clean(self.h_sharp, def.h_sharp, 1.0, 10.0),
-            brightboost: clean(self.brightboost, def.brightboost, 0.5, 2.5),
-            shadow_mask: clean(self.shadow_mask, def.shadow_mask, 0.0, 6.0).round(),
-            mask_strength: clean(self.mask_strength, def.mask_strength, 0.0, 1.0),
-            mask_size: clean(self.mask_size, def.mask_size, 1.0, 4.0).round(),
-            mask_cutoff: clean(self.mask_cutoff, def.mask_cutoff, 0.0, 1.0),
-            slot_mask: clean(self.slot_mask, def.slot_mask, 0.0, 1.0),
-            double_slot: clean(self.double_slot, def.double_slot, 1.0, 4.0).round(),
-            smooth_mask: clean(self.smooth_mask, def.smooth_mask, 0.0, 1.5),
-            halation: clean(self.halation, def.halation, 0.0, 1.0),
-        }
+            ..def
+        };
+        clean.apply_mask_preset(&self.mask_preset());
+        clean
     }
 
     pub fn effective_target_hz(&self) -> u32 {
@@ -1840,6 +1916,50 @@ impl Default for AudioReactiveRuntime {
     }
 }
 
+struct BandGateConfig {
+    gain: f32,
+    threshold: f32,
+}
+
+struct BandSample {
+    raw: f32,
+    weight: f32,
+}
+
+impl BandGateConfig {
+    fn from_params(params: &AudioReactiveParams) -> Self {
+        Self {
+            gain: params.input_gain.max(0.0),
+            threshold: (params.gate_threshold * 0.65).clamp(0.0, 0.5),
+        }
+    }
+
+    fn apply(&self, sample: BandSample) -> f32 {
+        let v = sample.raw * self.gain;
+        if v <= self.threshold {
+            0.0
+        } else {
+            let norm = (v - self.threshold) / (1.0 - self.threshold * 0.5).max(0.1);
+            (norm * sample.weight.max(0.0)).clamp(0.0, 3.0)
+        }
+    }
+}
+
+struct SpringStepInput {
+    prev_low: f32,
+    dt: f32,
+}
+
+fn resolve_reactive_bands(raw: (f32, f32, f32, f32, f32), fallback_peak: f32) -> (f32, f32, f32) {
+    let (r_low, r_mid, r_high, _, _) = raw;
+    if (r_low + r_mid + r_high) < 0.0005 && fallback_peak > 0.002 {
+        let p = fallback_peak.powf(0.65) * 1.35;
+        (p * 0.95, p * 0.80, p * 0.60)
+    } else {
+        (r_low, r_mid, r_high)
+    }
+}
+
 impl AudioReactiveRuntime {
     pub fn has_active_energy(&self, threshold: f32) -> bool {
         self.low_env > threshold
@@ -1868,61 +1988,69 @@ impl AudioReactiveRuntime {
         self.last_step = now;
 
         if !active {
-            let decay = (-dt * 12.0).exp();
-            self.low_env *= decay;
-            self.mid_env *= decay;
-            self.high_env *= decay;
-            self.transient_env *= decay;
-            self.slow_energy *= decay;
-            self.stereo_balance *= decay;
-            self.spring_pos_x *= decay;
-            self.spring_vel_x *= decay;
-            self.spring_pos_y *= decay;
-            self.spring_vel_y *= decay;
+            self.decay_inactive(dt);
             return;
         }
 
-        let (mut r_low, mut r_mid, mut r_high, r_left, r_right) = raw;
-        if (r_low + r_mid + r_high) < 0.0005 && fallback_peak > 0.002 {
-            let p = fallback_peak.powf(0.65) * 1.35;
-            r_low = p * 0.95;
-            r_mid = p * 0.80;
-            r_high = p * 0.60;
-        }
+        let bands = resolve_reactive_bands(raw, fallback_peak);
+        let prev_low = self.low_env;
+        let targets = self.update_band_envelopes(bands, params, dt);
+        self.update_transient_and_stereo(targets, (raw.3, raw.4), dt);
+        self.step_spring_oscillator(SpringStepInput { prev_low, dt });
 
-        let gate_thresh = (params.gate_threshold * 0.65).clamp(0.0, 0.5);
-        let gain = params.input_gain.max(0.0);
-        let gate_map = |val: f32, weight: f32| -> f32 {
-            let v = val * gain;
-            if v <= gate_thresh {
-                0.0
-            } else {
-                let norm = (v - gate_thresh) / (1.0 - gate_thresh * 0.5).max(0.1);
-                (norm * weight.max(0.0)).clamp(0.0, 3.0)
-            }
-        };
+        let phase_speed = 6.0 + self.mid_env * 22.0 + self.low_env * 10.0;
+        self.phase_accum = (self.phase_accum + dt * phase_speed) % 1000.0;
+    }
 
-        let target_low = gate_map(r_low, params.low_weight);
-        let target_mid = gate_map(r_mid, params.mid_weight);
-        let target_high = gate_map(r_high, params.high_weight);
+    fn decay_inactive(&mut self, dt: f32) {
+        let decay = (-dt * 12.0).exp();
+        self.low_env *= decay;
+        self.mid_env *= decay;
+        self.high_env *= decay;
+        self.transient_env *= decay;
+        self.slow_energy *= decay;
+        self.stereo_balance *= decay;
+        self.spring_pos_x *= decay;
+        self.spring_vel_x *= decay;
+        self.spring_pos_y *= decay;
+        self.spring_vel_y *= decay;
+    }
 
-        let attack_tau = (params.attack_ms.max(1.0)) * 0.001;
-        let release_tau = (params.release_ms.max(15.0)) * 0.001;
-        let alpha_atk = 1.0 - (-dt / attack_tau).exp();
-        let alpha_rel = 1.0 - (-dt / release_tau).exp();
+    fn update_band_envelopes(
+        &mut self,
+        bands: (f32, f32, f32),
+        params: &AudioReactiveParams,
+        dt: f32,
+    ) -> (f32, f32, f32) {
+        let gate = BandGateConfig::from_params(params);
+        let target_low = gate.apply(BandSample {
+            raw: bands.0,
+            weight: params.low_weight,
+        });
+        let target_mid = gate.apply(BandSample {
+            raw: bands.1,
+            weight: params.mid_weight,
+        });
+        let target_high = gate.apply(BandSample {
+            raw: bands.2,
+            weight: params.high_weight,
+        });
 
-        let smooth_step = |cur: f32, target: f32| -> f32 {
+        let alpha_atk = 1.0 - (-dt / (params.attack_ms.max(1.0) * 0.001)).exp();
+        let alpha_rel = 1.0 - (-dt / (params.release_ms.max(15.0) * 0.001)).exp();
+        let smooth = |cur: f32, target: f32| -> f32 {
             let a = if target > cur { alpha_atk } else { alpha_rel };
             (cur + (target - cur) * a).clamp(0.0, 3.0)
         };
 
-        let prev_low = self.low_env;
-        self.low_env = smooth_step(self.low_env, target_low);
-        self.mid_env = smooth_step(self.mid_env, target_mid);
-        self.high_env = smooth_step(self.high_env, target_high);
+        self.low_env = smooth(self.low_env, target_low);
+        self.mid_env = smooth(self.mid_env, target_mid);
+        self.high_env = smooth(self.high_env, target_high);
+        (target_low, target_mid, target_high)
+    }
 
-        // Fast-minus-slow transient impulse detector
-        let inst_energy = target_low * 0.55 + target_mid * 0.35 + target_high * 0.40;
+    fn update_transient_and_stereo(&mut self, targets: (f32, f32, f32), lr: (f32, f32), dt: f32) {
+        let inst_energy = targets.0 * 0.55 + targets.1 * 0.35 + targets.2 * 0.40;
         let slow_alpha = 1.0 - (-dt / 0.18).exp();
         self.slow_energy += (inst_energy - self.slow_energy) * slow_alpha;
         let raw_impulse = (inst_energy - self.slow_energy * 0.78).max(0.0) * 2.35;
@@ -1934,10 +2062,9 @@ impl AudioReactiveRuntime {
         self.transient_env =
             (self.transient_env + (raw_impulse - self.transient_env) * trans_alpha).clamp(0.0, 3.0);
 
-        // Stereo balance [-1.0 (left), +1.0 (right)]
-        let lr_sum = r_left + r_right;
+        let lr_sum = lr.0 + lr.1;
         let target_stereo = if lr_sum > 0.004 {
-            ((r_right - r_left) / (lr_sum + 0.012)).clamp(-1.0, 1.0)
+            ((lr.1 - lr.0) / (lr_sum + 0.012)).clamp(-1.0, 1.0)
         } else {
             0.0
         };
@@ -1945,9 +2072,10 @@ impl AudioReactiveRuntime {
         self.stereo_balance = (self.stereo_balance
             + (target_stereo - self.stereo_balance) * stereo_alpha)
             .clamp(-1.0, 1.0);
+    }
 
-        // Underdamped 2D harmonic spring oscillator for magnetic deflection yoke shake
-        let bass_kick = (self.low_env - prev_low).max(0.0) * 32.0
+    fn step_spring_oscillator(&mut self, input: SpringStepInput) {
+        let bass_kick = (self.low_env - input.prev_low).max(0.0) * 32.0
             + self.transient_env * 11.5
             + self.low_env * 3.2;
         let sign_x = (self.phase_accum * 3.7).sin() + self.stereo_balance * 0.75;
@@ -1955,9 +2083,8 @@ impl AudioReactiveRuntime {
         self.spring_vel_x += bass_kick * sign_x;
         self.spring_vel_y += bass_kick * sign_y;
 
-        // Sub-step spring physics for unconditional stability across frame rates
         let substeps = 4;
-        let sub_dt = dt / (substeps as f32);
+        let sub_dt = input.dt / (substeps as f32);
         let omega_x = 46.0f32;
         let omega_y = 38.0f32;
         let damping = 12.0f32;
@@ -1969,10 +2096,6 @@ impl AudioReactiveRuntime {
             self.spring_pos_x = (self.spring_pos_x + self.spring_vel_x * sub_dt).clamp(-2.2, 2.2);
             self.spring_pos_y = (self.spring_pos_y + self.spring_vel_y * sub_dt).clamp(-2.2, 2.2);
         }
-
-        // Advance continuous phase for scanline voice-coil wave
-        let phase_speed = 6.0 + self.mid_env * 22.0 + self.low_env * 10.0;
-        self.phase_accum = (self.phase_accum + dt * phase_speed) % 1000.0;
     }
 }
 
@@ -2020,6 +2143,77 @@ pub struct VideoSettings {
     pub border_crop_bottom: f32,
     pub fft_filter_enabled: bool,
     pub fft_mask_window_open: bool,
+}
+
+macro_rules! blank_video_settings {
+    () => {
+        VideoSettings {
+            pixelate_filter_enabled: false,
+            use_magenta_background: false,
+            retro_pc_frame: false,
+            retro_pc_frame_dark_mode: false,
+            retro_pc_ambient_glow: 0.0,
+            retro_software_mouse: false,
+            lights_off_night_mode: false,
+            realistic_light_switch: false,
+            light_switch_flicker_start: None,
+            night_mode_glow_intensity: 0.0,
+            crt_glass_enabled: false,
+            crt_glass_intensity: 0.0,
+            crt_glass_glossiness: 0.0,
+            crt_glass_ceiling_light_enabled: false,
+            crt_glass_photographer_enabled: false,
+            crt_glass_photographer_intensity: 0.0,
+            crt_glass_flash_enabled: false,
+            crt_glass_flash_intensity: 0.0,
+            horizontal_stretch: 0.0,
+            fsr1_sharpness: 0.0,
+            median_filter_enabled: false,
+            median_mix: 0.0,
+            deinterlace_filter_enabled: false,
+            deinterlace_mode: 0,
+            deinterlace_blend: 0.0,
+            deinterlace_motion_threshold: 0.0,
+            deinterlace_line_spacing: 0.0,
+            deinterlace_spatial_mix: 0.0,
+            vibrance: 0.0,
+            brightness: 0.0,
+            gamma: 0.0,
+            overscan_x: 0.0,
+            overscan_y: 0.0,
+            underscan_x: 0.0,
+            underscan_y: 0.0,
+            border_crop_left: 0.0,
+            border_crop_right: 0.0,
+            border_crop_top: 0.0,
+            border_crop_bottom: 0.0,
+            fft_filter_enabled: false,
+            fft_mask_window_open: false,
+        }
+    };
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        let mut settings = blank_video_settings!();
+        settings.retro_pc_ambient_glow = 0.55;
+        settings.crt_glass_intensity = 0.25;
+        settings.crt_glass_glossiness = 0.50;
+        settings.crt_glass_ceiling_light_enabled = true;
+        settings.crt_glass_photographer_intensity = 0.50;
+        settings.crt_glass_flash_intensity = 0.70;
+        settings.horizontal_stretch = 1.0;
+        settings.fsr1_sharpness = crate::video::gpu::DEFAULT_FSR1_SHARPNESS;
+        settings.median_mix = 1.0;
+        settings.deinterlace_blend = 0.5;
+        settings.deinterlace_motion_threshold = 0.08;
+        settings.deinterlace_line_spacing = 1.0;
+        settings.deinterlace_spatial_mix = 0.75;
+        settings.vibrance = 1.0;
+        settings.brightness = 1.0;
+        settings.gamma = 1.0;
+        settings
+    }
 }
 
 impl VideoSettings {
@@ -2150,6 +2344,63 @@ impl Default for MicState {
     }
 }
 
+fn send_vc_progress(
+    tx: &crossbeam_channel::Sender<crate::devices::voice_changer::model_sync::VcSyncEvent>,
+    repaint_ctx: Option<&egui::Context>,
+    message: String,
+    progress: f32,
+) {
+    use crate::devices::voice_changer::model_sync::VcSyncEvent;
+    let _ = tx.send(VcSyncEvent::Progress { message, progress });
+    if let Some(ctx) = repaint_ctx {
+        ctx.request_repaint();
+    }
+}
+
+fn run_vc_download_worker(
+    dir: std::path::PathBuf,
+    target: crate::devices::voice_changer::model_sync::VcSyncTarget,
+    tx: crossbeam_channel::Sender<crate::devices::voice_changer::model_sync::VcSyncEvent>,
+    repaint_ctx: Option<egui::Context>,
+) {
+    use crate::devices::voice_changer::model_sync::{
+        download_and_install_base_engine, download_and_install_voice_model, VcSyncEvent,
+        VcSyncTarget,
+    };
+    let tx_prog = tx.clone();
+    let ctx_prog = repaint_ctx.clone();
+    let on_progress = move |message, progress| {
+        send_vc_progress(&tx_prog, ctx_prog.as_ref(), message, progress);
+    };
+    let result = match target {
+        VcSyncTarget::BaseEngine => download_and_install_base_engine(&dir, on_progress),
+        VcSyncTarget::VoiceModel(model_id) => {
+            download_and_install_voice_model(&dir, model_id, on_progress)
+        }
+    };
+    let _ = tx.send(VcSyncEvent::Finished { target, result });
+    if let Some(ctx) = repaint_ctx {
+        ctx.request_repaint();
+    }
+}
+
+fn vc_install_success_label(
+    target: crate::devices::voice_changer::model_sync::VcSyncTarget,
+) -> String {
+    use crate::devices::voice_changer::model_sync::VcSyncTarget;
+    match target {
+        VcSyncTarget::BaseEngine => {
+            "Voice Changer ONNX engine & base models installed.".to_string()
+        }
+        VcSyncTarget::VoiceModel(model) => {
+            format!(
+                "Voice model '{}' downloaded and ready.",
+                model.short_label()
+            )
+        }
+    }
+}
+
 impl MicState {
     pub fn start_vc_download(
         &mut self,
@@ -2170,92 +2421,65 @@ impl MicState {
 
         let _ = std::thread::Builder::new()
             .name("vc-model-download".to_string())
-            .spawn(move || {
-                use crate::devices::voice_changer::model_sync::{
-                    download_and_install_base_engine, download_and_install_voice_model,
-                    VcSyncEvent, VcSyncTarget,
-                };
-                let tx_prog = tx.clone();
-                let ctx_prog = repaint_ctx.clone();
-                let res = match target {
-                    VcSyncTarget::BaseEngine => {
-                        download_and_install_base_engine(&dir, move |message, progress| {
-                            let _ = tx_prog.send(VcSyncEvent::Progress { message, progress });
-                            if let Some(ctx) = &ctx_prog {
-                                ctx.request_repaint();
-                            }
-                        })
-                    }
-                    VcSyncTarget::VoiceModel(model_id) => download_and_install_voice_model(
-                        &dir,
-                        model_id,
-                        move |message, progress| {
-                            let _ = tx_prog.send(VcSyncEvent::Progress { message, progress });
-                            if let Some(ctx) = &ctx_prog {
-                                ctx.request_repaint();
-                            }
-                        },
-                    ),
-                };
-                let _ = tx.send(VcSyncEvent::Finished {
-                    target,
-                    result: res,
-                });
-                if let Some(ctx) = repaint_ctx {
-                    ctx.request_repaint();
-                }
-            });
+            .spawn(move || run_vc_download_worker(dir, target, tx, repaint_ctx));
     }
 
     /// Polls background voice model download progress and returns `(is_error, toast_message)` notifications.
     pub fn poll_vc_sync(&mut self) -> Vec<(bool, String)> {
-        use crate::devices::voice_changer::model_sync::{VcSyncEvent, VcSyncTarget};
+        let events: Vec<_> = match &self.vc_sync_rx {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => return Vec::new(),
+        };
         let mut notes = Vec::new();
         let mut clear_rx = false;
-        if let Some(rx) = &self.vc_sync_rx {
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    VcSyncEvent::Progress { message, progress } => {
-                        self.vc_sync_progress = Some((message, progress));
-                    }
-                    VcSyncEvent::Finished {
-                        target,
-                        result: Ok(()),
-                    } => {
-                        self.vc_sync_in_progress = false;
-                        self.vc_sync_target = None;
-                        self.vc_sync_progress = None;
-                        self.vc_sync_error = None;
-                        clear_rx = true;
-                        self.vc_telemetry.request_reload();
-                        let label = match target {
-                            VcSyncTarget::BaseEngine => {
-                                "Voice Changer ONNX engine & base models installed.".to_string()
-                            }
-                            VcSyncTarget::VoiceModel(m) => {
-                                format!("Voice model '{}' downloaded and ready.", m.short_label())
-                            }
-                        };
-                        notes.push((false, label));
-                    }
-                    VcSyncEvent::Finished {
-                        target: _,
-                        result: Err(err),
-                    } => {
-                        self.vc_sync_in_progress = false;
-                        self.vc_sync_target = None;
-                        self.vc_sync_progress = None;
-                        self.vc_sync_error = Some(err.clone());
-                        clear_rx = true;
-                        notes.push((true, format!("Voice Changer download failed: {err}")));
-                    }
-                }
+        for event in events {
+            let (finished, note) = self.handle_vc_sync_event(event);
+            clear_rx |= finished;
+            if let Some(note) = note {
+                notes.push(note);
             }
         }
         if clear_rx {
             self.vc_sync_rx = None;
         }
         notes
+    }
+
+    fn handle_vc_sync_event(
+        &mut self,
+        event: crate::devices::voice_changer::model_sync::VcSyncEvent,
+    ) -> (bool, Option<(bool, String)>) {
+        use crate::devices::voice_changer::model_sync::VcSyncEvent;
+        match event {
+            VcSyncEvent::Progress { message, progress } => {
+                self.vc_sync_progress = Some((message, progress));
+                (false, None)
+            }
+            VcSyncEvent::Finished {
+                target,
+                result: Ok(()),
+            } => {
+                self.vc_sync_in_progress = false;
+                self.vc_sync_target = None;
+                self.vc_sync_progress = None;
+                self.vc_sync_error = None;
+                self.vc_telemetry.request_reload();
+                (true, Some((false, vc_install_success_label(target))))
+            }
+            VcSyncEvent::Finished {
+                target: _,
+                result: Err(err),
+            } => {
+                self.vc_sync_in_progress = false;
+                self.vc_sync_target = None;
+                self.vc_sync_progress = None;
+                self.vc_sync_error = Some(err.clone());
+                (
+                    true,
+                    Some((true, format!("Voice Changer download failed: {err}"))),
+                )
+            }
+        }
     }
 }
 
@@ -2267,6 +2491,7 @@ pub enum WebcamResizeCorner {
     BottomRight,
 }
 
+#[derive(Default)]
 pub struct WebcamState {
     pub config: crate::config::WebcamConfig,
     pub supported_formats: Vec<VideoFormat>,
@@ -2294,38 +2519,6 @@ pub struct WebcamState {
     pub resize_start_width_pct: Option<f32>,
     pub resize_start_pos: Option<[f32; 2]>,
     pub last_outer_rect: Option<egui::Rect>,
-}
-
-impl Default for WebcamState {
-    fn default() -> Self {
-        Self {
-            config: crate::config::WebcamConfig::default(),
-            supported_formats: Vec::new(),
-            formats_probed_for_device: None,
-            selected_format_index: 0,
-            vtuber_supported_formats: Vec::new(),
-            vtuber_formats_probed_for_device: None,
-            vtuber_selected_format_index: 0,
-            vtuber_format_probe_gen: 0,
-            vtuber_format_probing: false,
-            new_local_profile_name: String::new(),
-            new_vtuber_profile_name: String::new(),
-            active_stream: None,
-            stream_routed_to_vtuber: false,
-            texture: None,
-            latest_frame: None,
-            frame_receiver: None,
-            vtuber: crate::vtuber::VtuberState::default(),
-            is_dragging: false,
-            drag_start_pointer: None,
-            drag_start_pos: None,
-            resizing_corner: None,
-            resize_start_pointer: None,
-            resize_start_width_pct: None,
-            resize_start_pos: None,
-            last_outer_rect: None,
-        }
-    }
 }
 
 impl WebcamState {
@@ -2460,6 +2653,22 @@ impl Default for Ps5FrameGenPacer {
     }
 }
 
+struct BeatScheduleContext {
+    entry_now: Instant,
+    beat_dur: std::time::Duration,
+    real_phase_offset: std::time::Duration,
+}
+
+struct BeatTimestampInput {
+    wall_now_us: i64,
+    fallback_ts: i64,
+}
+
+struct FrameAgeSample {
+    wall_now_us: i64,
+    captured_at_us: i64,
+}
+
 impl Ps5FrameGenPacer {
     pub const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_micros(33_333);
     /// Symmetric single-frame source delta window (`33_333 +/- 15_333 us`) for EMA sampling so
@@ -2584,33 +2793,9 @@ impl Ps5FrameGenPacer {
     ///      actual `SwapBuffers` presentation cadence stays evenly spaced at `16.67 ms / 16.67 ms`
     ///      without waking `Interpolated` early or starving the `primed` jitter cushion.
     pub fn compute_beat_sleep_target(&mut self, entry_now: Instant) -> Option<Instant> {
-        if let Some(prev_wake) = self.last_beat_wake {
-            let wake_cycle = entry_now.saturating_duration_since(prev_wake);
-            if wake_cycle >= Self::VSYNC_60HZ_MIN_CYCLE {
-                self.consecutive_60hz_swaps = self.consecutive_60hz_swaps.saturating_add(1).min(4);
-            } else {
-                self.consecutive_60hz_swaps = 0;
-            }
-            self.is_60hz_vsync_locked = self.consecutive_60hz_swaps >= 2;
-        } else {
-            self.consecutive_60hz_swaps = 0;
-            self.is_60hz_vsync_locked = false;
-        }
-
+        self.update_vsync_lock_state(entry_now);
         if !self.is_60hz_vsync_locked {
-            if let (Some(render_start), Some(prev_phase)) =
-                (self.last_render_start, self.last_phase_rendered)
-            {
-                let work = entry_now.saturating_duration_since(render_start);
-                match prev_phase {
-                    Ps5FrameGenPhase::Interpolated => {
-                        Self::update_work_ema(&mut self.ema_interp_work, work);
-                    }
-                    Ps5FrameGenPhase::Real => {
-                        Self::update_work_ema(&mut self.ema_real_work, work);
-                    }
-                }
-            }
+            self.update_phase_work_ema(entry_now);
         }
 
         let beat_dur = self.beat_duration();
@@ -2619,52 +2804,90 @@ impl Ps5FrameGenPacer {
             return None;
         }
 
+        let real_phase_offset = self.compute_real_phase_offset(beat_dur);
+        self.schedule_grid_wake(BeatScheduleContext {
+            entry_now,
+            beat_dur,
+            real_phase_offset,
+        })
+    }
+
+    fn update_vsync_lock_state(&mut self, entry_now: Instant) {
+        let Some(prev_wake) = self.last_beat_wake else {
+            self.consecutive_60hz_swaps = 0;
+            self.is_60hz_vsync_locked = false;
+            return;
+        };
+        let wake_cycle = entry_now.saturating_duration_since(prev_wake);
+        if wake_cycle >= Self::VSYNC_60HZ_MIN_CYCLE {
+            self.consecutive_60hz_swaps = self.consecutive_60hz_swaps.saturating_add(1).min(4);
+        } else {
+            self.consecutive_60hz_swaps = 0;
+        }
+        self.is_60hz_vsync_locked = self.consecutive_60hz_swaps >= 2;
+    }
+
+    fn update_phase_work_ema(&mut self, entry_now: Instant) {
+        let (Some(render_start), Some(prev_phase)) =
+            (self.last_render_start, self.last_phase_rendered)
+        else {
+            return;
+        };
+        let work = entry_now.saturating_duration_since(render_start);
+        match prev_phase {
+            Ps5FrameGenPhase::Interpolated => {
+                Self::update_work_ema(&mut self.ema_interp_work, work);
+            }
+            Ps5FrameGenPhase::Real => {
+                Self::update_work_ema(&mut self.ema_real_work, work);
+            }
+        }
+    }
+
+    fn compute_real_phase_offset(&self, beat_dur: std::time::Duration) -> std::time::Duration {
         // Predict whether THIS beat will run `Interpolated` or `Real`:
         // - If the previous beat was `Interpolated`, this beat is unconditionally `Real`.
         // - If the previous beat was `Real` on a primed stream, this beat will run `Interpolated`.
         let will_be_interp =
             self.phase == Ps5FrameGenPhase::Real && self.primed && self.curr_captured_at.is_some();
-        let real_phase_offset = if will_be_interp {
-            std::time::Duration::ZERO
-        } else if let (Some(ti), Some(tr)) = (self.ema_interp_work, self.ema_real_work) {
-            let raw_lead = ti.saturating_sub(tr);
-            let max_lead = beat_dur
-                .saturating_sub(tr)
-                .saturating_sub(std::time::Duration::from_micros(500));
-            raw_lead.min(max_lead)
-        } else {
-            std::time::Duration::ZERO
-        };
-
-        match self.next_beat_at {
-            None => {
-                self.next_beat_at = Some(entry_now + beat_dur);
-                None
-            }
-            Some(grid) => {
-                let target_wake = grid + real_phase_offset;
-                if entry_now >= target_wake {
-                    // Minor overrun (<= 1 beat, e.g. heavy Interpolated compute pass): keep the
-                    // locked phase grid `grid + beat_dur` so the immediately following fast Real
-                    // beat recovers the overrun instead of permanently drifting slower.
-                    if entry_now <= grid + beat_dur {
-                        self.next_beat_at = Some(grid + beat_dur);
-                    } else {
-                        self.next_beat_at = Some(entry_now + beat_dur);
-                    }
-                    None
-                } else {
-                    let max_target = entry_now + beat_dur * 2;
-                    let clamped = target_wake.min(max_target);
-                    self.next_beat_at = if clamped < target_wake {
-                        Some(clamped + beat_dur)
-                    } else {
-                        Some(grid + beat_dur)
-                    };
-                    Some(clamped)
-                }
-            }
+        if will_be_interp {
+            return std::time::Duration::ZERO;
         }
+        let (Some(ti), Some(tr)) = (self.ema_interp_work, self.ema_real_work) else {
+            return std::time::Duration::ZERO;
+        };
+        let raw_lead = ti.saturating_sub(tr);
+        let max_lead = beat_dur
+            .saturating_sub(tr)
+            .saturating_sub(std::time::Duration::from_micros(500));
+        raw_lead.min(max_lead)
+    }
+
+    fn schedule_grid_wake(&mut self, ctx: BeatScheduleContext) -> Option<Instant> {
+        let Some(grid) = self.next_beat_at else {
+            self.next_beat_at = Some(ctx.entry_now + ctx.beat_dur);
+            return None;
+        };
+        let target_wake = grid + ctx.real_phase_offset;
+        if ctx.entry_now >= target_wake {
+            // Minor overrun (<= 1 beat, e.g. heavy Interpolated compute pass): keep the
+            // locked phase grid `grid + beat_dur` so the immediately following fast Real
+            // beat recovers the overrun instead of permanently drifting slower.
+            self.next_beat_at = if ctx.entry_now <= grid + ctx.beat_dur {
+                Some(grid + ctx.beat_dur)
+            } else {
+                Some(ctx.entry_now + ctx.beat_dur)
+            };
+            return None;
+        }
+        let max_target = ctx.entry_now + ctx.beat_dur * 2;
+        let clamped = target_wake.min(max_target);
+        self.next_beat_at = if clamped < target_wake {
+            Some(clamped + ctx.beat_dur)
+        } else {
+            Some(grid + ctx.beat_dur)
+        };
+        Some(clamped)
     }
 
     /// Records the post-sleep wake instant immediately before `recv_timeout`, rendering, and
@@ -2713,21 +2936,24 @@ impl Ps5FrameGenPacer {
                 .is_some_and(|t| now.saturating_duration_since(t) <= Self::ACTIVE_STREAM_WINDOW)
     }
 
-    fn advance_beat_timestamp(&mut self, wall_now_us: i64, fallback_ts: i64) {
-        let est_work_us = if self.is_60hz_vsync_locked {
-            0i64
-        } else {
-            match self.phase {
-                Ps5FrameGenPhase::Interpolated => {
-                    self.ema_interp_work.map_or(0, |d| d.as_micros() as i64)
-                }
-                Ps5FrameGenPhase::Real => self.ema_real_work.map_or(0, |d| d.as_micros() as i64),
+    fn estimate_phase_work_us(&self) -> i64 {
+        if self.is_60hz_vsync_locked {
+            return 0;
+        }
+        match self.phase {
+            Ps5FrameGenPhase::Interpolated => {
+                self.ema_interp_work.map_or(0, |d| d.as_micros() as i64)
             }
-        };
-        let anchor = if wall_now_us > 0 {
-            wall_now_us.saturating_add(est_work_us)
+            Ps5FrameGenPhase::Real => self.ema_real_work.map_or(0, |d| d.as_micros() as i64),
+        }
+    }
+
+    fn advance_beat_timestamp(&mut self, input: BeatTimestampInput) {
+        let est_work_us = self.estimate_phase_work_us();
+        let anchor = if input.wall_now_us > 0 {
+            input.wall_now_us.saturating_add(est_work_us)
         } else {
-            fallback_ts
+            input.fallback_ts
         };
         let half_us = (self.smoothed_interval.as_micros() as i64 / 2).clamp(16_660, 16_690);
         let next_ts = if self.last_emitted_ts <= 0 {
@@ -2762,71 +2988,79 @@ impl Ps5FrameGenPacer {
         match self.phase {
             Ps5FrameGenPhase::Interpolated => {
                 self.phase = Ps5FrameGenPhase::Real;
-                let fallback = self.curr_captured_at.unwrap_or(wall_now_us);
-                self.advance_beat_timestamp(wall_now_us, fallback);
+                let fallback_ts = self.curr_captured_at.unwrap_or(wall_now_us);
+                self.advance_beat_timestamp(BeatTimestampInput {
+                    wall_now_us,
+                    fallback_ts,
+                });
                 None
             }
-            Ps5FrameGenPhase::Real => {
-                let Some((_, peek_frame)) = self.pending_frames.front() else {
-                    return None;
-                };
-                let ts_gap_ok = self.curr_captured_at.is_some_and(|prev_ts| {
-                    if prev_ts > 0 && peek_frame.captured_at > prev_ts {
-                        (peek_frame.captured_at - prev_ts)
-                            <= Self::DISCONTINUITY_GAP.as_micros() as i64
-                    } else {
-                        true
-                    }
-                });
-                let res = (peek_frame.width, peek_frame.height);
-                let has_valid_prev = self.curr_captured_at.is_some()
-                    && self.last_resolution == Some(res)
-                    && ts_gap_ok;
-
-                if has_valid_prev && !self.primed {
-                    if self.pending_frames.len() >= 2 {
-                        self.primed = true;
-                    } else {
-                        let age_us = if wall_now_us > 0 && peek_frame.captured_at > 0 {
-                            wall_now_us.saturating_sub(peek_frame.captured_at)
-                        } else {
-                            0
-                        };
-                        if (Self::PRIME_ALREADY_CENTERED_MIN_AGE_US
-                            ..=Self::PRIME_ALREADY_CENTERED_MAX_AGE_US)
-                            .contains(&age_us)
-                        {
-                            // Already sat >= 8.33 ms in the channel -> centered inside the
-                            // 33.33 ms PS5 arrival window; promote immediately with no extra beat.
-                            self.primed = true;
-                        } else {
-                            // Fresh arrival (< 8.33 ms old): hold 1 single 60 Hz beat (16.67 ms)
-                            // on startup/resync so subsequent 30 FPS arrivals sit centered in a
-                            // +/-16.7 ms jitter window.
-                            self.primed = true;
-                            return None;
-                        }
-                    }
-                }
-
-                let (_, next_frame) = self.pending_frames.pop_front()?;
-
-                if has_valid_prev {
-                    self.prev_captured_at = self.curr_captured_at;
-                    self.curr_captured_at = Some(next_frame.captured_at);
-                    self.last_resolution = Some(res);
-                    self.phase = Ps5FrameGenPhase::Interpolated;
-                } else {
-                    self.prev_captured_at = None;
-                    self.curr_captured_at = Some(next_frame.captured_at);
-                    self.last_resolution = Some(res);
-                    self.phase = Ps5FrameGenPhase::Real;
-                    self.primed = false;
-                }
-                self.advance_beat_timestamp(wall_now_us, next_frame.captured_at);
-                Some(next_frame)
-            }
+            Ps5FrameGenPhase::Real => self.step_from_real_phase(wall_now_us),
         }
+    }
+
+    fn has_valid_previous_frame(&self, peek_frame: &RawFrame) -> bool {
+        let ts_gap_ok = self.curr_captured_at.is_some_and(|prev_ts| {
+            if prev_ts > 0 && peek_frame.captured_at > prev_ts {
+                (peek_frame.captured_at - prev_ts) <= Self::DISCONTINUITY_GAP.as_micros() as i64
+            } else {
+                true
+            }
+        });
+        let res = (peek_frame.width, peek_frame.height);
+        self.curr_captured_at.is_some() && self.last_resolution == Some(res) && ts_gap_ok
+    }
+
+    fn try_prime_jitter_cushion(&mut self, sample: FrameAgeSample) -> bool {
+        if self.pending_frames.len() >= 2 {
+            self.primed = true;
+            return true;
+        }
+        let age_us = if sample.wall_now_us > 0 && sample.captured_at_us > 0 {
+            sample.wall_now_us.saturating_sub(sample.captured_at_us)
+        } else {
+            0
+        };
+        let already_centered = (Self::PRIME_ALREADY_CENTERED_MIN_AGE_US
+            ..=Self::PRIME_ALREADY_CENTERED_MAX_AGE_US)
+            .contains(&age_us);
+        // Fresh arrival (< 8.33 ms old) holds 1 single 60 Hz beat (16.67 ms) on startup/resync
+        // so subsequent 30 FPS arrivals sit centered in a +/-16.7 ms jitter window.
+        self.primed = true;
+        already_centered
+    }
+
+    fn step_from_real_phase(&mut self, wall_now_us: i64) -> Option<Arc<RawFrame>> {
+        let (_, peek_frame) = self.pending_frames.front()?;
+        let res = (peek_frame.width, peek_frame.height);
+        let has_valid_prev = self.has_valid_previous_frame(peek_frame);
+
+        if has_valid_prev
+            && !self.primed
+            && !self.try_prime_jitter_cushion(FrameAgeSample {
+                wall_now_us,
+                captured_at_us: peek_frame.captured_at,
+            })
+        {
+            return None;
+        }
+
+        let (_, next_frame) = self.pending_frames.pop_front()?;
+        if has_valid_prev {
+            self.prev_captured_at = self.curr_captured_at;
+            self.phase = Ps5FrameGenPhase::Interpolated;
+        } else {
+            self.prev_captured_at = None;
+            self.phase = Ps5FrameGenPhase::Real;
+            self.primed = false;
+        }
+        self.curr_captured_at = Some(next_frame.captured_at);
+        self.last_resolution = Some(res);
+        self.advance_beat_timestamp(BeatTimestampInput {
+            wall_now_us,
+            fallback_ts: next_frame.captured_at,
+        });
+        Some(next_frame)
     }
 
     pub fn show_interpolated(&self) -> bool {
@@ -3038,7 +3272,13 @@ mod tests {
             samples.push(0.05); // Left quiet
             samples.push(s); // Right loud
         }
-        state.replay.audio.observe_reactive(&samples, 48000, 2);
+        state.replay.audio.observe_reactive(
+            &samples,
+            crate::replay::AudioFormat {
+                rate: 48000,
+                channels: 2,
+            },
+        );
         let raw = state.replay.audio.take_reactive_raw();
         assert!(
             raw.0 > 0.1,
@@ -3116,13 +3356,15 @@ mod tests {
         }
 
         // Verify apply_mask_preset only updates Stage 2 parameters and preserves Stage 1 beam simulator settings
-        let mut beam = BeamSettings::default();
-        beam.frames_per_hz = 4.0;
-        beam.target_hz = 240;
-        beam.gamma = 2.2;
-        beam.gain_vs_blur = 0.60;
-        beam.fps_divisor = 0.5;
-        beam.scan_direction = 2;
+        let mut beam = BeamSettings {
+            frames_per_hz: 4.0,
+            target_hz: 240,
+            gamma: 2.2,
+            gain_vs_blur: 0.60,
+            fps_divisor: 0.5,
+            scan_direction: 2,
+            ..BeamSettings::default()
+        };
 
         let toshiba = BeamMaskPreset::preset_toshiba_af();
         beam.apply_mask_preset(&toshiba);
@@ -3474,10 +3716,8 @@ mod tests {
             now_us += work.as_micros() as u64;
 
             if now_us > 400_000 {
-                if let Some(pp) = prev_phase {
-                    if pp == pacer.phase {
-                        steady_parity_flips += 1;
-                    }
+                if prev_phase == Some(pacer.phase) {
+                    steady_parity_flips += 1;
                 }
                 prev_phase = Some(pacer.phase);
 
@@ -3497,10 +3737,8 @@ mod tests {
                 );
                 let ep = *epoch.get_or_insert(at);
                 let tick = ((at - ep) as f64 * 60.0 / 1_000_000.0).round() as i64;
-                if let Some(prev_t) = last_tick {
-                    if now_us > 400_000 && tick != prev_t + 1 {
-                        steady_tick_skips += 1;
-                    }
+                if now_us > 400_000 && last_tick.is_some_and(|prev_t| tick != prev_t + 1) {
+                    steady_tick_skips += 1;
                 }
                 last_tick = Some(tick);
             }

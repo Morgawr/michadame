@@ -3,10 +3,7 @@ pub mod models;
 pub mod overlay;
 pub mod screen_ai;
 
-#[allow(unused_imports)]
-pub use models::{
-    are_ocr_boxes_equivalent, OcrBackend, OcrBox, OcrCaptureRequest, OcrDispatchHandle, OcrState,
-    OcrWorkerResult, ParsedLine, WritingDirection,
-};
-#[allow(unused_imports)]
-pub use screen_ai::{ScreenAiEvent, ScreenAiMetadata};
+#[cfg(test)]
+pub use models::WritingDirection;
+pub use models::{OcrBackend, OcrBox, OcrState, OcrWorkerResult, ParsedLine};
+pub use screen_ai::ScreenAiEvent;

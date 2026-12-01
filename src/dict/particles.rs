@@ -20,7 +20,7 @@
 //! matches kanji headwords and kana text matches kana readings.
 
 use super::database::DictDatabase;
-use super::models::DeinflectionCandidate;
+use super::models::{DeinflectionCandidate, TermKey};
 use std::collections::{HashMap, HashSet};
 
 /// Particles that are considered interchangeable inside set expressions.
@@ -77,12 +77,13 @@ pub fn particle_mask(s: &str) -> Option<String> {
     found.then_some(masked)
 }
 
-/// Describes the particle substitutions between `from` (text) and `to` (dictionary form),
+/// Describes the particle substitutions between `cand` (text) and `dict_form` (dictionary form),
 /// e.g. `"が→も"`. Both strings must have identical masks.
-fn describe_swap(from: &str, to: &str) -> Option<String> {
-    let parts: Vec<String> = from
+fn describe_swap(cand: &DeinflectionCandidate, dict_form: &str) -> Option<String> {
+    let parts: Vec<String> = cand
+        .term
         .chars()
-        .zip(to.chars())
+        .zip(dict_form.chars())
         .filter(|(a, b)| a != b)
         .map(|(a, b)| format!("{a}→{b}"))
         .collect();
@@ -95,7 +96,7 @@ pub struct ParticleIndex {
     /// Masked key -> distinct dictionary surface forms (headwords or readings) with that mask.
     by_mask: HashMap<String, Vec<String>>,
     /// Allowed `(term, reading)` pairs; used to keep only `exp` entries in swapped results.
-    allowed: HashSet<(String, String)>,
+    allowed: HashSet<TermKey>,
 }
 
 impl ParticleIndex {
@@ -111,7 +112,7 @@ impl ParticleIndex {
                     }
                 }
             }
-            index.allowed.insert((term, reading));
+            index.allowed.insert(TermKey::new(term, reading));
         }
         index
     }
@@ -149,7 +150,7 @@ impl ParticleIndex {
                 .prepare("SELECT term, reading FROM particle_expressions")?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let pairs: Vec<(String, String)> = rows.filter_map(|r| r.ok()).collect();
+            let pairs: Vec<(String, String)> = rows.flatten().collect();
             return Ok(Self::from_pairs(pairs));
         }
 
@@ -161,7 +162,7 @@ impl ParticleIndex {
             )?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.flatten().collect()
         };
 
         db.persist_particle_expressions(&pairs);
@@ -177,9 +178,8 @@ impl ParticleIndex {
     }
 
     /// Returns true if `(term, reading)` is an indexed expression entry.
-    pub fn is_allowed(&self, term: &str, reading: &str) -> bool {
-        self.allowed
-            .contains(&(term.to_string(), reading.to_string()))
+    pub fn is_allowed(&self, key: &TermKey) -> bool {
+        self.allowed.contains(key)
     }
 
     /// Generates particle-swapped candidates for the given deinflection candidates.
@@ -203,7 +203,7 @@ impl ParticleIndex {
                 if form == &cand.term {
                     continue;
                 }
-                let Some(swap) = describe_swap(&cand.term, form) else {
+                let Some(swap) = describe_swap(cand, form) else {
                     continue;
                 };
                 if !seen.insert((form.clone(), cand.rules)) {
@@ -363,8 +363,8 @@ mod tests {
             let reopened = DictDatabase::open(&db_path).unwrap();
             let idx = ParticleIndex::build(&reopened).unwrap();
             assert_eq!(idx.len(), 1);
-            assert!(idx.is_allowed("突拍子もない", "とっぴょうしもない"));
-            assert!(!idx.is_allowed("花の木", "はなのき"));
+            assert!(idx.is_allowed(&TermKey::new("突拍子もない", "とっぴょうしもない")));
+            assert!(!idx.is_allowed(&TermKey::new("花の木", "はなのき")));
         }
 
         // 2. Legacy DB without `particle_expressions`: first `build` scans `terms` once and
@@ -397,7 +397,7 @@ mod tests {
             }
             let idx = ro_legacy.particle_index().unwrap();
             assert_eq!(idx.len(), 1);
-            assert!(idx.is_allowed("目の無い", "めのない"));
+            assert!(idx.is_allowed(&TermKey::new("目の無い", "めのない")));
         }
 
         // Delete `terms` on the backfilled legacy DB and reopen: still loads from `particle_expressions`!
@@ -410,6 +410,6 @@ mod tests {
         let reopened_legacy = DictDatabase::open(&legacy_path).unwrap();
         let idx2 = ParticleIndex::build(&reopened_legacy).unwrap();
         assert_eq!(idx2.len(), 1);
-        assert!(idx2.is_allowed("目の無い", "めのない"));
+        assert!(idx2.is_allowed(&TermKey::new("目の無い", "めのない")));
     }
 }

@@ -19,7 +19,7 @@ pub use models::*;
 pub use pitch::PitchDatabase;
 
 use crossbeam_channel::{Receiver, Sender};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -80,6 +80,80 @@ pub struct DictState {
     pub popup_under_crt: bool,
 }
 
+fn load_installed_db<T>(
+    path: &Path,
+    label: &str,
+    open: impl FnOnce(&Path) -> anyhow::Result<T>,
+    read_meta: impl FnOnce(&T) -> anyhow::Result<DictMetadata>,
+) -> (Option<T>, Option<DictMetadata>) {
+    if !path.exists() {
+        return (None, None);
+    }
+    let database = match open(path) {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!("Failed to open {label} at {}: {e}", path.display());
+            return (None, None);
+        }
+    };
+    match read_meta(&database) {
+        Ok(meta) => {
+            tracing::info!(
+                "Loaded {label} '{}' (rev {}) with {} entries",
+                meta.title,
+                meta.revision,
+                meta.total_entries
+            );
+            (Some(database), Some(meta))
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Failed to read {label} metadata from {}: {e}",
+                path.display()
+            );
+            (None, None)
+        }
+    }
+}
+
+struct InstalledDbs {
+    db: Option<DictDatabase>,
+    meta: Option<DictMetadata>,
+    freq_db: Option<FreqDatabase>,
+    freq_meta: Option<DictMetadata>,
+    pitch_db: Option<PitchDatabase>,
+    pitch_meta: Option<DictMetadata>,
+}
+
+fn load_all_installed_dbs(dict_dir: &Path) -> InstalledDbs {
+    let (db, meta) = load_installed_db(
+        &dict_dir.join("jitendex.db"),
+        "Jitendex dictionary",
+        |p| DictDatabase::open(p),
+        |db| db.get_metadata(),
+    );
+    let (freq_db, freq_meta) = load_installed_db(
+        &dict_dir.join("jiten_freq.db"),
+        "Jiten frequency dictionary",
+        |p| FreqDatabase::open(p),
+        |db| db.get_metadata(),
+    );
+    let (pitch_db, pitch_meta) = load_installed_db(
+        &dict_dir.join("pitch.db"),
+        "pitch accent dictionary",
+        |p| PitchDatabase::open(p),
+        |db| db.get_metadata(),
+    );
+    InstalledDbs {
+        db,
+        meta,
+        freq_db,
+        freq_meta,
+        pitch_db,
+        pitch_meta,
+    }
+}
+
 impl DictState {
     pub fn new() -> Self {
         #[cfg(test)]
@@ -106,145 +180,66 @@ impl DictState {
     /// Creates a `DictState` rooted at `dict_dir`, optionally spawning remote version-check threads.
     pub fn with_dir(dict_dir: PathBuf, spawn_remote_checks: bool) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-
-        let db_path = dict_dir.join("jitendex.db");
-        let freq_db_path = dict_dir.join("jiten_freq.db");
-        let pitch_db_path = dict_dir.join("pitch.db");
-
-        let mut installed_metadata = None;
-        let mut db_handle = None;
-
-        if db_path.exists() {
-            match DictDatabase::open(&db_path) {
-                Ok(database) => match database.get_metadata() {
-                    Ok(meta) => {
-                        tracing::info!(
-                            "Loaded Jitendex dictionary '{}' (rev {}) with {} entries",
-                            meta.title,
-                            meta.revision,
-                            meta.total_entries
-                        );
-                        installed_metadata = Some(meta);
-                        db_handle = Some(database);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to read metadata from {}: {e}", db_path.display())
-                    }
-                },
-                Err(e) => tracing::warn!("Failed to open dictionary at {}: {e}", db_path.display()),
-            }
-        }
-
-        let mut installed_freq_metadata = None;
-        let mut freq_db_handle = None;
-
-        if freq_db_path.exists() {
-            match FreqDatabase::open(&freq_db_path) {
-                Ok(database) => match database.get_metadata() {
-                    Ok(meta) => {
-                        tracing::info!(
-                            "Loaded Jiten frequency dictionary '{}' (rev {}) with {} entries",
-                            meta.title,
-                            meta.revision,
-                            meta.total_entries
-                        );
-                        installed_freq_metadata = Some(meta);
-                        freq_db_handle = Some(database);
-                    }
-                    Err(e) => tracing::warn!(
-                        "Failed to read freq metadata from {}: {e}",
-                        freq_db_path.display()
-                    ),
-                },
-                Err(e) => tracing::warn!(
-                    "Failed to open freq dictionary at {}: {e}",
-                    freq_db_path.display()
-                ),
-            }
-        }
-
-        let mut installed_pitch_metadata = None;
-        let mut pitch_db_handle = None;
-
-        if pitch_db_path.exists() {
-            match PitchDatabase::open(&pitch_db_path) {
-                Ok(database) => match database.get_metadata() {
-                    Ok(meta) => {
-                        tracing::info!(
-                            "Loaded pitch accent dictionary '{}' (rev {}) with {} entries",
-                            meta.title,
-                            meta.revision,
-                            meta.total_entries
-                        );
-                        installed_pitch_metadata = Some(meta);
-                        pitch_db_handle = Some(database);
-                    }
-                    Err(e) => tracing::warn!(
-                        "Failed to read pitch metadata from {}: {e}",
-                        pitch_db_path.display()
-                    ),
-                },
-                Err(e) => tracing::warn!(
-                    "Failed to open pitch dictionary at {}: {e}",
-                    pitch_db_path.display()
-                ),
-            }
-        }
-
-        let is_checking_update = Arc::new(AtomicBool::new(false));
-        let is_syncing = Arc::new(AtomicBool::new(false));
-        let sync_progress = Arc::new(Mutex::new(None));
-
-        let is_checking_freq_update = Arc::new(AtomicBool::new(false));
-        let is_freq_syncing = Arc::new(AtomicBool::new(false));
-        let freq_sync_progress = Arc::new(Mutex::new(None));
-
-        let is_pitch_importing = Arc::new(AtomicBool::new(false));
-        let pitch_import_progress = Arc::new(Mutex::new(None));
-
-        // If not installed, mark update_available as true immediately
-        let update_available = installed_metadata.is_none();
-        let freq_update_available = installed_freq_metadata.is_none();
-
+        let loaded = load_all_installed_dbs(&dict_dir);
+        let state = Self::from_loaded(dict_dir, loaded, tx, rx);
         if spawn_remote_checks {
-            // Trigger background check for remote version
-            let current_rev = installed_metadata.as_ref().map(|m| m.revision.clone());
-            sync::spawn_check_version(current_rev, is_checking_update.clone(), tx.clone());
-
-            let current_freq_rev = installed_freq_metadata.as_ref().map(|m| m.revision.clone());
-            sync::spawn_check_freq_version(
-                current_freq_rev,
-                is_checking_freq_update.clone(),
-                tx.clone(),
-            );
+            state.spawn_startup_version_checks();
         }
+        state
+    }
 
+    fn from_loaded(
+        dict_dir: PathBuf,
+        loaded: InstalledDbs,
+        event_tx: Sender<DictEvent>,
+        event_rx: Receiver<DictEvent>,
+    ) -> Self {
+        let update_available = loaded.meta.is_none();
+        let freq_update_available = loaded.freq_meta.is_none();
         Self {
-            db: Arc::new(Mutex::new(db_handle)),
-            installed_metadata,
+            db: Arc::new(Mutex::new(loaded.db)),
+            installed_metadata: loaded.meta,
             remote_metadata: None,
             update_available,
-            is_checking_update,
-            is_syncing,
-            sync_progress,
-            freq_db: Arc::new(Mutex::new(freq_db_handle)),
-            installed_freq_metadata,
+            is_checking_update: Arc::new(AtomicBool::new(false)),
+            is_syncing: Arc::new(AtomicBool::new(false)),
+            sync_progress: Arc::new(Mutex::new(None)),
+            freq_db: Arc::new(Mutex::new(loaded.freq_db)),
+            installed_freq_metadata: loaded.freq_meta,
             remote_freq_metadata: None,
             freq_update_available,
-            is_checking_freq_update,
-            is_freq_syncing,
-            freq_sync_progress,
-            pitch_db: Arc::new(Mutex::new(pitch_db_handle)),
-            installed_pitch_metadata,
-            is_pitch_importing,
-            pitch_import_progress,
+            is_checking_freq_update: Arc::new(AtomicBool::new(false)),
+            is_freq_syncing: Arc::new(AtomicBool::new(false)),
+            freq_sync_progress: Arc::new(Mutex::new(None)),
+            pitch_db: Arc::new(Mutex::new(loaded.pitch_db)),
+            installed_pitch_metadata: loaded.pitch_meta,
+            is_pitch_importing: Arc::new(AtomicBool::new(false)),
+            pitch_import_progress: Arc::new(Mutex::new(None)),
             pitch_import_error: None,
             dict_dir,
-            event_tx: tx,
-            event_rx: Some(rx),
+            event_tx,
+            event_rx: Some(event_rx),
             popup: None,
             popup_under_crt: false,
         }
+    }
+
+    fn spawn_startup_version_checks(&self) {
+        let current_rev = self.installed_metadata.as_ref().map(|m| m.revision.clone());
+        sync::spawn_check_version(
+            current_rev,
+            self.is_checking_update.clone(),
+            self.event_tx.clone(),
+        );
+        let current_freq_rev = self
+            .installed_freq_metadata
+            .as_ref()
+            .map(|m| m.revision.clone());
+        sync::spawn_check_freq_version(
+            current_freq_rev,
+            self.is_checking_freq_update.clone(),
+            self.event_tx.clone(),
+        );
     }
 
     /// Reopens the primary Jitendex database from `dict_dir`, validates its metadata, swaps the
@@ -423,10 +418,11 @@ impl Default for DictState {
 
 /// Resolves standard directory path for storing dictionary files (~/.config/michadame/dict).
 pub fn resolve_dict_directory() -> PathBuf {
-    if let Ok(config_path) = confy::get_configuration_file_path("michadame", None) {
-        if let Some(parent) = config_path.parent() {
-            return parent.join("dict");
-        }
+    if let Some(parent) = confy::get_configuration_file_path("michadame", None)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        return parent.join("dict");
     }
     if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home)

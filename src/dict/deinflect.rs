@@ -72,6 +72,30 @@ pub struct Deinflector {
     reasons: Vec<ReasonGroup>,
 }
 
+impl Default for Deinflector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn combine_rule_flags(tags: &[String]) -> u32 {
+    tags.iter().fold(0, |acc, tag| acc | parse_rule_flags(tag))
+}
+
+fn apply_variant(current: &DeinflectionCandidate, variant: &VariantRule) -> Option<String> {
+    if current.rules != 0 && (current.rules & variant.rules_in) == 0 {
+        return None;
+    }
+    let prefix = current.term.strip_suffix(&variant.kana_in)?;
+    if prefix.is_empty() && variant.kana_out.is_empty() {
+        return None;
+    }
+    let mut new_term = String::with_capacity(prefix.len() + variant.kana_out.len());
+    new_term.push_str(prefix);
+    new_term.push_str(&variant.kana_out);
+    Some(new_term)
+}
+
 impl Deinflector {
     pub fn new() -> Self {
         let raw_json = include_str!("deinflect_data.json");
@@ -85,33 +109,48 @@ impl Deinflector {
 
     pub fn from_json(json_str: &str) -> Result<Self, serde_json::Error> {
         let parsed: BTreeMap<String, Vec<RawRule>> = serde_json::from_str(json_str)?;
-        let mut reasons = Vec::with_capacity(parsed.len());
-
-        for (reason_name, raw_variants) in parsed {
-            let mut variants = Vec::with_capacity(raw_variants.len());
-            for r in raw_variants {
-                let mut r_in = 0;
-                for tag in &r.rules_in {
-                    r_in |= parse_rule_flags(tag);
-                }
-                let mut r_out = 0;
-                for tag in &r.rules_out {
-                    r_out |= parse_rule_flags(tag);
-                }
-                variants.push(VariantRule {
-                    kana_in: r.kana_in,
-                    kana_out: r.kana_out,
-                    rules_in: r_in,
-                    rules_out: r_out,
-                });
-            }
-            reasons.push(ReasonGroup {
-                reason: reason_name,
-                variants,
-            });
-        }
+        let reasons = parsed
+            .into_iter()
+            .map(|(reason, raw_variants)| {
+                let variants = raw_variants
+                    .into_iter()
+                    .map(|r| VariantRule {
+                        kana_in: r.kana_in,
+                        kana_out: r.kana_out,
+                        rules_in: combine_rule_flags(&r.rules_in),
+                        rules_out: combine_rule_flags(&r.rules_out),
+                    })
+                    .collect();
+                ReasonGroup { reason, variants }
+            })
+            .collect();
 
         Ok(Self { reasons })
+    }
+
+    fn expand_candidate(
+        &self,
+        current: &DeinflectionCandidate,
+        visited: &mut HashSet<(String, u32)>,
+        results: &mut Vec<DeinflectionCandidate>,
+    ) {
+        for group in &self.reasons {
+            let clean_reason = group.reason.trim_start_matches('-');
+            for variant in &group.variants {
+                let Some(new_term) = apply_variant(current, variant) else {
+                    continue;
+                };
+                if visited.insert((new_term.clone(), variant.rules_out)) {
+                    let mut reasons = current.reasons.clone();
+                    reasons.push(clean_reason.to_string());
+                    results.push(DeinflectionCandidate {
+                        term: new_term,
+                        rules: variant.rules_out,
+                        reasons,
+                    });
+                }
+            }
+        }
     }
 
     /// Deconjugates a Japanese word or expression into candidate base forms
@@ -122,9 +161,7 @@ impl Deinflector {
             rules: 0,
             reasons: Vec::new(),
         }];
-
-        let mut visited = HashSet::new();
-        visited.insert((source.to_string(), 0));
+        let mut visited = HashSet::from([(source.to_string(), 0)]);
 
         let mut i = 0;
         while i < results.len() {
@@ -133,53 +170,10 @@ impl Deinflector {
 
             // A bare masu stem only resolves directly to its dictionary base verb
             // and should not chain into further deinflection steps (e.g. potential or -iru).
-            if current.reasons.last().map(|s| s.as_str()) == Some("masu stem") {
+            if current.reasons.last().map(String::as_str) == Some("masu stem") {
                 continue;
             }
-
-            for group in &self.reasons {
-                for variant in &group.variants {
-                    if current.rules != 0 && (current.rules & variant.rules_in) == 0 {
-                        continue;
-                    }
-                    if !current.term.ends_with(&variant.kana_in) {
-                        continue;
-                    }
-
-                    // Check character count rather than byte count
-                    let term_char_count = current.term.chars().count();
-                    let in_char_count = variant.kana_in.chars().count();
-                    let out_char_count = variant.kana_out.chars().count();
-
-                    if term_char_count < in_char_count {
-                        continue;
-                    }
-
-                    let new_char_count = term_char_count - in_char_count + out_char_count;
-                    if new_char_count == 0 {
-                        continue;
-                    }
-
-                    // Build new candidate term
-                    let prefix_byte_len = current.term.len() - variant.kana_in.len();
-                    let mut new_term = current.term[..prefix_byte_len].to_string();
-                    new_term.push_str(&variant.kana_out);
-
-                    let key = (new_term.clone(), variant.rules_out);
-                    if visited.insert(key) {
-                        let mut new_reasons = current.reasons.clone();
-                        // Format clean reason (e.g. remove leading dash)
-                        let clean_reason = group.reason.trim_start_matches('-').to_string();
-                        new_reasons.push(clean_reason);
-
-                        results.push(DeinflectionCandidate {
-                            term: new_term,
-                            rules: variant.rules_out,
-                            reasons: new_reasons,
-                        });
-                    }
-                }
-            }
+            self.expand_candidate(&current, &mut visited, &mut results);
         }
 
         results

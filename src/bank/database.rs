@@ -13,7 +13,7 @@ pub struct BankEntryMeta {
     pub term: String,
     pub reading: String,
     pub definition_text: String,
-    /// Serialized dictionary entry (see `bank::entry_from_json`).
+    /// Serialized dictionary entry (see `bank::entry_from_meta`).
     pub definition_json: String,
     pub sentence: String,
     /// Character range `[start, end)` of the mined word within `sentence`.
@@ -29,6 +29,23 @@ impl BankEntryMeta {
     /// Lowercased copy of `self.tag` for allocation-free substring filtering.
     pub fn compute_tag_lower(&self) -> Option<String> {
         self.tag.as_deref().map(str::to_lowercase)
+    }
+
+    /// Constructs listing metadata from an inserted `NewBankEntry` and its assigned SQLite row ID.
+    pub(crate) fn from_new_entry(id: i64, entry: &NewBankEntry) -> Self {
+        Self {
+            id,
+            created_at: entry.created_at,
+            term: entry.term.clone(),
+            reading: entry.reading.clone(),
+            definition_text: entry.definition_text.clone(),
+            definition_json: entry.definition_json.clone(),
+            sentence: entry.sentence.clone(),
+            word_range: entry.word_range,
+            has_screenshot: entry.screenshot.is_some(),
+            tag: entry.tag.clone(),
+            twitch_clip_url: entry.twitch_clip_url.clone(),
+        }
     }
 }
 
@@ -74,6 +91,257 @@ pub struct NewCustomName {
     pub notes: Option<String>,
 }
 
+/// Well-known keys stored in the `bank_metadata` key-value table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BankMetaKey {
+    PitchBackfillRevision,
+}
+
+impl BankMetaKey {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PitchBackfillRevision => "pitch_backfill_revision",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BankTable {
+    MinedWords,
+}
+
+impl BankTable {
+    fn as_sql_name(self) -> &'static str {
+        match self {
+            Self::MinedWords => "mined_words",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MediaColumn {
+    Thumbnail,
+    Screenshot,
+}
+
+impl MediaColumn {
+    fn select_sql(self) -> &'static str {
+        match self {
+            Self::Thumbnail => "SELECT thumbnail FROM mined_word_media WHERE word_id = ?1",
+            Self::Screenshot => "SELECT screenshot FROM mined_word_media WHERE word_id = ?1",
+        }
+    }
+}
+
+struct ColumnMigration {
+    column: &'static str,
+    alter_sql: &'static str,
+}
+
+const CREATE_METADATA_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS bank_metadata (
+     key   TEXT PRIMARY KEY,
+     value TEXT NOT NULL
+ );";
+
+const CREATE_CORE_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS mined_words (
+     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+     created_at       INTEGER NOT NULL,
+     term             TEXT NOT NULL,
+     reading          TEXT NOT NULL,
+     definition_text  TEXT NOT NULL,
+     definition_json  TEXT NOT NULL,
+     sentence         TEXT NOT NULL,
+     word_start       INTEGER NOT NULL,
+     word_end         INTEGER NOT NULL,
+     source_text      TEXT NOT NULL,
+     has_screenshot   INTEGER NOT NULL DEFAULT 0,
+     tag              TEXT,
+     twitch_clip_url  TEXT,
+     request_id       INTEGER,
+     sequence         INTEGER
+ );
+ CREATE TABLE IF NOT EXISTS mined_word_media (
+     word_id    INTEGER PRIMARY KEY,
+     screenshot BLOB,
+     thumbnail  BLOB
+ );";
+
+const CREATE_INDEXES_AND_NAMES_SQL: &str = "DROP INDEX IF EXISTS idx_mined_words_created;
+ CREATE INDEX IF NOT EXISTS idx_mined_words_created_id
+     ON mined_words(created_at DESC, id DESC);
+ CREATE INDEX IF NOT EXISTS idx_mined_words_tag ON mined_words(tag);
+ CREATE INDEX IF NOT EXISTS idx_mined_words_request_id ON mined_words(request_id);
+ CREATE TABLE IF NOT EXISTS custom_names (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     created_at INTEGER NOT NULL,
+     kanji      TEXT NOT NULL,
+     furigana   TEXT NOT NULL,
+     source_tag TEXT,
+     notes      TEXT
+ );
+ CREATE INDEX IF NOT EXISTS idx_custom_names_kanji ON custom_names(kanji);
+ CREATE INDEX IF NOT EXISTS idx_custom_names_furigana ON custom_names(furigana);
+ CREATE INDEX IF NOT EXISTS idx_custom_names_created ON custom_names(created_at DESC);";
+
+const MIGRATE_LEGACY_INLINE_MEDIA_SQL: &str = "CREATE TABLE IF NOT EXISTS mined_word_media (
+     word_id    INTEGER PRIMARY KEY,
+     screenshot BLOB,
+     thumbnail  BLOB
+ );
+ INSERT OR REPLACE INTO mined_word_media (word_id, screenshot, thumbnail)
+ SELECT id, screenshot, thumbnail
+ FROM mined_words
+ WHERE screenshot IS NOT NULL OR thumbnail IS NOT NULL;
+ DROP TABLE IF EXISTS mined_words_v2;
+ CREATE TABLE mined_words_v2 (
+     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+     created_at       INTEGER NOT NULL,
+     term             TEXT NOT NULL,
+     reading          TEXT NOT NULL,
+     definition_text  TEXT NOT NULL,
+     definition_json  TEXT NOT NULL,
+     sentence         TEXT NOT NULL,
+     word_start       INTEGER NOT NULL,
+     word_end         INTEGER NOT NULL,
+     source_text      TEXT NOT NULL,
+     has_screenshot   INTEGER NOT NULL DEFAULT 0,
+     tag              TEXT,
+     twitch_clip_url  TEXT,
+     request_id       INTEGER,
+     sequence         INTEGER
+ );
+ INSERT INTO mined_words_v2 (
+     id, created_at, term, reading, definition_text, definition_json,
+     sentence, word_start, word_end, source_text, has_screenshot,
+     tag, twitch_clip_url, request_id, sequence
+ )
+ SELECT
+     id, created_at, term, reading, definition_text, definition_json,
+     sentence, word_start, word_end, source_text,
+     CASE WHEN screenshot IS NOT NULL THEN 1 ELSE 0 END,
+     tag, twitch_clip_url, request_id, NULL
+ FROM mined_words;
+ DROP TABLE mined_words;
+ ALTER TABLE mined_words_v2 RENAME TO mined_words;
+ CREATE INDEX IF NOT EXISTS idx_mined_words_created_id
+     ON mined_words(created_at DESC, id DESC);
+ CREATE INDEX IF NOT EXISTS idx_mined_words_tag
+     ON mined_words(tag);
+ CREATE INDEX IF NOT EXISTS idx_mined_words_request_id
+     ON mined_words(request_id);";
+
+const INSERT_MINED_WORD_SQL: &str =
+    "INSERT INTO mined_words (created_at, term, reading, definition_text, definition_json,
+         sentence, word_start, word_end, source_text, has_screenshot, tag, twitch_clip_url,
+         request_id, sequence)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+
+const LEGACY_PRE_SPLIT_MIGRATIONS: &[ColumnMigration] = &[
+    ColumnMigration {
+        column: "tag",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN tag TEXT;",
+    },
+    ColumnMigration {
+        column: "twitch_clip_url",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN twitch_clip_url TEXT;",
+    },
+    ColumnMigration {
+        column: "request_id",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN request_id INTEGER;",
+    },
+];
+
+const MINED_WORDS_MIGRATIONS: &[ColumnMigration] = &[
+    ColumnMigration {
+        column: "has_screenshot",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN has_screenshot INTEGER NOT NULL DEFAULT 0;",
+    },
+    ColumnMigration {
+        column: "tag",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN tag TEXT;",
+    },
+    ColumnMigration {
+        column: "twitch_clip_url",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN twitch_clip_url TEXT;",
+    },
+    ColumnMigration {
+        column: "request_id",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN request_id INTEGER;",
+    },
+    ColumnMigration {
+        column: "sequence",
+        alter_sql: "ALTER TABLE mined_words ADD COLUMN sequence INTEGER;",
+    },
+];
+
+fn configure_connection(conn: &Connection) -> Result<()> {
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(())
+}
+
+fn backup_legacy_database(path: &Path, conn: &Connection) -> Result<()> {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".pre_media_split.bak");
+    let bak_path = Path::new(&bak);
+    if !bak_path.exists() {
+        std::fs::copy(path, bak_path)
+            .with_context(|| format!("backing up {} to {}", path.display(), bak_path.display()))?;
+    }
+    Ok(())
+}
+
+fn query_mined_words_sequence(conn: &Connection) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'mined_words'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn restore_mined_words_sequence(conn: &Connection, prev_seq: i64) -> Result<()> {
+    match query_mined_words_sequence(conn)? {
+        Some(cur) if cur < prev_seq => {
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'mined_words'",
+                params![prev_seq],
+            )?;
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('mined_words', ?1)",
+                params![prev_seq],
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn row_to_entry_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<BankEntryMeta> {
+    Ok(BankEntryMeta {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        term: row.get(2)?,
+        reading: row.get(3)?,
+        definition_text: row.get(4)?,
+        sentence: row.get(5)?,
+        word_range: (
+            row.get::<_, i64>(6)? as usize,
+            row.get::<_, i64>(7)? as usize,
+        ),
+        has_screenshot: row.get(8)?,
+        definition_json: row.get(9)?,
+        tag: row.get(10)?,
+        twitch_clip_url: row.get(11)?,
+    })
+}
+
 pub struct BankDatabase {
     conn: Connection,
 }
@@ -88,16 +356,8 @@ impl BankDatabase {
         }
         let existed_on_disk = path.exists();
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        if existed_on_disk && Self::has_column(&conn, "mined_words", "screenshot")? {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            let mut bak = path.as_os_str().to_os_string();
-            bak.push(".pre_media_split.bak");
-            let bak_path = Path::new(&bak);
-            if !bak_path.exists() {
-                std::fs::copy(path, bak_path).with_context(|| {
-                    format!("backing up {} to {}", path.display(), bak_path.display())
-                })?;
-            }
+        if existed_on_disk && Self::has_column(&conn, BankTable::MinedWords, "screenshot")? {
+            backup_legacy_database(path, &conn)?;
         }
         Self::from_conn(conn)
     }
@@ -108,110 +368,40 @@ impl BankDatabase {
         Self::from_conn(Connection::open_in_memory()?)
     }
 
-    fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-        let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1");
+    fn has_column(conn: &Connection, table: BankTable, column: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT 1 FROM pragma_table_info('{}') WHERE name = ?1",
+            table.as_sql_name()
+        );
         Ok(conn.prepare(&sql)?.exists(params![column])?)
     }
 
-    fn migrate_legacy_inline_media(conn: &Connection) -> Result<()> {
-        if !Self::has_column(conn, "mined_words", "tag")? {
-            conn.execute_batch("ALTER TABLE mined_words ADD COLUMN tag TEXT;")?;
-        }
-        if !Self::has_column(conn, "mined_words", "twitch_clip_url")? {
-            conn.execute_batch("ALTER TABLE mined_words ADD COLUMN twitch_clip_url TEXT;")?;
-        }
-        if !Self::has_column(conn, "mined_words", "request_id")? {
-            conn.execute_batch("ALTER TABLE mined_words ADD COLUMN request_id INTEGER;")?;
-        }
-
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let mig_res = (|| -> Result<()> {
-            let prev_seq: Option<i64> = conn
-                .query_row(
-                    "SELECT seq FROM sqlite_sequence WHERE name = 'mined_words'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap_or(None);
-
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS mined_word_media (
-                     word_id    INTEGER PRIMARY KEY,
-                     screenshot BLOB,
-                     thumbnail  BLOB
-                 );
-                 INSERT OR REPLACE INTO mined_word_media (word_id, screenshot, thumbnail)
-                 SELECT id, screenshot, thumbnail
-                 FROM mined_words
-                 WHERE screenshot IS NOT NULL OR thumbnail IS NOT NULL;
-                 DROP TABLE IF EXISTS mined_words_v2;
-                 CREATE TABLE mined_words_v2 (
-                     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                     created_at       INTEGER NOT NULL,
-                     term             TEXT NOT NULL,
-                     reading          TEXT NOT NULL,
-                     definition_text  TEXT NOT NULL,
-                     definition_json  TEXT NOT NULL,
-                     sentence         TEXT NOT NULL,
-                     word_start       INTEGER NOT NULL,
-                     word_end         INTEGER NOT NULL,
-                     source_text      TEXT NOT NULL,
-                     has_screenshot   INTEGER NOT NULL DEFAULT 0,
-                     tag              TEXT,
-                     twitch_clip_url  TEXT,
-                     request_id       INTEGER,
-                     sequence         INTEGER
-                 );
-                 INSERT INTO mined_words_v2 (
-                     id, created_at, term, reading, definition_text, definition_json,
-                     sentence, word_start, word_end, source_text, has_screenshot,
-                     tag, twitch_clip_url, request_id, sequence
-                 )
-                 SELECT
-                     id, created_at, term, reading, definition_text, definition_json,
-                     sentence, word_start, word_end, source_text,
-                     CASE WHEN screenshot IS NOT NULL THEN 1 ELSE 0 END,
-                     tag, twitch_clip_url, request_id, NULL
-                 FROM mined_words;
-                 DROP TABLE mined_words;
-                 ALTER TABLE mined_words_v2 RENAME TO mined_words;
-                 CREATE INDEX IF NOT EXISTS idx_mined_words_created_id
-                     ON mined_words(created_at DESC, id DESC);
-                 CREATE INDEX IF NOT EXISTS idx_mined_words_tag
-                     ON mined_words(tag);
-                 CREATE INDEX IF NOT EXISTS idx_mined_words_request_id
-                     ON mined_words(request_id);",
-            )?;
-
-            if let Some(seq) = prev_seq {
-                let current_seq: Option<i64> = conn
-                    .query_row(
-                        "SELECT seq FROM sqlite_sequence WHERE name = 'mined_words'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match current_seq {
-                    Some(cur) if cur < seq => {
-                        conn.execute(
-                            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'mined_words'",
-                            params![seq],
-                        )?;
-                    }
-                    None => {
-                        conn.execute(
-                            "INSERT INTO sqlite_sequence (name, seq) VALUES ('mined_words', ?1)",
-                            params![seq],
-                        )?;
-                    }
-                    _ => {}
-                }
+    fn ensure_columns(
+        conn: &Connection,
+        table: BankTable,
+        migrations: &[ColumnMigration],
+    ) -> Result<()> {
+        for migration in migrations {
+            if !Self::has_column(conn, table, migration.column)? {
+                conn.execute_batch(migration.alter_sql)?;
             }
-            Ok(())
-        })();
+        }
+        Ok(())
+    }
 
-        match mig_res {
+    fn run_legacy_media_migration_body(conn: &Connection) -> Result<()> {
+        let prev_seq = query_mined_words_sequence(conn).unwrap_or(None);
+        conn.execute_batch(MIGRATE_LEGACY_INLINE_MEDIA_SQL)?;
+        if let Some(seq) = prev_seq {
+            restore_mined_words_sequence(conn, seq)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_legacy_inline_media(conn: &Connection) -> Result<()> {
+        Self::ensure_columns(conn, BankTable::MinedWords, LEGACY_PRE_SPLIT_MIGRATIONS)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        match Self::run_legacy_media_migration_body(conn) {
             Ok(()) => {
                 conn.execute_batch("COMMIT;")?;
                 Ok(())
@@ -223,83 +413,19 @@ impl BankDatabase {
         }
     }
 
-    fn from_conn(conn: Connection) -> Result<Self> {
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS bank_metadata (
-                 key   TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );",
-        )?;
-
-        if Self::has_column(&conn, "mined_words", "screenshot")? {
-            Self::migrate_legacy_inline_media(&conn)?;
-        } else {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS mined_words (
-                     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                     created_at       INTEGER NOT NULL,
-                     term             TEXT NOT NULL,
-                     reading          TEXT NOT NULL,
-                     definition_text  TEXT NOT NULL,
-                     definition_json  TEXT NOT NULL,
-                     sentence         TEXT NOT NULL,
-                     word_start       INTEGER NOT NULL,
-                     word_end         INTEGER NOT NULL,
-                     source_text      TEXT NOT NULL,
-                     has_screenshot   INTEGER NOT NULL DEFAULT 0,
-                     tag              TEXT,
-                     twitch_clip_url  TEXT,
-                     request_id       INTEGER,
-                     sequence         INTEGER
-                 );
-                 CREATE TABLE IF NOT EXISTS mined_word_media (
-                     word_id    INTEGER PRIMARY KEY,
-                     screenshot BLOB,
-                     thumbnail  BLOB
-                 );",
-            )?;
-            if !Self::has_column(&conn, "mined_words", "has_screenshot")? {
-                conn.execute_batch(
-                    "ALTER TABLE mined_words ADD COLUMN has_screenshot INTEGER NOT NULL DEFAULT 0;",
-                )?;
-            }
-            if !Self::has_column(&conn, "mined_words", "tag")? {
-                conn.execute_batch("ALTER TABLE mined_words ADD COLUMN tag TEXT;")?;
-            }
-            if !Self::has_column(&conn, "mined_words", "twitch_clip_url")? {
-                conn.execute_batch("ALTER TABLE mined_words ADD COLUMN twitch_clip_url TEXT;")?;
-            }
-            if !Self::has_column(&conn, "mined_words", "request_id")? {
-                conn.execute_batch("ALTER TABLE mined_words ADD COLUMN request_id INTEGER;")?;
-            }
-            if !Self::has_column(&conn, "mined_words", "sequence")? {
-                conn.execute_batch("ALTER TABLE mined_words ADD COLUMN sequence INTEGER;")?;
-            }
+    fn ensure_mined_words_schema(conn: &Connection) -> Result<()> {
+        if Self::has_column(conn, BankTable::MinedWords, "screenshot")? {
+            return Self::migrate_legacy_inline_media(conn);
         }
+        conn.execute_batch(CREATE_CORE_TABLES_SQL)?;
+        Self::ensure_columns(conn, BankTable::MinedWords, MINED_WORDS_MIGRATIONS)
+    }
 
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_mined_words_created;
-             CREATE INDEX IF NOT EXISTS idx_mined_words_created_id
-                 ON mined_words(created_at DESC, id DESC);
-             CREATE INDEX IF NOT EXISTS idx_mined_words_tag ON mined_words(tag);
-             CREATE INDEX IF NOT EXISTS idx_mined_words_request_id ON mined_words(request_id);
-             CREATE TABLE IF NOT EXISTS custom_names (
-                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                 created_at INTEGER NOT NULL,
-                 kanji      TEXT NOT NULL,
-                 furigana   TEXT NOT NULL,
-                 source_tag TEXT,
-                 notes      TEXT
-             );
-             CREATE INDEX IF NOT EXISTS idx_custom_names_kanji ON custom_names(kanji);
-             CREATE INDEX IF NOT EXISTS idx_custom_names_furigana ON custom_names(furigana);
-             CREATE INDEX IF NOT EXISTS idx_custom_names_created ON custom_names(created_at DESC);",
-        )?;
+    fn from_conn(conn: Connection) -> Result<Self> {
+        configure_connection(&conn)?;
+        conn.execute_batch(CREATE_METADATA_TABLE_SQL)?;
+        Self::ensure_mined_words_schema(&conn)?;
+        conn.execute_batch(CREATE_INDEXES_AND_NAMES_SQL)?;
         Ok(Self { conn })
     }
 
@@ -309,10 +435,7 @@ impl BankDatabase {
         let has_screenshot = i64::from(entry.screenshot.is_some());
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO mined_words (created_at, term, reading, definition_text, definition_json,
-                 sentence, word_start, word_end, source_text, has_screenshot, tag, twitch_clip_url,
-                 request_id, sequence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            INSERT_MINED_WORD_SQL,
             params![
                 entry.created_at,
                 entry.term,
@@ -333,25 +456,12 @@ impl BankDatabase {
         let id = tx.last_insert_rowid();
         if entry.screenshot.is_some() || entry.thumbnail.is_some() {
             tx.execute(
-                "INSERT INTO mined_word_media (word_id, screenshot, thumbnail)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT INTO mined_word_media (word_id, screenshot, thumbnail) VALUES (?1, ?2, ?3)",
                 params![id, entry.screenshot, entry.thumbnail],
             )?;
         }
         tx.commit()?;
-        Ok(BankEntryMeta {
-            id,
-            created_at: entry.created_at,
-            term: entry.term.clone(),
-            reading: entry.reading.clone(),
-            definition_text: entry.definition_text.clone(),
-            definition_json: entry.definition_json.clone(),
-            sentence: entry.sentence.clone(),
-            word_range: entry.word_range,
-            has_screenshot: entry.screenshot.is_some(),
-            tag: entry.tag.clone(),
-            twitch_clip_url: entry.twitch_clip_url.clone(),
-        })
+        Ok(BankEntryMeta::from_new_entry(id, entry))
     }
 
     /// Lists all entries, most recent first.
@@ -371,26 +481,7 @@ impl BankDatabase {
                     has_screenshot != 0, definition_json, tag, twitch_clip_url, sequence
              FROM mined_words ORDER BY created_at DESC, id DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let meta = BankEntryMeta {
-                id: row.get(0)?,
-                created_at: row.get(1)?,
-                term: row.get(2)?,
-                reading: row.get(3)?,
-                definition_text: row.get(4)?,
-                sentence: row.get(5)?,
-                word_range: (
-                    row.get::<_, i64>(6)? as usize,
-                    row.get::<_, i64>(7)? as usize,
-                ),
-                has_screenshot: row.get(8)?,
-                definition_json: row.get(9)?,
-                tag: row.get(10)?,
-                twitch_clip_url: row.get(11)?,
-            };
-            let sequence: Option<i64> = row.get(12)?;
-            Ok((meta, sequence))
-        })?;
+        let rows = stmt.query_map([], |row| Ok((row_to_entry_meta(row)?, row.get(12)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -411,40 +502,35 @@ impl BankDatabase {
         Ok(())
     }
 
-    pub(crate) fn get_meta_value(&self, key: &str) -> Result<Option<String>> {
+    pub(crate) fn get_meta_value(&self, key: BankMetaKey) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT value FROM bank_metadata WHERE key = ?1",
-                params![key],
+                params![key.as_str()],
                 |row| row.get(0),
             )
             .optional()?)
     }
 
-    pub(crate) fn set_meta_value(&self, key: &str, val: &str) -> Result<()> {
+    pub(crate) fn set_meta_value(&self, key: BankMetaKey, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO bank_metadata (key, value) VALUES (?1, ?2)",
-            params![key, val],
+            params![key.as_str(), value],
         )?;
         Ok(())
     }
 
     pub fn thumbnail(&self, id: i64) -> Result<Option<Vec<u8>>> {
-        self.blob(id, "thumbnail")
+        self.blob(id, MediaColumn::Thumbnail)
     }
 
     pub fn screenshot(&self, id: i64) -> Result<Option<Vec<u8>>> {
-        self.blob(id, "screenshot")
+        self.blob(id, MediaColumn::Screenshot)
     }
 
-    fn blob(&self, id: i64, column: &str) -> Result<Option<Vec<u8>>> {
-        let sql = match column {
-            "thumbnail" => "SELECT thumbnail FROM mined_word_media WHERE word_id = ?1",
-            "screenshot" => "SELECT screenshot FROM mined_word_media WHERE word_id = ?1",
-            _ => anyhow::bail!("invalid media column: {column}"),
-        };
-        let mut stmt = self.conn.prepare_cached(sql)?;
+    fn blob(&self, id: i64, column: MediaColumn) -> Result<Option<Vec<u8>>> {
+        let mut stmt = self.conn.prepare_cached(column.select_sql())?;
         Ok(stmt
             .query_row(params![id], |row| row.get::<_, Option<Vec<u8>>>(0))
             .optional()?
@@ -893,7 +979,9 @@ mod tests {
         // Verify backup still has the original legacy inline schema & data
         {
             let bak_conn = Connection::open(&bak_path).unwrap();
-            assert!(BankDatabase::has_column(&bak_conn, "mined_words", "screenshot").unwrap());
+            assert!(
+                BankDatabase::has_column(&bak_conn, BankTable::MinedWords, "screenshot").unwrap()
+            );
             let bak_shot: Vec<u8> = bak_conn
                 .query_row("SELECT screenshot FROM mined_words WHERE id = 1", [], |r| {
                     r.get(0)
@@ -903,10 +991,12 @@ mod tests {
         }
 
         // Verify migrated schema no longer has inline BLOB columns on mined_words
-        assert!(!BankDatabase::has_column(&db.conn, "mined_words", "screenshot").unwrap());
-        assert!(!BankDatabase::has_column(&db.conn, "mined_words", "thumbnail").unwrap());
-        assert!(BankDatabase::has_column(&db.conn, "mined_words", "has_screenshot").unwrap());
-        assert!(BankDatabase::has_column(&db.conn, "mined_words", "sequence").unwrap());
+        assert!(!BankDatabase::has_column(&db.conn, BankTable::MinedWords, "screenshot").unwrap());
+        assert!(!BankDatabase::has_column(&db.conn, BankTable::MinedWords, "thumbnail").unwrap());
+        assert!(
+            BankDatabase::has_column(&db.conn, BankTable::MinedWords, "has_screenshot").unwrap()
+        );
+        assert!(BankDatabase::has_column(&db.conn, BankTable::MinedWords, "sequence").unwrap());
 
         // Verify list_meta, screenshot, thumbnail
         let list = db.list_meta().unwrap();

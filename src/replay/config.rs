@@ -86,34 +86,10 @@ impl AudioFilterConfig {
         self.preset = preset;
         match preset {
             FilterPreset::DreamcastNtsc => {
-                self.denoise_backend = DenoiseBackend::Afftdn;
-                self.denoise_reduction_db = 12.0;
-                self.denoise_noise_floor_db = -50.0;
-                self.denoise_track_noise = false;
-                self.denoise_gain_smooth = 0;
-                self.hum_filter = HumFilterMode::HarmonicNotch60Hz;
-                self.crt_notch = true;
-                self.crt_freq = 15734.26;
-                self.rumble_filter = true;
-                self.treble_bypass = true;
-                self.treble_crossover_hz = 4000.0;
-                self.gate = true;
-                self.gate_threshold_db = -50.0;
+                self.apply_console_preset(HumFilterMode::HarmonicNotch60Hz, 15734.26);
             }
             FilterPreset::ConsolePal => {
-                self.denoise_backend = DenoiseBackend::Afftdn;
-                self.denoise_reduction_db = 12.0;
-                self.denoise_noise_floor_db = -50.0;
-                self.denoise_track_noise = false;
-                self.denoise_gain_smooth = 0;
-                self.hum_filter = HumFilterMode::HarmonicNotch50Hz;
-                self.crt_notch = true;
-                self.crt_freq = 15625.0;
-                self.rumble_filter = true;
-                self.treble_bypass = true;
-                self.treble_crossover_hz = 4000.0;
-                self.gate = true;
-                self.gate_threshold_db = -50.0;
+                self.apply_console_preset(HumFilterMode::HarmonicNotch50Hz, 15625.0);
             }
             FilterPreset::MainsHum60 => {
                 self.denoise_backend = DenoiseBackend::Disabled;
@@ -136,77 +112,96 @@ impl AudioFilterConfig {
         }
     }
 
+    fn apply_console_preset(&mut self, hum_filter: HumFilterMode, crt_freq: f32) {
+        self.denoise_backend = DenoiseBackend::Afftdn;
+        self.denoise_reduction_db = 12.0;
+        self.denoise_noise_floor_db = -50.0;
+        self.denoise_track_noise = false;
+        self.denoise_gain_smooth = 0;
+        self.hum_filter = hum_filter;
+        self.crt_notch = true;
+        self.crt_freq = crt_freq;
+        self.rumble_filter = true;
+        self.treble_bypass = true;
+        self.treble_crossover_hz = 4000.0;
+        self.gate = true;
+        self.gate_threshold_db = -50.0;
+    }
+
     pub fn build_filter_spec(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        let mut stages = Vec::new();
-        if self.rumble_filter {
-            stages.push("40 Hz HPF".to_string());
-        }
-        match self.hum_filter {
-            HumFilterMode::HarmonicNotch60Hz => {
-                stages.push("60 Hz Multi-Notch (Harmonics)".to_string())
-            }
-            HumFilterMode::HarmonicNotch50Hz => {
-                stages.push("50 Hz Multi-Notch (Harmonics)".to_string())
-            }
-            HumFilterMode::SingleNotch60Hz => stages.push("60 Hz Single Notch".to_string()),
-            HumFilterMode::SingleNotch50Hz => stages.push("50 Hz Single Notch".to_string()),
-            HumFilterMode::Custom => stages.push(format!("{:.1} Hz Single Notch", self.hum_freq)),
-            HumFilterMode::Disabled => {}
-        }
-        if self.crt_notch {
-            stages.push(format!("{:.0} Hz CRT Notch", self.crt_freq));
-        }
-        match self.denoise_backend {
-            DenoiseBackend::Afftdn => {
-                let track_str = if self.denoise_track_noise {
-                    ", tracking"
-                } else {
-                    ""
-                };
-                if self.treble_bypass {
-                    stages.push(format!(
-                        "FFmpeg afftdn (-{:.0}dB, nf={:.0}dB, gs={}{}, <{:.0}Hz)",
-                        self.denoise_reduction_db,
-                        self.denoise_noise_floor_db,
-                        self.denoise_gain_smooth,
-                        track_str,
-                        self.treble_crossover_hz
-                    ));
-                } else {
-                    stages.push(format!(
-                        "FFmpeg afftdn (-{:.0}dB, nf={:.0}dB, gs={}{})",
-                        self.denoise_reduction_db,
-                        self.denoise_noise_floor_db,
-                        self.denoise_gain_smooth,
-                        track_str
-                    ));
-                }
-            }
-            DenoiseBackend::Rnnoise => {
-                if self.treble_bypass {
-                    stages.push(format!("RNNoise (<{:.0}Hz)", self.treble_crossover_hz));
-                } else {
-                    stages.push("RNNoise (nnnoiseless)".to_string());
-                }
-            }
-            DenoiseBackend::Disabled => {}
-        }
-        if self.treble_bypass && self.denoise_backend != DenoiseBackend::Disabled {
-            stages.push(format!(
-                "Treble Bypass (>{:.0}Hz Retained)",
-                self.treble_crossover_hz
-            ));
-        }
-        if self.gate {
-            stages.push(format!("Gate ({:.0} dBFS)", self.gate_threshold_db));
-        }
+        let stages: Vec<String> = [
+            self.rumble_filter.then(|| "40 Hz HPF".to_string()),
+            self.hum_filter_stage_label(),
+            self.crt_notch
+                .then(|| format!("{:.0} Hz CRT Notch", self.crt_freq)),
+            self.denoise_stage_label(),
+            (self.treble_bypass && self.denoise_backend != DenoiseBackend::Disabled).then(|| {
+                format!(
+                    "Treble Bypass (>{:.0}Hz Retained)",
+                    self.treble_crossover_hz
+                )
+            }),
+            self.gate
+                .then(|| format!("Gate ({:.0} dBFS)", self.gate_threshold_db)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if stages.is_empty() {
             Some("Bypass".to_string())
         } else {
             Some(stages.join(" + "))
+        }
+    }
+
+    fn hum_filter_stage_label(&self) -> Option<String> {
+        match self.hum_filter {
+            HumFilterMode::HarmonicNotch60Hz => Some("60 Hz Multi-Notch (Harmonics)".to_string()),
+            HumFilterMode::HarmonicNotch50Hz => Some("50 Hz Multi-Notch (Harmonics)".to_string()),
+            HumFilterMode::SingleNotch60Hz => Some("60 Hz Single Notch".to_string()),
+            HumFilterMode::SingleNotch50Hz => Some("50 Hz Single Notch".to_string()),
+            HumFilterMode::Custom => Some(format!("{:.1} Hz Single Notch", self.hum_freq)),
+            HumFilterMode::Disabled => None,
+        }
+    }
+
+    fn denoise_stage_label(&self) -> Option<String> {
+        match self.denoise_backend {
+            DenoiseBackend::Afftdn => Some(self.afftdn_stage_label()),
+            DenoiseBackend::Rnnoise if self.treble_bypass => {
+                Some(format!("RNNoise (<{:.0}Hz)", self.treble_crossover_hz))
+            }
+            DenoiseBackend::Rnnoise => Some("RNNoise (nnnoiseless)".to_string()),
+            DenoiseBackend::Disabled => None,
+        }
+    }
+
+    fn afftdn_stage_label(&self) -> String {
+        let track_str = if self.denoise_track_noise {
+            ", tracking"
+        } else {
+            ""
+        };
+        if self.treble_bypass {
+            format!(
+                "FFmpeg afftdn (-{:.0}dB, nf={:.0}dB, gs={}{}, <{:.0}Hz)",
+                self.denoise_reduction_db,
+                self.denoise_noise_floor_db,
+                self.denoise_gain_smooth,
+                track_str,
+                self.treble_crossover_hz
+            )
+        } else {
+            format!(
+                "FFmpeg afftdn (-{:.0}dB, nf={:.0}dB, gs={}{})",
+                self.denoise_reduction_db,
+                self.denoise_noise_floor_db,
+                self.denoise_gain_smooth,
+                track_str
+            )
         }
     }
 }
@@ -265,15 +260,27 @@ impl ReplayConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rate {
     pub num: u32,
     pub den: u32,
 }
 impl Rate {
-    pub fn new(num: u32, den: u32) -> Self {
+    pub fn from_fps(fps: u32) -> Self {
         Self {
-            num: num.max(1),
-            den: den.max(1),
+            num: fps.max(1),
+            den: 1,
+        }
+    }
+    pub fn normalized(self) -> Self {
+        Self {
+            num: self.num.max(1),
+            den: self.den.max(1),
         }
     }
     pub fn us(self, tick: i64) -> i64 {
@@ -305,9 +312,9 @@ pub struct QueuePlan {
     pub overhead: usize,
 }
 impl ReplayConfig {
-    pub fn queue_plan(&self, width: u32, height: u32) -> Option<QueuePlan> {
-        let frame_bytes = (width as usize)
-            .checked_mul(height as usize)?
+    pub fn queue_plan(&self, size: FrameSize) -> Option<QueuePlan> {
+        let frame_bytes = (size.width as usize)
+            .checked_mul(size.height as usize)?
             .checked_mul(4)?;
         if frame_bytes == 0 || frame_bytes > 256 * 1024 * 1024 {
             return None;
@@ -342,7 +349,11 @@ mod tests {
     }
     #[test]
     fn fractional_rate_does_not_accumulate_drift() {
-        let r = Rate::new(60000, 1001);
+        let r = Rate {
+            num: 60000,
+            den: 1001,
+        }
+        .normalized();
         assert_eq!(r.us(36000), 600_600_000);
         assert_eq!(r.us(36001) - r.us(36000), 16_683);
     }

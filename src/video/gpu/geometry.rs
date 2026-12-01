@@ -1,3 +1,29 @@
+/// Positive 2D pixel/texel dimensions (`width` x `height`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexDims {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl TexDims {
+    pub const fn clamped(self) -> Self {
+        Self {
+            width: if self.width == 0 { 1 } else { self.width },
+            height: if self.height == 0 { 1 } else { self.height },
+        }
+    }
+
+    pub const fn as_tuple(self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+impl From<(u32, u32)> for TexDims {
+    fn from((width, height): (u32, u32)) -> Self {
+        Self { width, height }
+    }
+}
+
 /// Bounds of the final video image in physical framebuffer pixels, with an
 /// OpenGL bottom-left origin. Outer aspect-fit padding is excluded; shader
 /// effects and overscan offsets inside the image are preserved.
@@ -72,6 +98,14 @@ impl Default for OcrProjection {
     }
 }
 
+/// Geometry parameters for Beam CRT OCR projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamProjectionConfig {
+    pub curvature: bool,
+    pub warp: [f32; 2],
+    pub zoom_percent: f32,
+}
+
 impl OcrProjection {
     pub fn lottes(warp_x: f32, warp_y: f32) -> Self {
         Self {
@@ -87,14 +121,17 @@ impl OcrProjection {
         }
     }
 
-    pub fn beam(curvature: bool, warp_x: f32, warp_y: f32, zoom_percent: f32) -> Self {
+    pub fn beam(config: BeamProjectionConfig) -> Self {
         Self {
-            warp: if curvature {
-                [warp_x.clamp(0.0, 0.25), warp_y.clamp(0.0, 0.25)]
+            warp: if config.curvature {
+                [
+                    config.warp[0].clamp(0.0, 0.25),
+                    config.warp[1].clamp(0.0, 0.25),
+                ]
             } else {
                 [0.0; 2]
             },
-            zoom: zoom_percent.clamp(50.0, 100.0) / 100.0,
+            zoom: config.zoom_percent.clamp(50.0, 100.0) / 100.0,
         }
     }
 }

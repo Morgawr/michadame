@@ -53,6 +53,22 @@ impl GamescopeHookState {
         if !self.is_active {
             return;
         }
+        self.prune_disconnected_clients();
+        if self.x11_cursor_monitor.is_some() && self.input_client.is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_cursor_retry
+            .is_some_and(|last| now.duration_since(last) < CURSOR_RETRY_COOLDOWN)
+        {
+            return;
+        }
+        self.last_cursor_retry = Some(now);
+        self.reconnect_missing_clients();
+    }
+
+    fn prune_disconnected_clients(&mut self) {
         if self
             .x11_cursor_monitor
             .as_ref()
@@ -69,17 +85,9 @@ impl GamescopeHookState {
             self.release_all_inputs();
             self.input_client = None;
         }
-        if self.x11_cursor_monitor.is_some() && self.input_client.is_some() {
-            return;
-        }
-        let now = std::time::Instant::now();
-        if let Some(last) = self.last_cursor_retry {
-            if now.duration_since(last) < CURSOR_RETRY_COOLDOWN {
-                return;
-            }
-        }
-        self.last_cursor_retry = Some(now);
+    }
 
+    fn reconnect_missing_clients(&mut self) {
         if self.x11_cursor_monitor.is_none() {
             self.x11_cursor_monitor = Some(x11_cursor::GamescopeX11CursorMonitor::start_auto());
         }
@@ -93,7 +101,7 @@ impl GamescopeHookState {
     pub fn is_cursor_hidden(&self) -> bool {
         self.x11_cursor_monitor
             .as_ref()
-            .map_or(false, |m| m.is_cursor_hidden())
+            .is_some_and(|m| m.is_cursor_hidden())
     }
 
     pub fn cursor_image(&self) -> Option<std::sync::Arc<x11_cursor::GameCursorImage>> {

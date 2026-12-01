@@ -3,6 +3,57 @@ use std::f64::consts::PI;
 const HALF_TAPS: usize = 8;
 const TAPS: usize = HALF_TAPS * 2; // 16-tap windowed-sinc kernel
 
+struct SincKernel {
+    cutoff: f64,
+}
+
+impl SincKernel {
+    fn from_rate_ratio(ratio: f64) -> Self {
+        // Anti-aliasing normalized cutoff (<= 0.46 of Nyquist of whichever rate is lower).
+        Self {
+            cutoff: ratio.min(1.0) * 0.46,
+        }
+    }
+
+    fn tap_weight(&self, x: f64) -> f64 {
+        let sinc_arg = 2.0 * self.cutoff * x;
+        let sinc = if sinc_arg.abs() < 1e-9 {
+            1.0
+        } else {
+            (PI * sinc_arg).sin() / (PI * sinc_arg)
+        };
+
+        // Blackman window over [-HALF_TAPS, +HALF_TAPS]
+        let win_pos = (x + HALF_TAPS as f64) / (TAPS as f64);
+        let window = if (0.0..=1.0).contains(&win_pos) {
+            0.42 - 0.5 * (2.0 * PI * win_pos).cos() + 0.08 * (4.0 * PI * win_pos).cos()
+        } else {
+            0.0
+        };
+
+        sinc * window
+    }
+
+    fn interpolate(&self, taps: &[f32], frac: f64) -> f32 {
+        let (sum, weight_sum) =
+            taps.iter()
+                .enumerate()
+                .fold((0.0f64, 0.0f64), |(acc_s, acc_w), (k, &sample)| {
+                    // Tap offset relative to fractional sample point:
+                    // k = HALF_TAPS - 1 corresponds to `-frac`, k = HALF_TAPS corresponds to `1 - frac`.
+                    let x = (k as isize - (HALF_TAPS as isize - 1)) as f64 - frac;
+                    let w = self.tap_weight(x);
+                    (acc_s + f64::from(sample) * w, acc_w + w)
+                });
+
+        if weight_sum.abs() > 1e-12 {
+            (sum / weight_sum) as f32
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Streaming zero-allocation windowed-sinc fractional resampler.
 ///
 /// Designed for real-time voice conversion rate conversions:
@@ -55,58 +106,21 @@ impl StreamingResampler {
         self.work_buf.extend_from_slice(&self.history);
         self.work_buf.extend_from_slice(input);
 
-        // Anti-aliasing normalized cutoff ( <= 0.46 of Nyquist of whichever rate is lower ).
-        let cutoff = (self.out_rate / self.in_rate).min(1.0) * 0.46;
+        let kernel = SincKernel::from_rate_ratio(self.out_rate / self.in_rate);
 
         // Center index inside `work_buf`: history occupies `[0..TAPS]`, where `HALF_TAPS - 1`
         // is the oldest active center when `phase == 0.0`, leaving `HALF_TAPS` lookahead taps.
-        // Available valid center positions satisfy `center + HALF_TAPS < work_buf.len()`.
         let max_pos = (self.work_buf.len() - TAPS) as f64;
         let mut pos = self.phase;
 
         while pos <= max_pos {
             let base = pos.floor() as usize;
             let frac = pos - base as f64;
-
-            let mut sum = 0.0f64;
-            let mut weight_sum = 0.0f64;
-
-            for k in 0..TAPS {
-                // Tap offset relative to fractional sample point:
-                // k = HALF_TAPS - 1 corresponds to `-frac`, k = HALF_TAPS corresponds to `1 - frac`.
-                let x = (k as isize - (HALF_TAPS as isize - 1)) as f64 - frac;
-                let sinc_arg = 2.0 * cutoff * x;
-                let sinc = if sinc_arg.abs() < 1e-9 {
-                    1.0
-                } else {
-                    (PI * sinc_arg).sin() / (PI * sinc_arg)
-                };
-
-                // Blackman window over [-HALF_TAPS, +HALF_TAPS]
-                let win_pos = (x + HALF_TAPS as f64) / (TAPS as f64);
-                let window = if (0.0..=1.0).contains(&win_pos) {
-                    0.42 - 0.5 * (2.0 * PI * win_pos).cos() + 0.08 * (4.0 * PI * win_pos).cos()
-                } else {
-                    0.0
-                };
-
-                let w = sinc * window;
-                weight_sum += w;
-                sum += self.work_buf[base + k] as f64 * w;
-            }
-
-            let sample = if weight_sum.abs() > 1e-12 {
-                (sum / weight_sum) as f32
-            } else {
-                0.0
-            };
-            output.push(sample);
+            output.push(kernel.interpolate(&self.work_buf[base..base + TAPS], frac));
             pos += self.step;
         }
 
-        let consumed = input.len();
-        self.phase = (pos - consumed as f64).max(0.0);
-
+        self.phase = (pos - input.len() as f64).max(0.0);
         let tail_start = self.work_buf.len() - TAPS;
         self.history
             .copy_from_slice(&self.work_buf[tail_start..tail_start + TAPS]);

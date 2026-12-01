@@ -1,73 +1,239 @@
+use super::geometry::TexDims;
 use super::params::HaloShaderParams;
-use super::programs::*;
+use super::programs::{
+    bind_fbo_color_texture, compile_program, configure_tex_2d_sampling, create_fullscreen_quad,
+    ShaderSourcePair, FS_HALO_BLOOM_H, FS_HALO_BLOOM_V, FS_HALO_COMPOSITE, FS_HALO_FINAL,
+    FS_HALO_GLOW_H, FS_HALO_GLOW_V, FS_HALO_LINEARIZE, VS_SRC,
+};
 use eframe::glow::{self, HasContext};
 
 const BORDER_H_SRC: &str = include_str!("../shaders/fs_halo_border_h.glsl");
 
-pub struct HaloRenderer {
-    linearize_prog: glow::Program,
-    glow_h_prog: glow::Program,
-    glow_v_prog: glow::Program,
-    bloom_h_prog: glow::Program,
-    bloom_v_prog: glow::Program,
-    composite_prog: glow::Program,
-    border_h_prog: glow::Program,
+/// Per-frame target and surface geometry passed to `HaloRenderer::paint`.
+#[derive(Clone, Copy, Debug)]
+pub struct HaloPaintTarget {
+    pub input_texture: glow::Texture,
+    pub input_res: TexDims,
+    pub output_size: (f32, f32),
+    pub scissor_enabled: bool,
+    pub target_fbo: Option<glow::Framebuffer>,
+    pub allow_bilinear_preupscale: bool,
+}
+
+struct HaloPrograms {
+    linearize: glow::Program,
+    glow_h: glow::Program,
+    glow_v: glow::Program,
+    bloom_h: glow::Program,
+    bloom_v: glow::Program,
+    composite: glow::Program,
+    border_h: glow::Program,
     final_prog: glow::Program,
+}
 
-    glow_h_source_size_loc: Option<glow::UniformLocation>,
-    glow_v_source_size_loc: Option<glow::UniformLocation>,
-    bloom_h_source_size_loc: Option<glow::UniformLocation>,
-    bloom_v_source_size_loc: Option<glow::UniformLocation>,
+impl HaloPrograms {
+    unsafe fn compile_frag(gl: &glow::Context, fragment: &'static str) -> glow::Program {
+        compile_program(
+            gl,
+            ShaderSourcePair {
+                vertex: VS_SRC,
+                fragment,
+            },
+        )
+    }
 
-    composite_output_res_loc: Option<glow::UniformLocation>,
-    composite_source_size_loc: Option<glow::UniformLocation>,
-    composite_horizontal_stretch_loc: Option<glow::UniformLocation>,
-    composite_halo_zoom_loc: Option<glow::UniformLocation>,
-    composite_beam_min_loc: Option<glow::UniformLocation>,
-    composite_beam_max_loc: Option<glow::UniformLocation>,
-    composite_beam_size_loc: Option<glow::UniformLocation>,
-    composite_h_sharp_loc: Option<glow::UniformLocation>,
-    composite_corner_size_loc: Option<glow::UniformLocation>,
-    composite_border_crop_loc: Option<glow::UniformLocation>,
-    composite_brightboost_loc: Option<glow::UniformLocation>,
-    composite_brightboost1_loc: Option<glow::UniformLocation>,
-    composite_glow_loc: Option<glow::UniformLocation>,
-    composite_bloom_loc: Option<glow::UniformLocation>,
-    composite_halation_loc: Option<glow::UniformLocation>,
-    composite_shadow_mask_loc: Option<glow::UniformLocation>,
-    composite_masksize_loc: Option<glow::UniformLocation>,
-    composite_maskstr_loc: Option<glow::UniformLocation>,
-    composite_mcut_loc: Option<glow::UniformLocation>,
-    composite_slotmask_loc: Option<glow::UniformLocation>,
-    composite_slotmask1_loc: Option<glow::UniformLocation>,
-    composite_double_slot_loc: Option<glow::UniformLocation>,
-    composite_smoothmask_loc: Option<glow::UniformLocation>,
-    composite_curvature_loc: Option<glow::UniformLocation>,
-    composite_vibrance_loc: Option<glow::UniformLocation>,
+    unsafe fn bind_single_sampler(gl: &glow::Context, prog: glow::Program, name: &str) {
+        gl.use_program(Some(prog));
+        gl.uniform_1_i32(gl.get_uniform_location(prog, name).as_ref(), 0);
+    }
 
-    border_h_output_res_loc: Option<glow::UniformLocation>,
-    border_h_source_size_loc: Option<glow::UniformLocation>,
-    border_h_horizontal_stretch_loc: Option<glow::UniformLocation>,
+    unsafe fn compile(gl: &glow::Context) -> Self {
+        let progs = Self {
+            linearize: Self::compile_frag(gl, FS_HALO_LINEARIZE),
+            glow_h: Self::compile_frag(gl, FS_HALO_GLOW_H),
+            glow_v: Self::compile_frag(gl, FS_HALO_GLOW_V),
+            bloom_h: Self::compile_frag(gl, FS_HALO_BLOOM_H),
+            bloom_v: Self::compile_frag(gl, FS_HALO_BLOOM_V),
+            composite: Self::compile_frag(gl, FS_HALO_COMPOSITE),
+            border_h: Self::compile_frag(gl, BORDER_H_SRC),
+            final_prog: Self::compile_frag(gl, FS_HALO_FINAL),
+        };
+        progs.bind_samplers(gl);
+        progs
+    }
 
-    final_output_res_loc: Option<glow::UniformLocation>,
-    final_source_size_loc: Option<glow::UniformLocation>,
-    final_horizontal_stretch_loc: Option<glow::UniformLocation>,
-    final_halo_zoom_loc: Option<glow::UniformLocation>,
-    final_halo_intensity_loc: Option<glow::UniformLocation>,
-    final_background_color_loc: Option<glow::UniformLocation>,
-    final_border_crop_loc: Option<glow::UniformLocation>,
+    unsafe fn bind_samplers(&self, gl: &glow::Context) {
+        for prog in [
+            self.linearize,
+            self.glow_h,
+            self.glow_v,
+            self.bloom_h,
+            self.bloom_v,
+        ] {
+            Self::bind_single_sampler(gl, prog, "video_texture");
+        }
+        Self::bind_single_sampler(gl, self.border_h, "DeconvPass");
+
+        gl.use_program(Some(self.composite));
+        for (name, unit) in [("LinearizePass", 0), ("GlowPass", 1), ("BloomPass", 2)] {
+            gl.uniform_1_i32(gl.get_uniform_location(self.composite, name).as_ref(), unit);
+        }
+        gl.use_program(Some(self.final_prog));
+        for (name, unit) in [("DeconvPass", 0), ("BorderHPass", 1)] {
+            gl.uniform_1_i32(
+                gl.get_uniform_location(self.final_prog, name).as_ref(),
+                unit,
+            );
+        }
+        gl.use_program(None);
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        for prog in [
+            self.linearize,
+            self.glow_h,
+            self.glow_v,
+            self.bloom_h,
+            self.bloom_v,
+            self.composite,
+            self.border_h,
+            self.final_prog,
+        ] {
+            gl.delete_program(prog);
+        }
+    }
+}
+
+struct HaloCompositeUniforms {
+    output_res: Option<glow::UniformLocation>,
+    source_size: Option<glow::UniformLocation>,
+    horizontal_stretch: Option<glow::UniformLocation>,
+    halo_zoom: Option<glow::UniformLocation>,
+    beam_min: Option<glow::UniformLocation>,
+    beam_max: Option<glow::UniformLocation>,
+    beam_size: Option<glow::UniformLocation>,
+    h_sharp: Option<glow::UniformLocation>,
+    corner_size: Option<glow::UniformLocation>,
+    border_crop: Option<glow::UniformLocation>,
+    brightboost: Option<glow::UniformLocation>,
+    brightboost1: Option<glow::UniformLocation>,
+    glow: Option<glow::UniformLocation>,
+    bloom: Option<glow::UniformLocation>,
+    halation: Option<glow::UniformLocation>,
+    shadow_mask: Option<glow::UniformLocation>,
+    masksize: Option<glow::UniformLocation>,
+    maskstr: Option<glow::UniformLocation>,
+    mcut: Option<glow::UniformLocation>,
+    slotmask: Option<glow::UniformLocation>,
+    slotmask1: Option<glow::UniformLocation>,
+    double_slot: Option<glow::UniformLocation>,
+    smoothmask: Option<glow::UniformLocation>,
+    curvature: Option<glow::UniformLocation>,
+    vibrance: Option<glow::UniformLocation>,
+}
+
+impl HaloCompositeUniforms {
+    unsafe fn from_program(gl: &glow::Context, prog: glow::Program) -> Self {
+        let loc = |name| gl.get_uniform_location(prog, name);
+        Self {
+            output_res: loc("outputResolution"),
+            source_size: loc("SourceSize"),
+            horizontal_stretch: loc("horizontal_stretch"),
+            halo_zoom: loc("halo_zoom"),
+            beam_min: loc("beam_min"),
+            beam_max: loc("beam_max"),
+            beam_size: loc("beam_size"),
+            h_sharp: loc("h_sharp"),
+            corner_size: loc("corner_size"),
+            border_crop: loc("border_crop"),
+            brightboost: loc("brightboost"),
+            brightboost1: loc("brightboost1"),
+            glow: loc("glow"),
+            bloom: loc("bloom"),
+            halation: loc("halation"),
+            shadow_mask: loc("shadow_mask"),
+            masksize: loc("masksize"),
+            maskstr: loc("maskstr"),
+            mcut: loc("mcut"),
+            slotmask: loc("slotmask"),
+            slotmask1: loc("slotmask1"),
+            double_slot: loc("double_slot"),
+            smoothmask: loc("smoothmask"),
+            curvature: loc("curvature"),
+            vibrance: loc("vibrance"),
+        }
+    }
+}
+
+struct HaloAuxUniforms {
+    glow_h_source_size: Option<glow::UniformLocation>,
+    glow_v_source_size: Option<glow::UniformLocation>,
+    bloom_h_source_size: Option<glow::UniformLocation>,
+    bloom_v_source_size: Option<glow::UniformLocation>,
+    border_h_output_res: Option<glow::UniformLocation>,
+    border_h_source_size: Option<glow::UniformLocation>,
+    border_h_horizontal_stretch: Option<glow::UniformLocation>,
+    final_output_res: Option<glow::UniformLocation>,
+    final_source_size: Option<glow::UniformLocation>,
+    final_horizontal_stretch: Option<glow::UniformLocation>,
+    final_halo_zoom: Option<glow::UniformLocation>,
+    final_halo_intensity: Option<glow::UniformLocation>,
+    final_background_color: Option<glow::UniformLocation>,
+    final_border_crop: Option<glow::UniformLocation>,
+}
+
+impl HaloAuxUniforms {
+    unsafe fn from_programs(gl: &glow::Context, p: &HaloPrograms) -> Self {
+        Self {
+            glow_h_source_size: gl.get_uniform_location(p.glow_h, "SourceSize"),
+            glow_v_source_size: gl.get_uniform_location(p.glow_v, "SourceSize"),
+            bloom_h_source_size: gl.get_uniform_location(p.bloom_h, "SourceSize"),
+            bloom_v_source_size: gl.get_uniform_location(p.bloom_v, "SourceSize"),
+            border_h_output_res: gl.get_uniform_location(p.border_h, "outputResolution"),
+            border_h_source_size: gl.get_uniform_location(p.border_h, "SourceSize"),
+            border_h_horizontal_stretch: gl.get_uniform_location(p.border_h, "horizontal_stretch"),
+            final_output_res: gl.get_uniform_location(p.final_prog, "outputResolution"),
+            final_source_size: gl.get_uniform_location(p.final_prog, "SourceSize"),
+            final_horizontal_stretch: gl.get_uniform_location(p.final_prog, "horizontal_stretch"),
+            final_halo_zoom: gl.get_uniform_location(p.final_prog, "halo_zoom"),
+            final_halo_intensity: gl.get_uniform_location(p.final_prog, "halo_intensity"),
+            final_background_color: gl.get_uniform_location(p.final_prog, "background_color"),
+            final_border_crop: gl.get_uniform_location(p.final_prog, "border_crop"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BlurPassStep {
+    fbo: glow::Framebuffer,
+    prog: glow::Program,
+    input_tex: glow::Texture,
+}
+
+#[derive(Clone, Copy)]
+struct HaloFinalCtx {
+    in_size: TexDims,
+    out_size: TexDims,
+    scissor_enabled: bool,
+    target_fbo: Option<glow::Framebuffer>,
+}
+
+pub struct HaloRenderer {
+    progs: HaloPrograms,
+    composite_u: HaloCompositeUniforms,
+    aux_u: HaloAuxUniforms,
 
     fbos: [glow::Framebuffer; 7],
     textures: [glow::Texture; 7],
     vertex_array: glow::VertexArray,
     vbo: glow::Buffer,
 
-    last_input_size: (u32, u32),
-    last_output_size: (u32, u32),
+    last_input_size: TexDims,
+    last_output_size: TexDims,
     last_source_tex: Option<glow::Texture>,
     last_source_captured_at: Option<i64>,
-    last_in_size: (u32, u32),
-    last_raw_input_res: (u32, u32),
+    last_in_size: TexDims,
+    last_raw_input_res: TexDims,
     last_allow_preupscale: bool,
     glow_valid: bool,
     bloom_valid: bool,
@@ -76,259 +242,25 @@ pub struct HaloRenderer {
 impl HaloRenderer {
     pub fn new(gl: &glow::Context) -> Self {
         unsafe {
-            let linearize_prog = compile_program(gl, VS_SRC, FS_HALO_LINEARIZE);
-            let glow_h_prog = compile_program(gl, VS_SRC, FS_HALO_GLOW_H);
-            let glow_v_prog = compile_program(gl, VS_SRC, FS_HALO_GLOW_V);
-            let bloom_h_prog = compile_program(gl, VS_SRC, FS_HALO_BLOOM_H);
-            let bloom_v_prog = compile_program(gl, VS_SRC, FS_HALO_BLOOM_V);
-            let composite_prog = compile_program(gl, VS_SRC, FS_HALO_COMPOSITE);
-            let border_h_prog = compile_program(gl, VS_SRC, BORDER_H_SRC);
-            let final_prog = compile_program(gl, VS_SRC, FS_HALO_FINAL);
-
-            // Sampler units
-            gl.use_program(Some(linearize_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(linearize_prog, "video_texture")
-                    .as_ref(),
-                0,
-            );
-
-            gl.use_program(Some(glow_h_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(glow_h_prog, "video_texture")
-                    .as_ref(),
-                0,
-            );
-
-            gl.use_program(Some(glow_v_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(glow_v_prog, "video_texture")
-                    .as_ref(),
-                0,
-            );
-
-            gl.use_program(Some(bloom_h_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(bloom_h_prog, "video_texture")
-                    .as_ref(),
-                0,
-            );
-
-            gl.use_program(Some(bloom_v_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(bloom_v_prog, "video_texture")
-                    .as_ref(),
-                0,
-            );
-
-            gl.use_program(Some(composite_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(composite_prog, "LinearizePass")
-                    .as_ref(),
-                0,
-            );
-            gl.uniform_1_i32(
-                gl.get_uniform_location(composite_prog, "GlowPass").as_ref(),
-                1,
-            );
-            gl.uniform_1_i32(
-                gl.get_uniform_location(composite_prog, "BloomPass")
-                    .as_ref(),
-                2,
-            );
-
-            gl.use_program(Some(border_h_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(border_h_prog, "DeconvPass")
-                    .as_ref(),
-                0,
-            );
-
-            gl.use_program(Some(final_prog));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(final_prog, "DeconvPass").as_ref(),
-                0,
-            );
-            gl.uniform_1_i32(
-                gl.get_uniform_location(final_prog, "BorderHPass").as_ref(),
-                1,
-            );
-            gl.use_program(None);
-
-            // Glow / Bloom uniform locations
-            let glow_h_source_size_loc = gl.get_uniform_location(glow_h_prog, "SourceSize");
-            let glow_v_source_size_loc = gl.get_uniform_location(glow_v_prog, "SourceSize");
-            let bloom_h_source_size_loc = gl.get_uniform_location(bloom_h_prog, "SourceSize");
-            let bloom_v_source_size_loc = gl.get_uniform_location(bloom_v_prog, "SourceSize");
-
-            // Fused Composite (Scanlines + Mask + Bloom/Glow) uniform locations
-            let composite_output_res_loc =
-                gl.get_uniform_location(composite_prog, "outputResolution");
-            let composite_source_size_loc = gl.get_uniform_location(composite_prog, "SourceSize");
-            let composite_horizontal_stretch_loc =
-                gl.get_uniform_location(composite_prog, "horizontal_stretch");
-            let composite_halo_zoom_loc = gl.get_uniform_location(composite_prog, "halo_zoom");
-            let composite_beam_min_loc = gl.get_uniform_location(composite_prog, "beam_min");
-            let composite_beam_max_loc = gl.get_uniform_location(composite_prog, "beam_max");
-            let composite_beam_size_loc = gl.get_uniform_location(composite_prog, "beam_size");
-            let composite_h_sharp_loc = gl.get_uniform_location(composite_prog, "h_sharp");
-            let composite_corner_size_loc = gl.get_uniform_location(composite_prog, "corner_size");
-            let composite_border_crop_loc = gl.get_uniform_location(composite_prog, "border_crop");
-            let composite_brightboost_loc = gl.get_uniform_location(composite_prog, "brightboost");
-            let composite_brightboost1_loc =
-                gl.get_uniform_location(composite_prog, "brightboost1");
-            let composite_glow_loc = gl.get_uniform_location(composite_prog, "glow");
-            let composite_bloom_loc = gl.get_uniform_location(composite_prog, "bloom");
-            let composite_halation_loc = gl.get_uniform_location(composite_prog, "halation");
-            let composite_shadow_mask_loc = gl.get_uniform_location(composite_prog, "shadow_mask");
-            let composite_masksize_loc = gl.get_uniform_location(composite_prog, "masksize");
-            let composite_maskstr_loc = gl.get_uniform_location(composite_prog, "maskstr");
-            let composite_mcut_loc = gl.get_uniform_location(composite_prog, "mcut");
-            let composite_slotmask_loc = gl.get_uniform_location(composite_prog, "slotmask");
-            let composite_slotmask1_loc = gl.get_uniform_location(composite_prog, "slotmask1");
-            let composite_double_slot_loc = gl.get_uniform_location(composite_prog, "double_slot");
-            let composite_smoothmask_loc = gl.get_uniform_location(composite_prog, "smoothmask");
-            let composite_curvature_loc = gl.get_uniform_location(composite_prog, "curvature");
-            let composite_vibrance_loc = gl.get_uniform_location(composite_prog, "vibrance");
-
-            // Separable Border Halo Horizontal uniform locations
-            let border_h_output_res_loc =
-                gl.get_uniform_location(border_h_prog, "outputResolution");
-            let border_h_source_size_loc = gl.get_uniform_location(border_h_prog, "SourceSize");
-            let border_h_horizontal_stretch_loc =
-                gl.get_uniform_location(border_h_prog, "horizontal_stretch");
-
-            // Final uniform locations
-            let final_output_res_loc = gl.get_uniform_location(final_prog, "outputResolution");
-            let final_source_size_loc = gl.get_uniform_location(final_prog, "SourceSize");
-            let final_horizontal_stretch_loc =
-                gl.get_uniform_location(final_prog, "horizontal_stretch");
-            let final_halo_zoom_loc = gl.get_uniform_location(final_prog, "halo_zoom");
-            let final_halo_intensity_loc = gl.get_uniform_location(final_prog, "halo_intensity");
-            let final_background_color_loc =
-                gl.get_uniform_location(final_prog, "background_color");
-            let final_border_crop_loc = gl.get_uniform_location(final_prog, "border_crop");
-
-            let fbos = [
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-                gl.create_framebuffer().unwrap(),
-            ];
-            let textures = [
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-                gl.create_texture().unwrap(),
-            ];
-
-            let vertex_array = gl
-                .create_vertex_array()
-                .expect("Cannot create vertex array");
-            let vertices: [f32; 16] = [
-                -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-            ];
-            let vbo = gl.create_buffer().unwrap();
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&vertices),
-                glow::STATIC_DRAW,
-            );
-
-            gl.bind_vertex_array(Some(vertex_array));
-            gl.vertex_attrib_pointer_f32(
-                0,
-                2,
-                glow::FLOAT,
-                false,
-                4 * std::mem::size_of::<f32>() as i32,
-                0,
-            );
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(
-                1,
-                2,
-                glow::FLOAT,
-                false,
-                4 * std::mem::size_of::<f32>() as i32,
-                (2 * std::mem::size_of::<f32>()) as i32,
-            );
-            gl.enable_vertex_attrib_array(1);
-
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_vertex_array(None);
+            let progs = HaloPrograms::compile(gl);
+            let composite_u = HaloCompositeUniforms::from_program(gl, progs.composite);
+            let aux_u = HaloAuxUniforms::from_programs(gl, &progs);
+            let (vertex_array, vbo) = create_fullscreen_quad(gl);
 
             Self {
-                linearize_prog,
-                glow_h_prog,
-                glow_v_prog,
-                bloom_h_prog,
-                bloom_v_prog,
-                composite_prog,
-                border_h_prog,
-                final_prog,
-
-                glow_h_source_size_loc,
-                glow_v_source_size_loc,
-                bloom_h_source_size_loc,
-                bloom_v_source_size_loc,
-
-                composite_output_res_loc,
-                composite_source_size_loc,
-                composite_horizontal_stretch_loc,
-                composite_halo_zoom_loc,
-                composite_beam_min_loc,
-                composite_beam_max_loc,
-                composite_beam_size_loc,
-                composite_h_sharp_loc,
-                composite_corner_size_loc,
-                composite_border_crop_loc,
-                composite_brightboost_loc,
-                composite_brightboost1_loc,
-                composite_glow_loc,
-                composite_bloom_loc,
-                composite_halation_loc,
-                composite_shadow_mask_loc,
-                composite_masksize_loc,
-                composite_maskstr_loc,
-                composite_mcut_loc,
-                composite_slotmask_loc,
-                composite_slotmask1_loc,
-                composite_double_slot_loc,
-                composite_smoothmask_loc,
-                composite_curvature_loc,
-                composite_vibrance_loc,
-
-                border_h_output_res_loc,
-                border_h_source_size_loc,
-                border_h_horizontal_stretch_loc,
-
-                final_output_res_loc,
-                final_source_size_loc,
-                final_horizontal_stretch_loc,
-                final_halo_zoom_loc,
-                final_halo_intensity_loc,
-                final_background_color_loc,
-                final_border_crop_loc,
-
-                fbos,
-                textures,
+                progs,
+                composite_u,
+                aux_u,
+                fbos: std::array::from_fn(|_| gl.create_framebuffer().unwrap()),
+                textures: std::array::from_fn(|_| gl.create_texture().unwrap()),
                 vertex_array,
                 vbo,
-
-                last_input_size: (0, 0),
-                last_output_size: (0, 0),
+                last_input_size: TexDims::default(),
+                last_output_size: TexDims::default(),
                 last_source_tex: None,
                 last_source_captured_at: None,
-                last_in_size: (0, 0),
-                last_raw_input_res: (0, 0),
+                last_in_size: TexDims::default(),
+                last_raw_input_res: TexDims::default(),
                 last_allow_preupscale: false,
                 glow_valid: false,
                 bloom_valid: false,
@@ -340,9 +272,9 @@ impl HaloRenderer {
         &self,
         gl: &glow::Context,
         range: std::ops::RangeInclusive<usize>,
-        size: (u32, u32),
+        size: TexDims,
     ) {
-        let (w, h) = (size.0.max(1), size.1.max(1));
+        let clamped = size.clamped();
         for i in range {
             let texture = self.textures[i];
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -350,13 +282,53 @@ impl HaloRenderer {
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA16F as i32,
-                w as i32,
-                h as i32,
+                clamped.width as i32,
+                clamped.height as i32,
                 0,
                 glow::RGBA,
                 glow::FLOAT,
                 None,
             );
+            configure_tex_2d_sampling(gl, glow::LINEAR);
+            bind_fbo_color_texture(gl, self.fbos[i], texture);
+        }
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    }
+
+    unsafe fn ensure_fbo_sizes(&mut self, gl: &glow::Context, in_size: TexDims, out_size: TexDims) {
+        if self.last_input_size != in_size {
+            self.allocate_fbo_range(gl, 0..=4, in_size);
+            self.last_input_size = in_size;
+            self.last_source_tex = None;
+            self.last_source_captured_at = None;
+            self.glow_valid = false;
+            self.bloom_valid = false;
+        }
+        if self.last_output_size != out_size {
+            self.allocate_fbo_range(gl, 5..=6, out_size);
+            self.last_output_size = out_size;
+        }
+    }
+
+    fn is_source_cache_hit(
+        &self,
+        target: &HaloPaintTarget,
+        in_size: TexDims,
+        params: &HaloShaderParams,
+    ) -> bool {
+        matches!(params.source_captured_at, Some(ts) if ts > 0)
+            && self.last_source_tex == Some(target.input_texture)
+            && self.last_source_captured_at == params.source_captured_at
+            && self.last_in_size == in_size
+            && self.last_raw_input_res == target.input_res
+            && self.last_allow_preupscale == target.allow_bilinear_preupscale
+    }
+
+    unsafe fn draw_with_optional_linear_filter(gl: &glow::Context, force_linear: bool) {
+        let saved_filters = force_linear.then(|| {
+            let min_f = gl.get_tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER);
+            let mag_f = gl.get_tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER);
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
@@ -367,340 +339,328 @@ impl HaloRenderer {
                 glow::TEXTURE_MAG_FILTER,
                 glow::LINEAR as i32,
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[i]));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(texture),
-                0,
-            );
+            (min_f, mag_f)
+        });
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        if let Some((min_f, mag_f)) = saved_filters {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_f);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, mag_f);
         }
-
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     }
 
-    #[allow(dead_code)]
-    pub unsafe fn setup_framebuffers(
+    unsafe fn run_linearize_pass(
         &mut self,
         gl: &glow::Context,
-        input_size: (u32, u32),
-        output_size: (u32, u32),
+        target: &HaloPaintTarget,
+        in_size: TexDims,
+        params: &HaloShaderParams,
     ) {
-        self.allocate_fbo_range(gl, 0..=4, input_size);
-        self.allocate_fbo_range(gl, 5..=6, output_size);
-        self.last_input_size = input_size;
-        self.last_output_size = output_size;
-        self.last_source_tex = None;
-        self.last_source_captured_at = None;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[0]));
+        gl.viewport(0, 0, in_size.width as i32, in_size.height as i32);
+        gl.use_program(Some(self.progs.linearize));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(target.input_texture));
+
+        let force_linear = target.allow_bilinear_preupscale && in_size != target.input_res;
+        Self::draw_with_optional_linear_filter(gl, force_linear);
+
+        self.last_source_tex = Some(target.input_texture);
+        self.last_source_captured_at = params.source_captured_at;
+        self.last_in_size = in_size;
+        self.last_raw_input_res = target.input_res;
+        self.last_allow_preupscale = target.allow_bilinear_preupscale;
         self.glow_valid = false;
         self.bloom_valid = false;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn paint(
-        &mut self,
+    unsafe fn run_blur_step(
         gl: &glow::Context,
-        input_texture: glow::Texture,
-        input_res: (u32, u32),
-        output_size: (f32, f32),
-        params: &HaloShaderParams,
-        scissor_enabled: bool,
-        target_fbo: Option<glow::Framebuffer>,
-        allow_bilinear_preupscale: bool,
+        step: BlurPassStep,
+        source_size_loc: Option<&glow::UniformLocation>,
+        in_size: TexDims,
     ) {
-        let (in_w, in_h) = halo_working_resolution(input_res, allow_bilinear_preupscale);
-        let out_w = (output_size.0 as u32).max(1);
-        let out_h = (output_size.1 as u32).max(1);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(step.fbo));
+        gl.viewport(0, 0, in_size.width as i32, in_size.height as i32);
+        gl.use_program(Some(step.prog));
+        gl.uniform_2_f32(source_size_loc, in_size.width as f32, in_size.height as f32);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(step.input_tex));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
 
-        if self.last_input_size != (in_w, in_h) {
-            self.allocate_fbo_range(gl, 0..=4, (in_w, in_h));
-            self.last_input_size = (in_w, in_h);
-            self.last_source_tex = None;
-            self.last_source_captured_at = None;
-            self.glow_valid = false;
-            self.bloom_valid = false;
-        }
-        if self.last_output_size != (out_w, out_h) {
-            self.allocate_fbo_range(gl, 5..=6, (out_w, out_h));
-            self.last_output_size = (out_w, out_h);
-        }
+    unsafe fn run_glow_passes(&mut self, gl: &glow::Context, in_size: TexDims) {
+        Self::run_blur_step(
+            gl,
+            BlurPassStep {
+                fbo: self.fbos[1],
+                prog: self.progs.glow_h,
+                input_tex: self.textures[0],
+            },
+            self.aux_u.glow_h_source_size.as_ref(),
+            in_size,
+        );
+        Self::run_blur_step(
+            gl,
+            BlurPassStep {
+                fbo: self.fbos[2],
+                prog: self.progs.glow_v,
+                input_tex: self.textures[1],
+            },
+            self.aux_u.glow_v_source_size.as_ref(),
+            in_size,
+        );
+        self.glow_valid = true;
+    }
 
-        gl.disable(glow::SCISSOR_TEST);
-        gl.bind_vertex_array(Some(self.vertex_array));
+    unsafe fn run_bloom_passes(&mut self, gl: &glow::Context, in_size: TexDims) {
+        Self::run_blur_step(
+            gl,
+            BlurPassStep {
+                fbo: self.fbos[3],
+                prog: self.progs.bloom_h,
+                input_tex: self.textures[0],
+            },
+            self.aux_u.bloom_h_source_size.as_ref(),
+            in_size,
+        );
+        Self::run_blur_step(
+            gl,
+            BlurPassStep {
+                fbo: self.fbos[4],
+                prog: self.progs.bloom_v,
+                input_tex: self.textures[3],
+            },
+            self.aux_u.bloom_v_source_size.as_ref(),
+            in_size,
+        );
+        self.bloom_valid = true;
+    }
 
-        let source_cache_hit = matches!(params.source_captured_at, Some(ts) if ts > 0)
-            && self.last_source_tex == Some(input_texture)
-            && self.last_source_captured_at == params.source_captured_at
-            && self.last_in_size == (in_w, in_h)
-            && self.last_raw_input_res == input_res
-            && self.last_allow_preupscale == allow_bilinear_preupscale;
+    unsafe fn upload_composite_geometry_uniforms(
+        &self,
+        gl: &glow::Context,
+        in_size: TexDims,
+        out_size: TexDims,
+        params: &HaloShaderParams,
+    ) {
+        let u = &self.composite_u;
+        gl.uniform_2_f32(
+            u.output_res.as_ref(),
+            out_size.width as f32,
+            out_size.height as f32,
+        );
+        gl.uniform_2_f32(
+            u.source_size.as_ref(),
+            in_size.width as f32,
+            in_size.height as f32,
+        );
+        gl.uniform_1_f32(u.horizontal_stretch.as_ref(), params.horizontal_stretch);
+        gl.uniform_1_f32(u.halo_zoom.as_ref(), params.halo_zoom);
+        gl.uniform_1_f32(u.beam_min.as_ref(), params.beam_min);
+        gl.uniform_1_f32(u.beam_max.as_ref(), params.beam_max);
+        gl.uniform_1_f32(u.beam_size.as_ref(), params.beam_size);
+        gl.uniform_1_f32(u.h_sharp.as_ref(), params.h_sharp);
+        gl.uniform_1_f32(u.corner_size.as_ref(), params.corner_size);
+        gl.uniform_4_f32(
+            u.border_crop.as_ref(),
+            params.border_crop[0],
+            params.border_crop[1],
+            params.border_crop[2],
+            params.border_crop[3],
+        );
+    }
 
-        // Pass 0: Linearize / Clamping (with hardware bilinear pre-upscale to 1080p for sub-1080p sources)
-        if !source_cache_hit {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[0]));
-            gl.viewport(0, 0, in_w as i32, in_h as i32);
-            gl.use_program(Some(self.linearize_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(input_texture));
-            let force_linear =
-                allow_bilinear_preupscale && (in_w != input_res.0 || in_h != input_res.1);
-            let (prev_min_filter, prev_mag_filter) = if force_linear {
-                let min_f = gl.get_tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER);
-                let mag_f = gl.get_tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER);
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::LINEAR as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::LINEAR as i32,
-                );
-                (min_f, mag_f)
-            } else {
-                (0, 0)
-            };
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            if force_linear {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, prev_min_filter);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, prev_mag_filter);
-            }
+    unsafe fn upload_composite_mask_uniforms(&self, gl: &glow::Context, params: &HaloShaderParams) {
+        let u = &self.composite_u;
+        gl.uniform_1_f32(u.brightboost.as_ref(), params.brightboost);
+        gl.uniform_1_f32(u.brightboost1.as_ref(), params.brightboost1);
+        gl.uniform_1_f32(u.glow.as_ref(), params.glow);
+        gl.uniform_1_f32(u.bloom.as_ref(), params.bloom);
+        gl.uniform_1_f32(u.halation.as_ref(), params.halation);
+        gl.uniform_1_f32(u.shadow_mask.as_ref(), params.shadow_mask);
+        gl.uniform_1_f32(u.masksize.as_ref(), params.masksize);
+        gl.uniform_1_f32(u.maskstr.as_ref(), params.maskstr);
+        gl.uniform_1_f32(u.mcut.as_ref(), params.mcut);
+        gl.uniform_1_f32(u.slotmask.as_ref(), params.slotmask);
+        gl.uniform_1_f32(u.slotmask1.as_ref(), params.slotmask1);
+        gl.uniform_1_f32(u.double_slot.as_ref(), params.double_slot);
+        gl.uniform_1_f32(u.smoothmask.as_ref(), params.smoothmask);
+        gl.uniform_1_i32(u.curvature.as_ref(), i32::from(params.curvature));
+        gl.uniform_1_f32(u.vibrance.as_ref(), params.vibrance);
+    }
 
-            self.last_source_tex = Some(input_texture);
-            self.last_source_captured_at = params.source_captured_at;
-            self.last_in_size = (in_w, in_h);
-            self.last_raw_input_res = input_res;
-            self.last_allow_preupscale = allow_bilinear_preupscale;
-            self.glow_valid = false;
-            self.bloom_valid = false;
-        }
-
-        // Passes 1 & 2: Full-Resolution Glow (skipped when glow strength <= 0.01 or cached)
-        if params.glow.abs() > 0.01 && !self.glow_valid {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[1]));
-            gl.viewport(0, 0, in_w as i32, in_h as i32);
-            gl.use_program(Some(self.glow_h_prog));
-            gl.uniform_2_f32(
-                self.glow_h_source_size_loc.as_ref(),
-                in_w as f32,
-                in_h as f32,
-            );
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[0]));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[2]));
-            gl.viewport(0, 0, in_w as i32, in_h as i32);
-            gl.use_program(Some(self.glow_v_prog));
-            gl.uniform_2_f32(
-                self.glow_v_source_size_loc.as_ref(),
-                in_w as f32,
-                in_h as f32,
-            );
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[1]));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            self.glow_valid = true;
-        }
-
-        // Passes 3 & 4: Full-Resolution Bloom (skipped when bloom & halation <= 0.01 or cached)
-        if (params.bloom.abs() > 0.01 || params.halation.abs() > 0.01) && !self.bloom_valid {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[3]));
-            gl.viewport(0, 0, in_w as i32, in_h as i32);
-            gl.use_program(Some(self.bloom_h_prog));
-            gl.uniform_2_f32(
-                self.bloom_h_source_size_loc.as_ref(),
-                in_w as f32,
-                in_h as f32,
-            );
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[0]));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[4]));
-            gl.viewport(0, 0, in_w as i32, in_h as i32);
-            gl.use_program(Some(self.bloom_v_prog));
-            gl.uniform_2_f32(
-                self.bloom_v_source_size_loc.as_ref(),
-                in_w as f32,
-                in_h as f32,
-            );
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[3]));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            self.bloom_valid = true;
-        }
-
-        // Pass 5: Fused Scanlines + Mask + Bloom/Glow Composite (`self.fbos[6]` at full `out_w x out_h`)
+    unsafe fn run_composite_pass(
+        &self,
+        gl: &glow::Context,
+        in_size: TexDims,
+        out_size: TexDims,
+        params: &HaloShaderParams,
+    ) {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[6]));
-        gl.viewport(0, 0, out_w as i32, out_h as i32);
-        gl.use_program(Some(self.composite_prog));
+        gl.viewport(0, 0, out_size.width as i32, out_size.height as i32);
+        gl.use_program(Some(self.progs.composite));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[0]));
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[2]));
         gl.active_texture(glow::TEXTURE2);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[4]));
-
-        gl.uniform_2_f32(
-            self.composite_output_res_loc.as_ref(),
-            out_w as f32,
-            out_h as f32,
-        );
-        gl.uniform_2_f32(
-            self.composite_source_size_loc.as_ref(),
-            in_w as f32,
-            in_h as f32,
-        );
-        gl.uniform_1_f32(
-            self.composite_horizontal_stretch_loc.as_ref(),
-            params.horizontal_stretch,
-        );
-        gl.uniform_1_f32(self.composite_halo_zoom_loc.as_ref(), params.halo_zoom);
-        gl.uniform_1_f32(self.composite_beam_min_loc.as_ref(), params.beam_min);
-        gl.uniform_1_f32(self.composite_beam_max_loc.as_ref(), params.beam_max);
-        gl.uniform_1_f32(self.composite_beam_size_loc.as_ref(), params.beam_size);
-        gl.uniform_1_f32(self.composite_h_sharp_loc.as_ref(), params.h_sharp);
-        gl.uniform_1_f32(self.composite_corner_size_loc.as_ref(), params.corner_size);
-        gl.uniform_4_f32(
-            self.composite_border_crop_loc.as_ref(),
-            params.border_crop[0],
-            params.border_crop[1],
-            params.border_crop[2],
-            params.border_crop[3],
-        );
-        gl.uniform_1_f32(self.composite_brightboost_loc.as_ref(), params.brightboost);
-        gl.uniform_1_f32(
-            self.composite_brightboost1_loc.as_ref(),
-            params.brightboost1,
-        );
-        gl.uniform_1_f32(self.composite_glow_loc.as_ref(), params.glow);
-        gl.uniform_1_f32(self.composite_bloom_loc.as_ref(), params.bloom);
-        gl.uniform_1_f32(self.composite_halation_loc.as_ref(), params.halation);
-        gl.uniform_1_f32(self.composite_shadow_mask_loc.as_ref(), params.shadow_mask);
-        gl.uniform_1_f32(self.composite_masksize_loc.as_ref(), params.masksize);
-        gl.uniform_1_f32(self.composite_maskstr_loc.as_ref(), params.maskstr);
-        gl.uniform_1_f32(self.composite_mcut_loc.as_ref(), params.mcut);
-        gl.uniform_1_f32(self.composite_slotmask_loc.as_ref(), params.slotmask);
-        gl.uniform_1_f32(self.composite_slotmask1_loc.as_ref(), params.slotmask1);
-        gl.uniform_1_f32(self.composite_double_slot_loc.as_ref(), params.double_slot);
-        gl.uniform_1_f32(self.composite_smoothmask_loc.as_ref(), params.smoothmask);
-        gl.uniform_1_i32(
-            self.composite_curvature_loc.as_ref(),
-            if params.curvature { 1 } else { 0 },
-        );
-        gl.uniform_1_f32(self.composite_vibrance_loc.as_ref(), params.vibrance);
+        self.upload_composite_geometry_uniforms(gl, in_size, out_size, params);
+        self.upload_composite_mask_uniforms(gl, params);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
 
-        // Pass 6: Full-Resolution Separable Border Halo Horizontal (`self.fbos[5]` at `out_w x out_h`)
-        if params.halo_intensity > 0.01 {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[5]));
-            gl.viewport(0, 0, out_w as i32, out_h as i32);
-            gl.use_program(Some(self.border_h_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[6]));
-            gl.uniform_2_f32(
-                self.border_h_output_res_loc.as_ref(),
-                out_w as f32,
-                out_h as f32,
-            );
-            gl.uniform_2_f32(
-                self.border_h_source_size_loc.as_ref(),
-                in_w as f32,
-                in_h as f32,
-            );
-            gl.uniform_1_f32(
-                self.border_h_horizontal_stretch_loc.as_ref(),
-                params.horizontal_stretch,
-            );
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-        }
-
-        // Pass 7: Final (Separable Vertical Border Halo, Dithering, Output -> `target_fbo`)
-        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-        gl.viewport(0, 0, out_w as i32, out_h as i32);
-        gl.use_program(Some(self.final_prog));
+    unsafe fn run_border_h_pass(
+        &self,
+        gl: &glow::Context,
+        in_size: TexDims,
+        out_size: TexDims,
+        params: &HaloShaderParams,
+    ) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbos[5]));
+        gl.viewport(0, 0, out_size.width as i32, out_size.height as i32);
+        gl.use_program(Some(self.progs.border_h));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[6]));
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[5]));
         gl.uniform_2_f32(
-            self.final_output_res_loc.as_ref(),
-            out_w as f32,
-            out_h as f32,
+            self.aux_u.border_h_output_res.as_ref(),
+            out_size.width as f32,
+            out_size.height as f32,
         );
         gl.uniform_2_f32(
-            self.final_source_size_loc.as_ref(),
-            in_w as f32,
-            in_h as f32,
+            self.aux_u.border_h_source_size.as_ref(),
+            in_size.width as f32,
+            in_size.height as f32,
         );
         gl.uniform_1_f32(
-            self.final_horizontal_stretch_loc.as_ref(),
+            self.aux_u.border_h_horizontal_stretch.as_ref(),
             params.horizontal_stretch,
         );
-        gl.uniform_1_f32(self.final_halo_zoom_loc.as_ref(), params.halo_zoom);
-        gl.uniform_1_f32(
-            self.final_halo_intensity_loc.as_ref(),
-            params.halo_intensity,
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
+
+    unsafe fn upload_final_uniforms(
+        &self,
+        gl: &glow::Context,
+        ctx: &HaloFinalCtx,
+        params: &HaloShaderParams,
+    ) {
+        let u = &self.aux_u;
+        gl.uniform_2_f32(
+            u.final_output_res.as_ref(),
+            ctx.out_size.width as f32,
+            ctx.out_size.height as f32,
         );
+        gl.uniform_2_f32(
+            u.final_source_size.as_ref(),
+            ctx.in_size.width as f32,
+            ctx.in_size.height as f32,
+        );
+        gl.uniform_1_f32(
+            u.final_horizontal_stretch.as_ref(),
+            params.horizontal_stretch,
+        );
+        gl.uniform_1_f32(u.final_halo_zoom.as_ref(), params.halo_zoom);
+        gl.uniform_1_f32(u.final_halo_intensity.as_ref(), params.halo_intensity);
         gl.uniform_3_f32(
-            self.final_background_color_loc.as_ref(),
+            u.final_background_color.as_ref(),
             params.background_color[0],
             params.background_color[1],
             params.background_color[2],
         );
         gl.uniform_4_f32(
-            self.final_border_crop_loc.as_ref(),
+            u.final_border_crop.as_ref(),
             params.border_crop[0],
             params.border_crop[1],
             params.border_crop[2],
             params.border_crop[3],
         );
-        if scissor_enabled {
+    }
+
+    unsafe fn run_final_pass(
+        &self,
+        gl: &glow::Context,
+        ctx: &HaloFinalCtx,
+        params: &HaloShaderParams,
+    ) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, ctx.target_fbo);
+        gl.viewport(0, 0, ctx.out_size.width as i32, ctx.out_size.height as i32);
+        gl.use_program(Some(self.progs.final_prog));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[6]));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[5]));
+        self.upload_final_uniforms(gl, ctx, params);
+        if ctx.scissor_enabled {
             gl.enable(glow::SCISSOR_TEST);
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
 
-        // Reset state
-        gl.active_texture(glow::TEXTURE2);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, None);
+    unsafe fn reset_gl_state(gl: &glow::Context) {
+        for unit in [glow::TEXTURE2, glow::TEXTURE1, glow::TEXTURE0] {
+            gl.active_texture(unit);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
         gl.use_program(None);
+    }
+
+    unsafe fn run_pre_composite_passes(
+        &mut self,
+        gl: &glow::Context,
+        target: &HaloPaintTarget,
+        in_size: TexDims,
+        params: &HaloShaderParams,
+    ) {
+        if !self.is_source_cache_hit(target, in_size, params) {
+            self.run_linearize_pass(gl, target, in_size, params);
+        }
+        if params.glow.abs() > 0.01 && !self.glow_valid {
+            self.run_glow_passes(gl, in_size);
+        }
+        if (params.bloom.abs() > 0.01 || params.halation.abs() > 0.01) && !self.bloom_valid {
+            self.run_bloom_passes(gl, in_size);
+        }
+    }
+
+    pub unsafe fn paint(
+        &mut self,
+        gl: &glow::Context,
+        target: HaloPaintTarget,
+        params: &HaloShaderParams,
+    ) {
+        let in_size = TexDims::from(halo_working_resolution(
+            target.input_res.as_tuple(),
+            target.allow_bilinear_preupscale,
+        ));
+        let out_size = TexDims {
+            width: (target.output_size.0 as u32).max(1),
+            height: (target.output_size.1 as u32).max(1),
+        };
+        self.ensure_fbo_sizes(gl, in_size, out_size);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.bind_vertex_array(Some(self.vertex_array));
+
+        self.run_pre_composite_passes(gl, &target, in_size, params);
+        self.run_composite_pass(gl, in_size, out_size, params);
+        if params.halo_intensity > 0.01 {
+            self.run_border_h_pass(gl, in_size, out_size, params);
+        }
+        let final_ctx = HaloFinalCtx {
+            in_size,
+            out_size,
+            scissor_enabled: target.scissor_enabled,
+            target_fbo: target.target_fbo,
+        };
+        self.run_final_pass(gl, &final_ctx, params);
+        Self::reset_gl_state(gl);
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
-            gl.delete_program(self.linearize_prog);
-            gl.delete_program(self.glow_h_prog);
-            gl.delete_program(self.glow_v_prog);
-            gl.delete_program(self.bloom_h_prog);
-            gl.delete_program(self.bloom_v_prog);
-            gl.delete_program(self.composite_prog);
-            gl.delete_program(self.border_h_prog);
-            gl.delete_program(self.final_prog);
-
+            self.progs.destroy(gl);
             gl.delete_vertex_array(self.vertex_array);
             gl.delete_buffer(self.vbo);
-
             for fbo in self.fbos {
                 gl.delete_framebuffer(fbo);
             }

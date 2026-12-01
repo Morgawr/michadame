@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::marker::{PhantomData, PhantomPinned};
 use std::os::raw::c_uint;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -9,19 +10,23 @@ use std::time::Duration;
 
 #[repr(C)]
 pub struct Ei {
-    _unused: [u8; 0],
+    _data: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 #[repr(C)]
 pub struct EiSeat {
-    _unused: [u8; 0],
+    _data: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 #[repr(C)]
 pub struct EiDevice {
-    _unused: [u8; 0],
+    _data: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 #[repr(C)]
 pub struct EiEvent {
-    _unused: [u8; 0],
+    _data: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
 pub const EI_EVENT_CONNECT: c_uint = 1;
@@ -45,7 +50,6 @@ pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const BTN_MIDDLE: u32 = 0x112;
 
-#[allow(improper_ctypes)]
 #[link(name = "ei")]
 extern "C" {
     fn ei_new_sender(user_data: *mut c_void) -> *mut Ei;
@@ -177,6 +181,26 @@ fn process_cmd_batch<E, D>(
     dispatch_once();
 }
 
+fn capability_for_cmd(cmd: &InputCmd) -> c_uint {
+    match cmd {
+        InputCmd::PointerMotionAbsolute(_, _) => EI_DEVICE_CAP_POINTER_ABSOLUTE,
+        InputCmd::PointerMotion(_, _) => EI_DEVICE_CAP_POINTER,
+        InputCmd::Button(_, _) => EI_DEVICE_CAP_BUTTON,
+        InputCmd::Scroll(_, _) => EI_DEVICE_CAP_SCROLL,
+        InputCmd::Key(_, _) => EI_DEVICE_CAP_KEYBOARD,
+    }
+}
+
+unsafe fn dispatch_device_cmd(dev: *mut EiDevice, cmd: InputCmd) {
+    match cmd {
+        InputCmd::PointerMotionAbsolute(x, y) => ei_device_pointer_motion_absolute(dev, x, y),
+        InputCmd::PointerMotion(dx, dy) => ei_device_pointer_motion(dev, dx, dy),
+        InputCmd::Button(button, is_press) => ei_device_button_button(dev, button, is_press),
+        InputCmd::Scroll(dx, dy) => ei_device_scroll_delta(dev, dx, dy),
+        InputCmd::Key(keycode, is_press) => ei_device_keyboard_key(dev, keycode, is_press),
+    }
+}
+
 impl EiWorkerSession {
     unsafe fn device_for_cap(&self, cap: c_uint) -> *mut EiDevice {
         for &dev in &self.devices {
@@ -190,100 +214,107 @@ impl EiWorkerSession {
             .unwrap_or(std::ptr::null_mut())
     }
 
-    fn dispatch_once(&mut self) {
-        unsafe {
-            if self.ei.is_null() {
-                return;
-            }
-            ei_dispatch(self.ei);
+    unsafe fn next_event(&self) -> Option<*mut EiEvent> {
+        let ev = ei_get_event(self.ei);
+        (!ev.is_null()).then_some(ev)
+    }
 
-            while let Some(event) = {
-                let ev = ei_get_event(self.ei);
-                if ev.is_null() {
-                    None
-                } else {
-                    Some(ev)
-                }
-            } {
-                let ev_type = ei_event_get_type(event);
-                match ev_type {
-                    EI_EVENT_CONNECT => {
-                        tracing::debug!("EI client connected event received");
-                    }
-                    EI_EVENT_DISCONNECT => {
-                        for d in self.devices.drain(..) {
-                            if !d.is_null() {
-                                ei_device_unref(d);
-                            }
-                        }
-                        self.is_emulating = false;
-                        self.disconnected.store(true, Ordering::Release);
-                        tracing::info!("Gamescope EIS input client disconnected");
-                    }
-                    EI_EVENT_SEAT_ADDED => {
-                        let seat = ei_event_get_seat(event);
-                        if !seat.is_null() {
-                            tracing::debug!("Binding capabilities to EI seat");
-                            ei_seat_bind_capabilities(
-                                seat,
-                                EI_DEVICE_CAP_POINTER,
-                                EI_DEVICE_CAP_POINTER_ABSOLUTE,
-                                EI_DEVICE_CAP_KEYBOARD,
-                                EI_DEVICE_CAP_BUTTON,
-                                EI_DEVICE_CAP_SCROLL,
-                                0 as c_uint,
-                            );
-                        }
-                    }
-                    EI_EVENT_DEVICE_ADDED => {
-                        let dev = ei_event_get_device(event);
-                        if !dev.is_null() && !self.devices.contains(&dev) {
-                            self.devices.push(ei_device_ref(dev));
-                            tracing::debug!("EI device acquired (total: {})", self.devices.len());
-                        }
-                    }
-                    EI_EVENT_DEVICE_RESUMED => {
-                        let dev = ei_event_get_device(event);
-                        if !dev.is_null() {
-                            ei_device_start_emulating(dev, 0);
-                            self.is_emulating = true;
-                            tracing::debug!("EI device resumed and started emulating");
-                        } else {
-                            for &d in &self.devices {
-                                if !d.is_null() {
-                                    ei_device_start_emulating(d, 0);
-                                }
-                            }
-                            if !self.devices.is_empty() {
-                                self.is_emulating = true;
-                            }
-                        }
-                    }
-                    EI_EVENT_DEVICE_PAUSED => {
-                        self.is_emulating = false;
-                        tracing::debug!("EI device paused");
-                    }
-                    EI_EVENT_DEVICE_REMOVED => {
-                        let dev = ei_event_get_device(event);
-                        if !dev.is_null() {
-                            if let Some(pos) = self.devices.iter().position(|&d| d == dev) {
-                                let removed = self.devices.remove(pos);
-                                ei_device_unref(removed);
-                            }
-                        } else {
-                            for d in self.devices.drain(..) {
-                                if !d.is_null() {
-                                    ei_device_unref(d);
-                                }
-                            }
-                        }
-                        if self.devices.is_empty() {
-                            self.is_emulating = false;
-                        }
-                        tracing::debug!("EI device removed (remaining: {})", self.devices.len());
-                    }
-                    _ => {}
-                }
+    unsafe fn clear_all_devices(&mut self) {
+        for dev in self.devices.drain(..) {
+            if !dev.is_null() {
+                ei_device_unref(dev);
+            }
+        }
+    }
+
+    unsafe fn handle_disconnect(&mut self) {
+        self.clear_all_devices();
+        self.is_emulating = false;
+        self.disconnected.store(true, Ordering::Release);
+        tracing::info!("Gamescope EIS input client disconnected");
+    }
+
+    unsafe fn handle_seat_added(&self, event: *mut EiEvent) {
+        let seat = ei_event_get_seat(event);
+        if seat.is_null() {
+            return;
+        }
+        tracing::debug!("Binding capabilities to EI seat");
+        ei_seat_bind_capabilities(
+            seat,
+            EI_DEVICE_CAP_POINTER,
+            EI_DEVICE_CAP_POINTER_ABSOLUTE,
+            EI_DEVICE_CAP_KEYBOARD,
+            EI_DEVICE_CAP_BUTTON,
+            EI_DEVICE_CAP_SCROLL,
+            0 as c_uint,
+        );
+    }
+
+    unsafe fn handle_device_added(&mut self, event: *mut EiEvent) {
+        let dev = ei_event_get_device(event);
+        if !dev.is_null() && !self.devices.contains(&dev) {
+            self.devices.push(ei_device_ref(dev));
+            tracing::debug!("EI device acquired (total: {})", self.devices.len());
+        }
+    }
+
+    unsafe fn handle_device_resumed(&mut self, event: *mut EiEvent) {
+        let dev = ei_event_get_device(event);
+        if !dev.is_null() {
+            ei_device_start_emulating(dev, 0);
+            self.is_emulating = true;
+            tracing::debug!("EI device resumed and started emulating");
+            return;
+        }
+        for &d in &self.devices {
+            if !d.is_null() {
+                ei_device_start_emulating(d, 0);
+            }
+        }
+        if !self.devices.is_empty() {
+            self.is_emulating = true;
+        }
+    }
+
+    unsafe fn handle_device_removed(&mut self, event: *mut EiEvent) {
+        let dev = ei_event_get_device(event);
+        if dev.is_null() {
+            self.clear_all_devices();
+        } else if let Some(pos) = self.devices.iter().position(|&d| d == dev) {
+            let removed = self.devices.remove(pos);
+            ei_device_unref(removed);
+        }
+        if self.devices.is_empty() {
+            self.is_emulating = false;
+        }
+        tracing::debug!("EI device removed (remaining: {})", self.devices.len());
+    }
+
+    unsafe fn handle_event(&mut self, event: *mut EiEvent) {
+        match ei_event_get_type(event) {
+            EI_EVENT_CONNECT => tracing::debug!("EI client connected event received"),
+            EI_EVENT_DISCONNECT => self.handle_disconnect(),
+            EI_EVENT_SEAT_ADDED => self.handle_seat_added(event),
+            EI_EVENT_DEVICE_ADDED => self.handle_device_added(event),
+            EI_EVENT_DEVICE_RESUMED => self.handle_device_resumed(event),
+            EI_EVENT_DEVICE_PAUSED => {
+                self.is_emulating = false;
+                tracing::debug!("EI device paused");
+            }
+            EI_EVENT_DEVICE_REMOVED => self.handle_device_removed(event),
+            _ => {}
+        }
+    }
+
+    fn dispatch_once(&mut self) {
+        if self.ei.is_null() {
+            return;
+        }
+        unsafe {
+            ei_dispatch(self.ei);
+            while let Some(event) = self.next_event() {
+                self.handle_event(event);
                 ei_event_unref(event);
             }
         }
@@ -294,47 +325,73 @@ impl EiWorkerSession {
             return;
         }
         unsafe {
-            match cmd {
-                InputCmd::PointerMotionAbsolute(x, y) => {
-                    let dev = self.device_for_cap(EI_DEVICE_CAP_POINTER_ABSOLUTE);
-                    if !dev.is_null() {
-                        let now = ei_now(self.ei);
-                        ei_device_pointer_motion_absolute(dev, x, y);
-                        ei_device_frame(dev, now);
-                    }
+            let dev = self.device_for_cap(capability_for_cmd(&cmd));
+            if dev.is_null() {
+                return;
+            }
+            let now = ei_now(self.ei);
+            dispatch_device_cmd(dev, cmd);
+            ei_device_frame(dev, now);
+        }
+    }
+}
+
+fn open_ei_sender(socket_path: &str) -> Result<*mut Ei> {
+    let c_socket =
+        CString::new(socket_path).context("Failed to format socket path into CString")?;
+    unsafe {
+        let ei = ei_new_sender(std::ptr::null_mut());
+        if ei.is_null() {
+            anyhow::bail!("ei_new_sender returned NULL");
+        }
+        let ret = ei_setup_backend_socket(ei, c_socket.as_ptr());
+        if ret != 0 {
+            ei_unref(ei);
+            anyhow::bail!(
+                "ei_setup_backend_socket failed connecting to {socket_path}: error code {ret}"
+            );
+        }
+        Ok(ei)
+    }
+}
+
+fn negotiate_initial_emulation(session: &mut EiWorkerSession, socket_path: &str) {
+    for _ in 0..20 {
+        session.dispatch_once();
+        if session.is_emulating || session.disconnected.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    tracing::info!(
+        "Gamescope EIS input client connected to {socket_path} (emulating: {})",
+        session.is_emulating
+    );
+}
+
+fn run_ei_worker_loop(
+    mut session: EiWorkerSession,
+    cmd_rx: crossbeam_channel::Receiver<InputCmd>,
+    socket_path: String,
+) {
+    negotiate_initial_emulation(&mut session, &socket_path);
+    while !session.disconnected.load(Ordering::Relaxed) {
+        match cmd_rx.recv_timeout(Duration::from_millis(16)) {
+            Ok(first_cmd) => {
+                if !session.is_emulating {
+                    session.dispatch_once();
                 }
-                InputCmd::PointerMotion(dx, dy) => {
-                    let dev = self.device_for_cap(EI_DEVICE_CAP_POINTER);
-                    if !dev.is_null() {
-                        let now = ei_now(self.ei);
-                        ei_device_pointer_motion(dev, dx, dy);
-                        ei_device_frame(dev, now);
-                    }
+                emit_and_dispatch_batch(first_cmd, &cmd_rx, &mut session);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                session.dispatch_once();
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    session.emit_cmd(cmd);
                 }
-                InputCmd::Button(button, is_press) => {
-                    let dev = self.device_for_cap(EI_DEVICE_CAP_BUTTON);
-                    if !dev.is_null() {
-                        let now = ei_now(self.ei);
-                        ei_device_button_button(dev, button, is_press);
-                        ei_device_frame(dev, now);
-                    }
-                }
-                InputCmd::Scroll(dx, dy) => {
-                    let dev = self.device_for_cap(EI_DEVICE_CAP_SCROLL);
-                    if !dev.is_null() {
-                        let now = ei_now(self.ei);
-                        ei_device_scroll_delta(dev, dx, dy);
-                        ei_device_frame(dev, now);
-                    }
-                }
-                InputCmd::Key(keycode, is_press) => {
-                    let dev = self.device_for_cap(EI_DEVICE_CAP_KEYBOARD);
-                    if !dev.is_null() {
-                        let now = ei_now(self.ei);
-                        ei_device_keyboard_key(dev, keycode, is_press);
-                        ei_device_frame(dev, now);
-                    }
-                }
+                session.dispatch_once();
+                break;
             }
         }
     }
@@ -348,75 +405,18 @@ impl GamescopeInputClient {
 
     pub fn connect_to(path: &std::path::Path) -> Result<Self> {
         let socket_path = path.to_string_lossy().to_string();
-
-        let c_socket = CString::new(socket_path.clone())
-            .context("Failed to format socket path into CString")?;
-
-        let ei = unsafe {
-            let ei = ei_new_sender(std::ptr::null_mut());
-            if ei.is_null() {
-                anyhow::bail!("ei_new_sender returned NULL");
-            }
-
-            let ret = ei_setup_backend_socket(ei, c_socket.as_ptr());
-            if ret != 0 {
-                ei_unref(ei);
-                anyhow::bail!(
-                    "ei_setup_backend_socket failed connecting to {socket_path}: error code {ret}"
-                );
-            }
-            ei
-        };
-
+        let ei = open_ei_sender(&socket_path)?;
         let disconnected = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<InputCmd>();
-        let mut session = EiWorkerSession {
+        let session = EiWorkerSession {
             ei,
             devices: Vec::new(),
             is_emulating: false,
             disconnected: Arc::clone(&disconnected),
         };
-
         let worker = std::thread::Builder::new()
             .name("gamescope-eis-input".to_string())
-            .spawn(move || {
-                // Negotiate initial seat capabilities and resume device before draining commands.
-                for _ in 0..20 {
-                    session.dispatch_once();
-                    if session.is_emulating || session.disconnected.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                tracing::info!(
-                    "Gamescope EIS input client connected to {socket_path} (emulating: {})",
-                    session.is_emulating
-                );
-
-                loop {
-                    if session.disconnected.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match cmd_rx.recv_timeout(Duration::from_millis(16)) {
-                        Ok(first_cmd) => {
-                            if !session.is_emulating {
-                                session.dispatch_once();
-                            }
-                            emit_and_dispatch_batch(first_cmd, &cmd_rx, &mut session);
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            session.dispatch_once();
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                            while let Ok(cmd) = cmd_rx.try_recv() {
-                                session.emit_cmd(cmd);
-                            }
-                            session.dispatch_once();
-                            break;
-                        }
-                    }
-                }
-            })
+            .spawn(move || run_ei_worker_loop(session, cmd_rx, socket_path))
             .context("Failed to spawn Gamescope EIS input worker thread")?;
 
         Ok(Self {
@@ -485,83 +485,88 @@ fn emit_and_dispatch_batch(
     session.dispatch_once();
 }
 
-pub fn egui_key_to_evdev(key: eframe::egui::Key) -> Option<u32> {
+const EGUI_TO_EVDEV_KEYS: &[(eframe::egui::Key, u32)] = {
     use eframe::egui::Key;
-    match key {
-        Key::Escape => Some(1),
-        Key::Num1 => Some(2),
-        Key::Num2 => Some(3),
-        Key::Num3 => Some(4),
-        Key::Num4 => Some(5),
-        Key::Num5 => Some(6),
-        Key::Num6 => Some(7),
-        Key::Num7 => Some(8),
-        Key::Num8 => Some(9),
-        Key::Num9 => Some(10),
-        Key::Num0 => Some(11),
-        Key::Minus => Some(12),
-        Key::Equals => Some(13),
-        Key::Backspace => Some(14),
-        Key::Tab => Some(15),
-        Key::Q => Some(16),
-        Key::W => Some(17),
-        Key::E => Some(18),
-        Key::R => Some(19),
-        Key::T => Some(20),
-        Key::Y => Some(21),
-        Key::U => Some(22),
-        Key::I => Some(23),
-        Key::O => Some(24),
-        Key::P => Some(25),
-        Key::OpenBracket => Some(26),
-        Key::CloseBracket => Some(27),
-        Key::Enter => Some(28),
-        Key::A => Some(30),
-        Key::S => Some(31),
-        Key::D => Some(32),
-        Key::F => Some(33),
-        Key::G => Some(34),
-        Key::H => Some(35),
-        Key::J => Some(36),
-        Key::K => Some(37),
-        Key::L => Some(38),
-        Key::Semicolon => Some(39),
-        Key::Backslash => Some(43),
-        Key::Z => Some(44),
-        Key::X => Some(45),
-        Key::C => Some(46),
-        Key::V => Some(47),
-        Key::B => Some(48),
-        Key::N => Some(49),
-        Key::M => Some(50),
-        Key::Comma => Some(51),
-        Key::Period => Some(52),
-        Key::Slash => Some(53),
-        Key::Space => Some(57),
-        Key::F1 => Some(59),
-        Key::F2 => Some(60),
-        Key::F3 => Some(61),
-        Key::F4 => Some(62),
-        Key::F5 => Some(63),
-        Key::F6 => Some(64),
-        Key::F7 => Some(65),
-        Key::F8 => Some(66),
-        Key::F9 => Some(67),
-        Key::F10 => Some(68),
-        Key::F11 => Some(87),
-        Key::F12 => Some(88),
-        Key::Home => Some(102),
-        Key::ArrowUp => Some(103),
-        Key::PageUp => Some(104),
-        Key::ArrowLeft => Some(105),
-        Key::ArrowRight => Some(106),
-        Key::End => Some(107),
-        Key::ArrowDown => Some(108),
-        Key::PageDown => Some(109),
-        Key::Insert => Some(110),
-        Key::Delete => Some(111),
-        _ => None,
-    }
+    &[
+        (Key::Escape, 1),
+        (Key::Num1, 2),
+        (Key::Num2, 3),
+        (Key::Num3, 4),
+        (Key::Num4, 5),
+        (Key::Num5, 6),
+        (Key::Num6, 7),
+        (Key::Num7, 8),
+        (Key::Num8, 9),
+        (Key::Num9, 10),
+        (Key::Num0, 11),
+        (Key::Minus, 12),
+        (Key::Equals, 13),
+        (Key::Backspace, 14),
+        (Key::Tab, 15),
+        (Key::Q, 16),
+        (Key::W, 17),
+        (Key::E, 18),
+        (Key::R, 19),
+        (Key::T, 20),
+        (Key::Y, 21),
+        (Key::U, 22),
+        (Key::I, 23),
+        (Key::O, 24),
+        (Key::P, 25),
+        (Key::OpenBracket, 26),
+        (Key::CloseBracket, 27),
+        (Key::Enter, 28),
+        (Key::A, 30),
+        (Key::S, 31),
+        (Key::D, 32),
+        (Key::F, 33),
+        (Key::G, 34),
+        (Key::H, 35),
+        (Key::J, 36),
+        (Key::K, 37),
+        (Key::L, 38),
+        (Key::Semicolon, 39),
+        (Key::Backslash, 43),
+        (Key::Z, 44),
+        (Key::X, 45),
+        (Key::C, 46),
+        (Key::V, 47),
+        (Key::B, 48),
+        (Key::N, 49),
+        (Key::M, 50),
+        (Key::Comma, 51),
+        (Key::Period, 52),
+        (Key::Slash, 53),
+        (Key::Space, 57),
+        (Key::F1, 59),
+        (Key::F2, 60),
+        (Key::F3, 61),
+        (Key::F4, 62),
+        (Key::F5, 63),
+        (Key::F6, 64),
+        (Key::F7, 65),
+        (Key::F8, 66),
+        (Key::F9, 67),
+        (Key::F10, 68),
+        (Key::F11, 87),
+        (Key::F12, 88),
+        (Key::Home, 102),
+        (Key::ArrowUp, 103),
+        (Key::PageUp, 104),
+        (Key::ArrowLeft, 105),
+        (Key::ArrowRight, 106),
+        (Key::End, 107),
+        (Key::ArrowDown, 108),
+        (Key::PageDown, 109),
+        (Key::Insert, 110),
+        (Key::Delete, 111),
+    ]
+};
+
+pub fn egui_key_to_evdev(key: eframe::egui::Key) -> Option<u32> {
+    EGUI_TO_EVDEV_KEYS
+        .iter()
+        .find_map(|&(candidate, code)| (candidate == key).then_some(code))
 }
 
 #[cfg(test)]

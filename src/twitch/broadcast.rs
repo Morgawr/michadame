@@ -31,17 +31,23 @@ impl Drop for BufferRef {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Clamps rendering dimensions to a max 1080p broadcast canvas (1920x1080 max),
 /// preserving aspect ratio and ensuring dimensions are even numbers.
-pub fn clamp_broadcast_resolution(width: u32, height: u32) -> (u32, u32) {
+pub fn clamp_broadcast_resolution(src: VideoDimensions) -> VideoDimensions {
     let max_w = 1920.0f32;
     let max_h = 1080.0f32;
-    let w = width.max(2) as f32;
-    let h = height.max(2) as f32;
+    let w = src.width.max(2) as f32;
+    let h = src.height.max(2) as f32;
     let scale = (max_w / w).min(max_h / h).min(1.0);
-    let target_w = ((w * scale).round() as u32).max(2) & !1;
-    let target_h = ((h * scale).round() as u32).max(2) & !1;
-    (target_w, target_h)
+    let width = ((w * scale).round() as u32).max(2) & !1;
+    let height = ((h * scale).round() as u32).max(2) & !1;
+    VideoDimensions { width, height }
 }
 
 #[derive(Clone, Debug)]
@@ -73,18 +79,23 @@ pub struct BroadcastMetrics {
     pub bytes_sent: AtomicU64,
 }
 
-struct RgbaToYuv420pConverter(*mut ffi::SwsContext);
-impl RgbaToYuv420pConverter {
-    fn new(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Self> {
+struct RgbaConverter(*mut ffi::SwsContext);
+
+impl RgbaConverter {
+    fn new(
+        src: VideoDimensions,
+        dst: VideoDimensions,
+        dst_format: ffi::AVPixelFormat,
+    ) -> Result<Self> {
         unsafe {
             let context = Self(ffi::sws_alloc_context());
             ensure!(!context.0.is_null(), "Cannot allocate broadcast converter");
-            (*context.0).src_w = src_w as i32;
-            (*context.0).src_h = src_h as i32;
-            (*context.0).dst_w = dst_w as i32;
-            (*context.0).dst_h = dst_h as i32;
+            (*context.0).src_w = src.width as i32;
+            (*context.0).src_h = src.height as i32;
+            (*context.0).dst_w = dst.width as i32;
+            (*context.0).dst_h = dst.height as i32;
             (*context.0).src_format = ffi::AVPixelFormat::AV_PIX_FMT_RGBA as i32;
-            (*context.0).dst_format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
+            (*context.0).dst_format = dst_format as i32;
             (*context.0).flags = ff::software::scaling::flag::Flags::BILINEAR.bits() as u32;
             let threads =
                 (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).clamp(1, 4);
@@ -109,326 +120,264 @@ impl RgbaToYuv420pConverter {
         }
     }
 }
-impl Drop for RgbaToYuv420pConverter {
+
+impl Drop for RgbaConverter {
     fn drop(&mut self) {
         unsafe {
             ffi::sws_freeContext(self.0);
         }
+    }
+}
+
+struct SoftwareVideoEncoder {
+    encoder: encoder::Video,
+    scaler: RgbaConverter,
+    yuv_frame: frame::Video,
+    src: VideoDimensions,
+    dst: VideoDimensions,
+}
+
+impl SoftwareVideoEncoder {
+    fn encode(&mut self, rgba: &[u8], src_dims: VideoDimensions, pts: i64) -> Result<Vec<Packet>> {
+        if self.src != src_dims {
+            self.scaler =
+                RgbaConverter::new(src_dims, self.dst, ffi::AVPixelFormat::AV_PIX_FMT_YUV420P)?;
+            self.src = src_dims;
+        }
+        unsafe {
+            check(ffi::av_frame_make_writable(self.yuv_frame.as_mut_ptr()))?;
+            convert_rgba_to_frame(self.scaler.0, &mut self.yuv_frame, rgba, src_dims)?;
+        }
+        self.yuv_frame.set_pts(Some(pts));
+        self.encoder.send_frame(&self.yuv_frame)?;
+        drain_video_packets(&mut self.encoder)
+    }
+}
+
+struct HardwareVideoEncoder {
+    encoder: encoder::Video,
+    frames: BufferRef,
+    _device: BufferRef,
+    sw: frame::Video,
+    scaler: RgbaConverter,
+    src: VideoDimensions,
+    dst: VideoDimensions,
+}
+
+impl HardwareVideoEncoder {
+    fn encode(&mut self, rgba: &[u8], src_dims: VideoDimensions, pts: i64) -> Result<Vec<Packet>> {
+        if self.src != src_dims {
+            self.scaler =
+                RgbaConverter::new(src_dims, self.dst, ffi::AVPixelFormat::AV_PIX_FMT_NV12)?;
+            self.src = src_dims;
+        }
+        let mut hardware = frame::Video::empty();
+        unsafe {
+            check(ffi::av_frame_make_writable(self.sw.as_mut_ptr()))?;
+            convert_rgba_to_frame(self.scaler.0, &mut self.sw, rgba, src_dims)?;
+            check(ffi::av_hwframe_get_buffer(
+                self.frames.0,
+                hardware.as_mut_ptr(),
+                0,
+            ))?;
+            check(ffi::av_hwframe_transfer_data(
+                hardware.as_mut_ptr(),
+                self.sw.as_ptr(),
+                0,
+            ))?;
+        }
+        hardware.set_pts(Some(pts));
+        self.encoder.send_frame(&hardware)?;
+        drain_video_packets(&mut self.encoder)
     }
 }
 
 enum LiveVideoEncoder {
-    Software {
-        encoder: encoder::Video,
-        scaler: RgbaToYuv420pConverter,
-        yuv_frame: frame::Video,
-        src_w: u32,
-        src_h: u32,
-        dst_w: u32,
-        dst_h: u32,
-    },
-    Hardware {
-        encoder: encoder::Video,
-        frames: BufferRef,
-        _device: BufferRef,
-        sw: frame::Video,
-        scaler: RgbaToNv12Converter,
-        src_w: u32,
-        src_h: u32,
-        dst_w: u32,
-        dst_h: u32,
-    },
+    Software(SoftwareVideoEncoder),
+    Hardware(HardwareVideoEncoder),
 }
 
-struct RgbaToNv12Converter(*mut ffi::SwsContext);
-impl RgbaToNv12Converter {
-    fn new(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Self> {
-        unsafe {
-            let context = Self(ffi::sws_alloc_context());
-            ensure!(
-                !context.0.is_null(),
-                "Cannot allocate broadcast NV12 converter"
-            );
-            (*context.0).src_w = src_w as i32;
-            (*context.0).src_h = src_h as i32;
-            (*context.0).dst_w = dst_w as i32;
-            (*context.0).dst_h = dst_h as i32;
-            (*context.0).src_format = ffi::AVPixelFormat::AV_PIX_FMT_RGBA as i32;
-            (*context.0).dst_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
-            (*context.0).flags = ff::software::scaling::flag::Flags::BILINEAR.bits() as u32;
-            let threads =
-                (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).clamp(1, 4);
-            (*context.0).threads = threads as i32;
-            check(ffi::sws_init_context(
-                context.0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            ))?;
-            let coeff = ffi::sws_getCoefficients(ffi::SWS_CS_ITU709);
-            check(ffi::sws_setColorspaceDetails(
-                context.0,
-                coeff,
-                1,
-                coeff,
-                0,
-                0,
-                1 << 16,
-                1 << 16,
-            ))?;
-            Ok(context)
-        }
+fn configure_base_video_encoder(
+    codec: ff::Codec,
+    dst: VideoDimensions,
+    pixel_format: format::Pixel,
+) -> Result<encoder::video::Video> {
+    let mut enc = codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()?;
+    enc.set_width(dst.width);
+    enc.set_height(dst.height);
+    enc.set_format(pixel_format);
+    enc.set_time_base((1, 1000));
+    enc.set_frame_rate(Some(Rational(60, 1)));
+    enc.set_gop(120); // 2s GOP at 60 fps
+    enc.set_max_b_frames(0);
+    enc.set_flags(codec::Flags::GLOBAL_HEADER);
+    Ok(enc)
+}
+
+fn open_software_video_encoder(
+    config: &BroadcastConfig,
+    src: VideoDimensions,
+    dst: VideoDimensions,
+) -> Result<LiveVideoEncoder> {
+    let codec =
+        encoder::find_by_name("libx264").context("libx264 encoder is unavailable in FFmpeg")?;
+    let enc = configure_base_video_encoder(codec, dst, format::Pixel::YUV420P)?;
+
+    let mut options = ff::Dictionary::new();
+    options.set("preset", &config.encoder_preset);
+    options.set("tune", "zerolatency");
+    options.set("profile", "high");
+    let bps = (config.video_bitrate_kbps as u64 * 1000).to_string();
+    options.set("b", &bps);
+    options.set("maxrate", &bps);
+    options.set("bufsize", &bps);
+    options.set("g", "120");
+    options.set("keyint_min", "60");
+
+    let opened = enc
+        .open_with(options)
+        .context("Failed to open libx264 encoder")?;
+    let scaler = RgbaConverter::new(src, dst, ffi::AVPixelFormat::AV_PIX_FMT_YUV420P)?;
+    let yuv_frame = frame::Video::new(format::Pixel::YUV420P, dst.width, dst.height);
+    Ok(LiveVideoEncoder::Software(SoftwareVideoEncoder {
+        encoder: opened,
+        scaler,
+        yuv_frame,
+        src,
+        dst,
+    }))
+}
+
+unsafe fn apply_vaapi_color_metadata(enc: &mut encoder::video::Video) {
+    let raw = enc.as_mut_ptr();
+    (*raw).color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
+    (*raw).colorspace = ffi::AVColorSpace::AVCOL_SPC_BT709;
+    (*raw).color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+    (*raw).color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1;
+}
+
+fn init_vaapi_hw_context(
+    enc: &mut encoder::video::Video,
+    render_device: &str,
+    dst: VideoDimensions,
+) -> Result<(BufferRef, BufferRef)> {
+    let mut device = BufferRef(ptr::null_mut());
+    let dev_name = CString::new(render_device)?;
+    unsafe {
+        check(ffi::av_hwdevice_ctx_create(
+            &mut device.0,
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            dev_name.as_ptr(),
+            ptr::null_mut(),
+            0,
+        ))
+        .context("Cannot initialize VAAPI hardware device for broadcast")?;
+        let frames = BufferRef(ffi::av_hwframe_ctx_alloc(device.0));
+        ensure!(
+            !frames.0.is_null(),
+            "Cannot allocate broadcast VAAPI frame pool"
+        );
+        let pool = (*frames.0).data as *mut ffi::AVHWFramesContext;
+        (*pool).format = ffi::AVPixelFormat::AV_PIX_FMT_VAAPI;
+        (*pool).sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
+        (*pool).width = dst.width as i32;
+        (*pool).height = dst.height as i32;
+        (*pool).initial_pool_size = 4;
+        check(ffi::av_hwframe_ctx_init(frames.0))?;
+        (*enc.as_mut_ptr()).hw_frames_ctx = ffi::av_buffer_ref(frames.0);
+        ensure!(
+            !(*enc.as_ptr()).hw_frames_ctx.is_null(),
+            "Cannot retain VAAPI pool"
+        );
+        apply_vaapi_color_metadata(enc);
+        Ok((device, frames))
     }
 }
-impl Drop for RgbaToNv12Converter {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::sws_freeContext(self.0);
+
+fn open_hardware_video_encoder(
+    config: &BroadcastConfig,
+    src: VideoDimensions,
+    dst: VideoDimensions,
+) -> Result<LiveVideoEncoder> {
+    let codec = encoder::find_by_name("h264_vaapi")
+        .context("h264_vaapi encoder is unavailable in FFmpeg")?;
+    let mut enc = configure_base_video_encoder(codec, dst, format::Pixel::VAAPI)?;
+    let (device, frames) = init_vaapi_hw_context(&mut enc, &config.render_device, dst)?;
+
+    let mut options = ff::Dictionary::new();
+    options.set("async_depth", "1");
+    options.set("rc_mode", "CBR");
+    let bps = (config.video_bitrate_kbps as u64 * 1000).to_string();
+    options.set("b", &bps);
+    options.set("maxrate", &bps);
+    options.set("bufsize", &bps);
+
+    let opened = enc
+        .open_with(options)
+        .context("Hardware VAAPI encoder rejected settings")?;
+    let scaler = RgbaConverter::new(src, dst, ffi::AVPixelFormat::AV_PIX_FMT_NV12)?;
+    let sw = frame::Video::new(format::Pixel::NV12, dst.width, dst.height);
+    Ok(LiveVideoEncoder::Hardware(HardwareVideoEncoder {
+        encoder: opened,
+        frames,
+        _device: device,
+        sw,
+        scaler,
+        src,
+        dst,
+    }))
+}
+
+fn drain_video_packets(encoder: &mut encoder::Video) -> Result<Vec<Packet>> {
+    let mut packets = Vec::new();
+    loop {
+        let mut packet = Packet::empty();
+        match encoder.receive_packet(&mut packet) {
+            Ok(()) => packets.push(packet),
+            Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
+            Err(ff::Error::Eof) => break,
+            Err(e) => return Err(e.into()),
         }
     }
+    Ok(packets)
 }
 
 impl LiveVideoEncoder {
-    fn new(
-        config: &BroadcastConfig,
-        src_w: u32,
-        src_h: u32,
-        dst_w: u32,
-        dst_h: u32,
-    ) -> Result<Self> {
+    fn new(config: &BroadcastConfig, src: VideoDimensions, dst: VideoDimensions) -> Result<Self> {
         ff::init()?;
         match config.video_encoder {
-            StreamingVideoEncoder::SoftwareX264 => {
-                let codec = encoder::find_by_name("libx264")
-                    .context("libx264 encoder is unavailable in FFmpeg")?;
-                let mut enc = codec::context::Context::new_with_codec(codec)
-                    .encoder()
-                    .video()?;
-                enc.set_width(dst_w);
-                enc.set_height(dst_h);
-                enc.set_format(format::Pixel::YUV420P);
-                enc.set_time_base((1, 1000));
-                enc.set_frame_rate(Some(Rational(60, 1)));
-                enc.set_gop(120); // 2s GOP at 60 fps
-                enc.set_max_b_frames(0);
-                enc.set_flags(codec::Flags::GLOBAL_HEADER);
-
-                let mut options = ff::Dictionary::new();
-                options.set("preset", &config.encoder_preset);
-                options.set("tune", "zerolatency");
-                options.set("profile", "high");
-                let bps = (config.video_bitrate_kbps as u64 * 1000).to_string();
-                options.set("b", &bps);
-                options.set("maxrate", &bps);
-                options.set("bufsize", &bps);
-                options.set("g", "120");
-                options.set("keyint_min", "60");
-
-                let opened = enc
-                    .open_with(options)
-                    .context("Failed to open libx264 encoder")?;
-                let scaler = RgbaToYuv420pConverter::new(src_w, src_h, dst_w, dst_h)?;
-                let yuv_frame = frame::Video::new(format::Pixel::YUV420P, dst_w, dst_h);
-                Ok(Self::Software {
-                    encoder: opened,
-                    scaler,
-                    yuv_frame,
-                    src_w,
-                    src_h,
-                    dst_w,
-                    dst_h,
-                })
-            }
-            StreamingVideoEncoder::HardwareVaapi => {
-                let codec = encoder::find_by_name("h264_vaapi")
-                    .context("h264_vaapi encoder is unavailable in FFmpeg")?;
-                let mut enc = codec::context::Context::new_with_codec(codec)
-                    .encoder()
-                    .video()?;
-                enc.set_width(dst_w);
-                enc.set_height(dst_h);
-                enc.set_format(format::Pixel::VAAPI);
-                enc.set_time_base((1, 1000));
-                enc.set_frame_rate(Some(Rational(60, 1)));
-                enc.set_gop(120);
-                enc.set_max_b_frames(0);
-                enc.set_flags(codec::Flags::GLOBAL_HEADER);
-
-                let mut device = BufferRef(ptr::null_mut());
-                let dev_name = CString::new(config.render_device.as_str())?;
-                let frames;
-                unsafe {
-                    check(ffi::av_hwdevice_ctx_create(
-                        &mut device.0,
-                        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-                        dev_name.as_ptr(),
-                        ptr::null_mut(),
-                        0,
-                    ))
-                    .context("Cannot initialize VAAPI hardware device for broadcast")?;
-                    frames = BufferRef(ffi::av_hwframe_ctx_alloc(device.0));
-                    ensure!(
-                        !frames.0.is_null(),
-                        "Cannot allocate broadcast VAAPI frame pool"
-                    );
-                    let pool = (*frames.0).data as *mut ffi::AVHWFramesContext;
-                    (*pool).format = ffi::AVPixelFormat::AV_PIX_FMT_VAAPI;
-                    (*pool).sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
-                    (*pool).width = dst_w as i32;
-                    (*pool).height = dst_h as i32;
-                    (*pool).initial_pool_size = 4;
-                    check(ffi::av_hwframe_ctx_init(frames.0))?;
-                    (*enc.as_mut_ptr()).hw_frames_ctx = ffi::av_buffer_ref(frames.0);
-                    ensure!(
-                        !(*enc.as_ptr()).hw_frames_ctx.is_null(),
-                        "Cannot retain VAAPI pool"
-                    );
-                    (*enc.as_mut_ptr()).color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
-                    (*enc.as_mut_ptr()).colorspace = ffi::AVColorSpace::AVCOL_SPC_BT709;
-                    (*enc.as_mut_ptr()).color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
-                    (*enc.as_mut_ptr()).color_trc =
-                        ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1;
-                }
-
-                let mut options = ff::Dictionary::new();
-                options.set("async_depth", "1");
-                options.set("rc_mode", "CBR");
-                let bps = (config.video_bitrate_kbps as u64 * 1000).to_string();
-                options.set("b", &bps);
-                options.set("maxrate", &bps);
-                options.set("bufsize", &bps);
-
-                let opened = enc
-                    .open_with(options)
-                    .context("Hardware VAAPI encoder rejected settings")?;
-                let scaler = RgbaToNv12Converter::new(src_w, src_h, dst_w, dst_h)?;
-                let sw = frame::Video::new(format::Pixel::NV12, dst_w, dst_h);
-                Ok(Self::Hardware {
-                    encoder: opened,
-                    frames,
-                    _device: device,
-                    sw,
-                    scaler,
-                    src_w,
-                    src_h,
-                    dst_w,
-                    dst_h,
-                })
-            }
+            StreamingVideoEncoder::SoftwareX264 => open_software_video_encoder(config, src, dst),
+            StreamingVideoEncoder::HardwareVaapi => open_hardware_video_encoder(config, src, dst),
         }
     }
 
     fn parameters(&self) -> codec::Parameters {
         match self {
-            Self::Software { encoder, .. } => codec::Parameters::from(encoder),
-            Self::Hardware { encoder, .. } => codec::Parameters::from(encoder),
+            Self::Software(sw) => codec::Parameters::from(&sw.encoder),
+            Self::Hardware(hw) => codec::Parameters::from(&hw.encoder),
         }
     }
 
-    fn encode(&mut self, rgba: &[u8], src_w: u32, src_h: u32, pts: i64) -> Result<Vec<Packet>> {
+    fn encode(&mut self, rgba: &[u8], src_dims: VideoDimensions, pts: i64) -> Result<Vec<Packet>> {
         match self {
-            Self::Software {
-                encoder,
-                scaler,
-                yuv_frame,
-                src_w: cur_w,
-                src_h: cur_h,
-                dst_w,
-                dst_h,
-            } => {
-                if *cur_w != src_w || *cur_h != src_h {
-                    *scaler = RgbaToYuv420pConverter::new(src_w, src_h, *dst_w, *dst_h)?;
-                    *cur_w = src_w;
-                    *cur_h = src_h;
-                }
-                unsafe {
-                    check(ffi::av_frame_make_writable(yuv_frame.as_mut_ptr()))?;
-                    convert_rgba_to_frame(scaler.0, yuv_frame, rgba, src_w, src_h)?;
-                }
-                yuv_frame.set_pts(Some(pts));
-                encoder.send_frame(yuv_frame)?;
-                let mut packets = Vec::new();
-                loop {
-                    let mut packet = Packet::empty();
-                    match encoder.receive_packet(&mut packet) {
-                        Ok(()) => packets.push(packet),
-                        Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
-                        Err(ff::Error::Eof) => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Ok(packets)
-            }
-            Self::Hardware {
-                encoder,
-                frames,
-                sw,
-                scaler,
-                src_w: cur_w,
-                src_h: cur_h,
-                dst_w,
-                dst_h,
-                ..
-            } => {
-                if *cur_w != src_w || *cur_h != src_h {
-                    *scaler = RgbaToNv12Converter::new(src_w, src_h, *dst_w, *dst_h)?;
-                    *cur_w = src_w;
-                    *cur_h = src_h;
-                }
-                unsafe {
-                    check(ffi::av_frame_make_writable(sw.as_mut_ptr()))?;
-                    convert_rgba_to_frame(scaler.0, sw, rgba, src_w, src_h)?;
-                }
-                let mut hardware = frame::Video::empty();
-                unsafe {
-                    check(ffi::av_hwframe_get_buffer(
-                        frames.0,
-                        hardware.as_mut_ptr(),
-                        0,
-                    ))?;
-                    check(ffi::av_hwframe_transfer_data(
-                        hardware.as_mut_ptr(),
-                        sw.as_ptr(),
-                        0,
-                    ))?;
-                }
-                hardware.set_pts(Some(pts));
-                encoder.send_frame(&hardware)?;
-                let mut packets = Vec::new();
-                loop {
-                    let mut packet = Packet::empty();
-                    match encoder.receive_packet(&mut packet) {
-                        Ok(()) => packets.push(packet),
-                        Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
-                        Err(ff::Error::Eof) => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Ok(packets)
-            }
+            Self::Software(sw) => sw.encode(rgba, src_dims, pts),
+            Self::Hardware(hw) => hw.encode(rgba, src_dims, pts),
         }
     }
 
     fn flush(&mut self) -> Result<Vec<Packet>> {
         let encoder = match self {
-            Self::Software { encoder, .. } => encoder,
-            Self::Hardware { encoder, .. } => encoder,
+            Self::Software(sw) => &mut sw.encoder,
+            Self::Hardware(hw) => &mut hw.encoder,
         };
         match encoder.send_eof() {
             Ok(()) | Err(ff::Error::Eof) => {}
             Err(ff::Error::Other { errno }) if errno == libc::EINVAL => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         }
-        let mut packets = Vec::new();
-        loop {
-            let mut packet = Packet::empty();
-            match encoder.receive_packet(&mut packet) {
-                Ok(()) => packets.push(packet),
-                Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
-                Err(ff::Error::Eof) => break,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(packets)
+        drain_video_packets(encoder)
     }
 }
 
@@ -436,9 +385,9 @@ unsafe fn convert_rgba_to_frame(
     sws: *mut ffi::SwsContext,
     dst: &mut frame::Video,
     rgba: &[u8],
-    width: u32,
-    height: u32,
+    dims: VideoDimensions,
 ) -> Result<()> {
+    let (width, height) = (dims.width, dims.height);
     ensure!(
         width > 0 && height > 0 && rgba.len() == width as usize * height as usize * 4,
         "Invalid RGBA surface"
@@ -457,7 +406,6 @@ unsafe fn convert_rgba_to_frame(
         ffi::AV_BUFFER_FLAG_READONLY,
     );
     ensure!(!(*source).buf[0].is_null(), "Cannot reference RGBA buffer");
-    // Flip bottom-up OpenGL via negative stride
     (*source).data[0] = rgba
         .as_ptr()
         .add((height as usize - 1) * width as usize * 4)
@@ -599,35 +547,34 @@ impl RtmpInterruptState {
         self.deadline_ns.store(0, Ordering::Release);
     }
 
-    fn should_interrupt(&self) -> bool {
-        let now_ns = self.origin.elapsed().as_nanos() as u64;
-        if self.stop_requested.load(Ordering::Acquire) {
-            if !self.connected.load(Ordering::Acquire) {
-                return true;
-            }
-            let mut stop_dl = self.stop_deadline_ns.load(Ordering::Acquire);
-            if stop_dl == 0 {
-                let grace_ns = RTMP_STOP_GRACE_TIMEOUT.as_nanos() as u64;
-                let candidate = now_ns.saturating_add(grace_ns).max(1);
-                stop_dl = match self.stop_deadline_ns.compare_exchange(
-                    0,
-                    candidate,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => candidate,
-                    Err(existing) => existing,
-                };
-            }
-            if now_ns >= stop_dl {
-                return true;
-            }
-        }
-        let deadline = self.deadline_ns.load(Ordering::Acquire);
-        if deadline != 0 && now_ns >= deadline {
+    fn stop_grace_expired(&self, now_ns: u64) -> bool {
+        if !self.connected.load(Ordering::Acquire) {
             return true;
         }
-        false
+        let mut stop_dl = self.stop_deadline_ns.load(Ordering::Acquire);
+        if stop_dl == 0 {
+            let grace_ns = RTMP_STOP_GRACE_TIMEOUT.as_nanos() as u64;
+            let candidate = now_ns.saturating_add(grace_ns).max(1);
+            stop_dl = match self.stop_deadline_ns.compare_exchange(
+                0,
+                candidate,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => candidate,
+                Err(existing) => existing,
+            };
+        }
+        now_ns >= stop_dl
+    }
+
+    fn should_interrupt(&self) -> bool {
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
+        if self.stop_requested.load(Ordering::Acquire) && self.stop_grace_expired(now_ns) {
+            return true;
+        }
+        let deadline = self.deadline_ns.load(Ordering::Acquire);
+        deadline != 0 && now_ns >= deadline
     }
 }
 
@@ -637,6 +584,33 @@ unsafe extern "C" fn rtmp_interrupt_callback(opaque: *mut libc::c_void) -> libc:
     }
     let state = &*(opaque as *const RtmpInterruptState);
     i32::from(state.should_interrupt())
+}
+
+unsafe fn open_rtmp_avio(
+    ctx: *mut ffi::AVFormatContext,
+    c_url: &CString,
+    interrupt_state: &RtmpInterruptState,
+    io_timeout: Duration,
+) -> Result<()> {
+    let mut raw_opts: *mut ffi::AVDictionary = ptr::null_mut();
+    let timeout_us = CString::new(io_timeout.as_micros().max(50_000).to_string()).unwrap();
+    let k_rw_timeout = CString::new("rw_timeout").unwrap();
+    let k_tcp_nodelay = CString::new("tcp_nodelay").unwrap();
+    let v_one = CString::new("1").unwrap();
+    ffi::av_dict_set(&mut raw_opts, k_rw_timeout.as_ptr(), timeout_us.as_ptr(), 0);
+    ffi::av_dict_set(&mut raw_opts, k_tcp_nodelay.as_ptr(), v_one.as_ptr(), 0);
+
+    interrupt_state.set_deadline(io_timeout);
+    let open_res = ffi::avio_open2(
+        &mut (*ctx).pb,
+        c_url.as_ptr(),
+        ffi::AVIO_FLAG_WRITE,
+        &(*ctx).interrupt_callback,
+        &mut raw_opts,
+    );
+    interrupt_state.clear_deadline();
+    ffi::av_dict_free(&mut raw_opts);
+    check(open_res).context("Failed to connect to RTMP ingest server")
 }
 
 fn open_rtmp_flv_output(
@@ -662,40 +636,19 @@ fn open_rtmp_flv_output(
             "avformat_alloc_output_context2 returned null"
         );
 
-        let int_cb = ffi::AVIOInterruptCB {
+        (*ctx).interrupt_callback = ffi::AVIOInterruptCB {
             callback: Some(rtmp_interrupt_callback),
             opaque: (interrupt_state as *const RtmpInterruptState)
                 .cast_mut()
                 .cast::<libc::c_void>(),
         };
-        (*ctx).interrupt_callback = int_cb;
 
         if ((*(*ctx).oformat).flags & ffi::AVFMT_NOFILE) == 0 {
-            let mut raw_opts: *mut ffi::AVDictionary = ptr::null_mut();
-            let timeout_us = CString::new(io_timeout.as_micros().max(50_000).to_string()).unwrap();
-            let k_rw_timeout = CString::new("rw_timeout").unwrap();
-            let k_tcp_nodelay = CString::new("tcp_nodelay").unwrap();
-            let v_one = CString::new("1").unwrap();
-            ffi::av_dict_set(&mut raw_opts, k_rw_timeout.as_ptr(), timeout_us.as_ptr(), 0);
-            ffi::av_dict_set(&mut raw_opts, k_tcp_nodelay.as_ptr(), v_one.as_ptr(), 0);
-
-            interrupt_state.set_deadline(io_timeout);
-            let open_res = ffi::avio_open2(
-                &mut (*ctx).pb,
-                c_url.as_ptr(),
-                ffi::AVIO_FLAG_WRITE,
-                &(*ctx).interrupt_callback,
-                &mut raw_opts,
-            );
-            interrupt_state.clear_deadline();
-            ffi::av_dict_free(&mut raw_opts);
-
-            if let Err(e) = check(open_res) {
+            if let Err(e) = open_rtmp_avio(ctx, &c_url, interrupt_state, io_timeout) {
                 ffi::avformat_free_context(ctx);
-                return Err(e).context("Failed to connect to RTMP ingest server");
+                return Err(e);
             }
         }
-
         Ok(format::context::Output::wrap(ctx))
     }
 }
@@ -724,6 +677,21 @@ pub struct BroadcastHandle {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+type StopJoinPair = Mutex<Option<(Option<Receiver<()>>, std::thread::JoinHandle<()>)>>;
+
+fn drain_stop_pair(pair: &StopJoinPair) {
+    let Ok(mut guard) = pair.lock() else {
+        return;
+    };
+    let Some((done_rx, thread)) = guard.take() else {
+        return;
+    };
+    if let Some(rx) = done_rx {
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
+    let _ = thread.join();
+}
+
 impl BroadcastHandle {
     pub fn is_live(&self) -> bool {
         matches!(*self.status.lock().unwrap(), BroadcastStatus::Live { .. })
@@ -743,32 +711,16 @@ impl BroadcastHandle {
             }
         }
         let done_rx = self.done_rx.take();
-        if let Some(t) = self.thread.take() {
-            let pair = std::sync::Arc::new(std::sync::Mutex::new(Some((done_rx, t))));
-            let pair_bg = std::sync::Arc::clone(&pair);
-            if std::thread::Builder::new()
-                .name("twitch-broadcast-stop".into())
-                .spawn(move || {
-                    if let Ok(mut guard) = pair_bg.lock() {
-                        if let Some((done_rx, t)) = guard.take() {
-                            if let Some(rx) = done_rx {
-                                let _ = rx.recv_timeout(Duration::from_secs(3));
-                            }
-                            let _ = t.join();
-                        }
-                    }
-                })
-                .is_err()
-            {
-                if let Ok(mut guard) = pair.lock() {
-                    if let Some((done_rx, t)) = guard.take() {
-                        if let Some(rx) = done_rx {
-                            let _ = rx.recv_timeout(Duration::from_secs(3));
-                        }
-                        let _ = t.join();
-                    }
-                }
-            }
+        let Some(t) = self.thread.take() else {
+            return;
+        };
+        let pair = Arc::new(Mutex::new(Some((done_rx, t))));
+        let pair_bg = Arc::clone(&pair);
+        let spawned = std::thread::Builder::new()
+            .name("twitch-broadcast-stop".into())
+            .spawn(move || drain_stop_pair(&pair_bg));
+        if spawned.is_err() {
+            drain_stop_pair(&pair);
         }
     }
 
@@ -834,6 +786,124 @@ pub fn start_broadcast(
     start_broadcast_with_timeout(config, audio_tap, DEFAULT_RTMP_IO_TIMEOUT)
 }
 
+fn allocate_video_buffers() -> (Sender<Vec<u8>>, Receiver<Vec<u8>>) {
+    const MAX_BROADCAST_FRAME_BYTES: usize = 1920 * 1080 * 4;
+    let (vfree_tx, vfree_rx) = bounded::<Vec<u8>>(4);
+    for _ in 0..4 {
+        let mut buf = vec![0u8; MAX_BROADCAST_FRAME_BYTES];
+        for page in buf.chunks_mut(4096) {
+            page[0] = 0;
+        }
+        let _ = vfree_tx.send(buf);
+    }
+    (vfree_tx, vfree_rx)
+}
+
+struct AudioQueuePair {
+    ready_tx: Sender<AudioBlock>,
+    ready_rx: Receiver<AudioBlock>,
+    free_tx: Sender<AudioBlock>,
+    free_rx: Receiver<AudioBlock>,
+}
+
+fn allocate_audio_queue_pair() -> AudioQueuePair {
+    let (ready_tx, ready_rx) = bounded::<AudioBlock>(AUDIO_BLOCKS);
+    let (free_tx, free_rx) = bounded::<AudioBlock>(AUDIO_BLOCKS);
+    for _ in 0..AUDIO_BLOCKS {
+        let _ = free_tx.send(AudioBlock {
+            samples: Box::new([0.; AUDIO_SAMPLES]),
+            len: 0,
+            rate: 48000,
+            channels: 2,
+            at: 0,
+            continuous: false,
+        });
+    }
+    AudioQueuePair {
+        ready_tx,
+        ready_rx,
+        free_tx,
+        free_rx,
+    }
+}
+
+fn make_audio_route(
+    ready: Sender<AudioBlock>,
+    free: Receiver<AudioBlock>,
+    stop: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+) -> AudioRoute {
+    AudioRoute {
+        ready,
+        free,
+        stop,
+        dropped,
+        partial: None,
+        next_continuous: false,
+        format: None,
+    }
+}
+
+fn finalize_broadcast_status(
+    result: Result<()>,
+    stop: &AtomicBool,
+    status: &Mutex<BroadcastStatus>,
+    audio_tap: &crate::replay::AudioTap,
+) {
+    let stopped_by_user = stop.load(Ordering::Acquire);
+    if !stopped_by_user {
+        audio_tap.unregister_broadcast_routes();
+    }
+    match result {
+        Err(e) if !stopped_by_user => {
+            tracing::error!("Twitch broadcast stopped with error: {e:#}");
+            *status.lock().unwrap() = BroadcastStatus::Error(format!("{e:#}"));
+        }
+        _ => {
+            let mut st = status.lock().unwrap();
+            if !matches!(*st, BroadcastStatus::Error(_)) {
+                *st = BroadcastStatus::Offline;
+            }
+        }
+    }
+}
+
+struct BroadcastAudioChannels {
+    game_rx: Receiver<AudioBlock>,
+    game_free_tx: Sender<AudioBlock>,
+    mic_rx: Receiver<AudioBlock>,
+    mic_free_tx: Sender<AudioBlock>,
+}
+
+fn setup_broadcast_audio_routes(
+    audio_tap: &crate::replay::AudioTap,
+    stop: &Arc<AtomicBool>,
+    audio_dropped: &Arc<AtomicU64>,
+) -> BroadcastAudioChannels {
+    let game = allocate_audio_queue_pair();
+    let mic = allocate_audio_queue_pair();
+    audio_tap.register_broadcast_routes(
+        make_audio_route(
+            game.ready_tx,
+            game.free_rx,
+            stop.clone(),
+            audio_dropped.clone(),
+        ),
+        make_audio_route(
+            mic.ready_tx,
+            mic.free_rx,
+            stop.clone(),
+            audio_dropped.clone(),
+        ),
+    );
+    BroadcastAudioChannels {
+        game_rx: game.ready_rx,
+        game_free_tx: game.free_tx,
+        mic_rx: mic.ready_rx,
+        mic_free_tx: mic.free_tx,
+    }
+}
+
 fn start_broadcast_with_timeout(
     config: BroadcastConfig,
     audio_tap: Arc<crate::replay::AudioTap>,
@@ -847,119 +917,48 @@ fn start_broadcast_with_timeout(
     let metrics = Arc::new(BroadcastMetrics::default());
     let stop = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = bounded::<()>(1);
-
-    // Video frame queue: small capacity of 3 frames to strictly ensure low latency.
-    let (vtx, vrx) = bounded::<VideoFrame>(3);
-    let (vfree_tx, vfree_rx) = bounded::<Vec<u8>>(4);
-    const MAX_BROADCAST_FRAME_BYTES: usize = 1920 * 1080 * 4;
-    for _ in 0..4 {
-        let mut buf = vec![0u8; MAX_BROADCAST_FRAME_BYTES];
-        for page in buf.chunks_mut(4096) {
-            page[0] = 0;
-        }
-        let _ = vfree_tx.send(buf);
-    }
-
-    // Audio queues
-    let (game_tx, game_rx) = bounded::<AudioBlock>(AUDIO_BLOCKS);
-    let (game_free_tx, game_free_rx) = bounded::<AudioBlock>(AUDIO_BLOCKS);
-    for _ in 0..AUDIO_BLOCKS {
-        let _ = game_free_tx.send(AudioBlock {
-            samples: Box::new([0.; AUDIO_SAMPLES]),
-            len: 0,
-            rate: 48000,
-            channels: 2,
-            at: 0,
-            continuous: false,
-        });
-    }
-
-    let (mic_tx, mic_rx) = bounded::<AudioBlock>(AUDIO_BLOCKS);
-    let (mic_free_tx, mic_free_rx) = bounded::<AudioBlock>(AUDIO_BLOCKS);
-    for _ in 0..AUDIO_BLOCKS {
-        let _ = mic_free_tx.send(AudioBlock {
-            samples: Box::new([0.; AUDIO_SAMPLES]),
-            len: 0,
-            rate: 48000,
-            channels: 2,
-            at: 0,
-            continuous: false,
-        });
-    }
-
-    audio_tap.register_broadcast_routes(
-        AudioRoute {
-            ready: game_tx,
-            free: game_free_rx,
-            stop: stop.clone(),
-            dropped: metrics.audio_dropped.clone(),
-            partial: None,
-            next_continuous: false,
-            format: None,
-        },
-        AudioRoute {
-            ready: mic_tx,
-            free: mic_free_rx,
-            stop: stop.clone(),
-            dropped: metrics.audio_dropped.clone(),
-            partial: None,
-            next_continuous: false,
-            format: None,
-        },
-    );
-
-    let worker_config = config.clone();
-    let worker_status = status.clone();
-    let worker_metrics = metrics.clone();
-    let worker_stop = stop.clone();
-    let worker_audio_tap = audio_tap.clone();
-
-    let thread = std::thread::Builder::new()
-        .name("twitch-broadcast".into())
-        .spawn(move || {
-            let result = run_broadcast_loop(
-                worker_config,
-                vrx,
-                game_rx,
-                game_free_tx,
-                mic_rx,
-                mic_free_tx,
-                &worker_status,
-                &worker_metrics,
-                &worker_stop,
-                &worker_audio_tap,
-                io_timeout,
-            );
-            let stopped_by_user = worker_stop.load(Ordering::Acquire);
-            if !stopped_by_user {
-                worker_audio_tap.unregister_broadcast_routes();
-            }
-            match result {
-                Err(e) if !stopped_by_user => {
-                    tracing::error!("Twitch broadcast stopped with error: {e:#}");
-                    *worker_status.lock().unwrap() = BroadcastStatus::Error(format!("{e:#}"));
-                }
-                _ => {
-                    let mut st = worker_status.lock().unwrap();
-                    if !matches!(*st, BroadcastStatus::Error(_)) {
-                        *st = BroadcastStatus::Offline;
-                    }
-                }
-            }
-            let _ = done_tx.send(());
-        })?;
-
+    let (video_tx, video_rx) = bounded::<VideoFrame>(3);
+    let (video_free_tx, video_free_rx) = allocate_video_buffers();
+    let audio = setup_broadcast_audio_routes(&audio_tap, &stop, &metrics.audio_dropped);
+    let input = BroadcastLoopInput {
+        config,
+        video_rx,
+        audio,
+        status: status.clone(),
+        metrics: metrics.clone(),
+        stop: stop.clone(),
+        audio_tap: audio_tap.clone(),
+        io_timeout,
+    };
+    let thread = spawn_broadcast_worker(input, done_tx)?;
     Ok(BroadcastHandle {
         status,
         metrics,
         stop,
-        video_tx: vtx,
-        video_free_rx: vfree_rx,
-        video_free_tx: vfree_tx,
+        video_tx,
+        video_free_rx,
+        video_free_tx,
         audio_tap,
         done_rx: Some(done_rx),
         thread: Some(thread),
     })
+}
+
+fn spawn_broadcast_worker(
+    input: BroadcastLoopInput,
+    done_tx: Sender<()>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let status = input.status.clone();
+    let stop = input.stop.clone();
+    let audio_tap = input.audio_tap.clone();
+    let handle = std::thread::Builder::new()
+        .name("twitch-broadcast".into())
+        .spawn(move || {
+            let result = run_broadcast_loop(input);
+            finalize_broadcast_status(result, &stop, &status, &audio_tap);
+            let _ = done_tx.send(());
+        })?;
+    Ok(handle)
 }
 
 #[derive(Clone, Copy)]
@@ -972,6 +971,108 @@ struct QueuedRtmpPacket {
     kind: RtmpMediaKind,
     in_time_base: Rational,
     packet: Packet,
+}
+
+struct RtmpWriterConfig {
+    url: String,
+    video_params: codec::Parameters,
+    audio_params: codec::Parameters,
+    pkt_rx: Receiver<QueuedRtmpPacket>,
+    status: Arc<Mutex<BroadcastStatus>>,
+    metrics: Arc<BroadcastMetrics>,
+    stop: Arc<AtomicBool>,
+    io_timeout: Duration,
+}
+
+struct RtmpMuxState {
+    video_out_tb: Rational,
+    audio_out_tb: Rational,
+    last_video_mux_dts: i64,
+    last_audio_mux_dts: i64,
+    last_stat_time: Instant,
+    video_packets_this_sec: u32,
+    bytes_this_sec: u64,
+}
+
+impl RtmpMuxState {
+    fn new(output: &format::context::Output) -> Self {
+        let video_out_tb = output
+            .stream(0)
+            .map(|s| s.time_base())
+            .unwrap_or(Rational(1, 1000));
+        let audio_out_tb = output
+            .stream(1)
+            .map(|s| s.time_base())
+            .unwrap_or(Rational(1, 1000));
+        Self {
+            video_out_tb,
+            audio_out_tb,
+            last_video_mux_dts: -1,
+            last_audio_mux_dts: -1,
+            last_stat_time: Instant::now(),
+            video_packets_this_sec: 0,
+            bytes_this_sec: 0,
+        }
+    }
+
+    fn prepare_packet(&mut self, item: &mut QueuedRtmpPacket) {
+        match item.kind {
+            RtmpMediaKind::Video { fallback_pts } => {
+                if item.in_time_base != self.video_out_tb {
+                    item.packet.rescale_ts(item.in_time_base, self.video_out_tb);
+                }
+                let dts = item
+                    .packet
+                    .dts()
+                    .unwrap_or(fallback_pts)
+                    .max(self.last_video_mux_dts + 1);
+                let pts = item.packet.pts().unwrap_or(fallback_pts).max(dts);
+                self.last_video_mux_dts = dts;
+                item.packet.set_stream(0);
+                item.packet.set_position(-1);
+                item.packet.set_pts(Some(pts));
+                item.packet.set_dts(Some(dts));
+            }
+            RtmpMediaKind::Audio => {
+                if item.in_time_base != self.audio_out_tb {
+                    item.packet.rescale_ts(item.in_time_base, self.audio_out_tb);
+                }
+                let dts = item
+                    .packet
+                    .dts()
+                    .unwrap_or(0)
+                    .max(0)
+                    .max(self.last_audio_mux_dts + 1);
+                let pts = item.packet.pts().unwrap_or(dts).max(dts);
+                self.last_audio_mux_dts = dts;
+                item.packet.set_stream(1);
+                item.packet.set_position(-1);
+                item.packet.set_pts(Some(pts));
+                item.packet.set_dts(Some(dts));
+            }
+        }
+    }
+
+    fn record_sent(&mut self, kind: RtmpMediaKind, pkt_bytes: u64, metrics: &BroadcastMetrics) {
+        self.bytes_this_sec += pkt_bytes;
+        if matches!(kind, RtmpMediaKind::Video { .. }) {
+            self.video_packets_this_sec += 1;
+            metrics.frames_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.last_stat_time.elapsed() >= Duration::from_secs(1) {
+            let elapsed = self.last_stat_time.elapsed().as_secs_f32();
+            let fps = ((self.video_packets_this_sec as f32 / elapsed) * 10.0).round() as u32;
+            let kbps = ((self.bytes_this_sec as f32 * 8.0 / 1000.0) / elapsed).round() as u32;
+            metrics.current_fps.store(fps, Ordering::Relaxed);
+            metrics.current_bitrate_kbps.store(kbps, Ordering::Relaxed);
+            metrics
+                .bytes_sent
+                .fetch_add(self.bytes_this_sec, Ordering::Relaxed);
+            self.video_packets_this_sec = 0;
+            self.bytes_this_sec = 0;
+            self.last_stat_time = Instant::now();
+        }
+    }
 }
 
 fn enqueue_rtmp_packet(
@@ -993,124 +1094,59 @@ fn enqueue_rtmp_packet(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_rtmp_writer(
-    url: String,
-    video_params: codec::Parameters,
-    audio_params: codec::Parameters,
-    pkt_rx: Receiver<QueuedRtmpPacket>,
-    status: Arc<Mutex<BroadcastStatus>>,
-    metrics: Arc<BroadcastMetrics>,
-    stop: Arc<AtomicBool>,
-    io_timeout: Duration,
-) -> Result<()> {
-    // `interrupt_state` is declared before `output` so it strictly outlives `output`
-    // (including `avio_closep` inside `Drop for Output`).
-    let interrupt_state = Box::new(RtmpInterruptState::new(stop.clone()));
-    let mut output = open_rtmp_flv_output(&url, &interrupt_state, io_timeout)?;
-
+fn setup_rtmp_output(
+    cfg: &RtmpWriterConfig,
+    interrupt_state: &RtmpInterruptState,
+) -> Result<format::context::Output> {
+    let mut output = open_rtmp_flv_output(&cfg.url, interrupt_state, cfg.io_timeout)?;
     {
-        let mut v_stream = output.add_stream(encoder::find(video_params.id()))?;
-        v_stream.set_parameters(video_params);
+        let mut v_stream = output.add_stream(encoder::find(cfg.video_params.id()))?;
+        v_stream.set_parameters(cfg.video_params.clone());
         v_stream.set_time_base((1, 1000)); // FLV standard 1ms timebase
 
-        let mut a_stream = output.add_stream(encoder::find(audio_params.id()))?;
-        a_stream.set_parameters(audio_params);
+        let mut a_stream = output.add_stream(encoder::find(cfg.audio_params.id()))?;
+        a_stream.set_parameters(cfg.audio_params.clone());
         a_stream.set_time_base((1, 1000));
     }
-
     let mut muxer_opts = ff::Dictionary::new();
     muxer_opts.set("flvflags", "no_duration_filesize");
-    interrupt_state.set_deadline(io_timeout);
+    interrupt_state.set_deadline(cfg.io_timeout);
     let header_res = output.write_header_with(muxer_opts);
     interrupt_state.clear_deadline();
     header_res.context("Failed to connect or send stream header to Twitch ingest")?;
+    Ok(output)
+}
+
+fn run_rtmp_writer(cfg: RtmpWriterConfig) -> Result<()> {
+    // `interrupt_state` is declared before `output` so it strictly outlives `output`
+    // (including `avio_closep` inside `Drop for Output`).
+    let interrupt_state = Box::new(RtmpInterruptState::new(cfg.stop.clone()));
+    let mut output = setup_rtmp_output(&cfg, &interrupt_state)?;
 
     interrupt_state.mark_connected();
-    if !stop.load(Ordering::Acquire) {
-        *status.lock().unwrap() = BroadcastStatus::Live {
+    if !cfg.stop.load(Ordering::Acquire) {
+        *cfg.status.lock().unwrap() = BroadcastStatus::Live {
             started_at: Instant::now(),
         };
     }
 
-    let video_out_tb = output
-        .stream(0)
-        .map(|s| s.time_base())
-        .unwrap_or(Rational(1, 1000));
-    let audio_out_tb = output
-        .stream(1)
-        .map(|s| s.time_base())
-        .unwrap_or(Rational(1, 1000));
-
-    let mut last_video_mux_dts: i64 = -1;
-    let mut last_audio_mux_dts: i64 = -1;
-    let mut last_stat_time = Instant::now();
-    let mut video_packets_this_sec = 0u32;
-    let mut bytes_this_sec = 0u64;
-
-    while let Ok(QueuedRtmpPacket {
-        kind,
-        in_time_base,
-        mut packet,
-    }) = pkt_rx.recv()
-    {
-        match kind {
-            RtmpMediaKind::Video { fallback_pts } => {
-                if in_time_base != video_out_tb {
-                    packet.rescale_ts(in_time_base, video_out_tb);
-                }
-                let dts = packet
-                    .dts()
-                    .unwrap_or(fallback_pts)
-                    .max(last_video_mux_dts + 1);
-                let pts = packet.pts().unwrap_or(fallback_pts).max(dts);
-                last_video_mux_dts = dts;
-                packet.set_stream(0);
-                packet.set_position(-1);
-                packet.set_pts(Some(pts));
-                packet.set_dts(Some(dts));
-            }
-            RtmpMediaKind::Audio => {
-                if in_time_base != audio_out_tb {
-                    packet.rescale_ts(in_time_base, audio_out_tb);
-                }
-                let dts = packet.dts().unwrap_or(0).max(0).max(last_audio_mux_dts + 1);
-                let pts = packet.pts().unwrap_or(dts).max(dts);
-                last_audio_mux_dts = dts;
-                packet.set_stream(1);
-                packet.set_position(-1);
-                packet.set_pts(Some(pts));
-                packet.set_dts(Some(dts));
-            }
-        }
-
-        let pkt_bytes = packet.size() as u64;
-        write_packet_with_deadline(&mut packet, &mut output, &interrupt_state, io_timeout)?;
-        bytes_this_sec += pkt_bytes;
-        if matches!(kind, RtmpMediaKind::Video { .. }) {
-            video_packets_this_sec += 1;
-            metrics.frames_sent.fetch_add(1, Ordering::Relaxed);
-        }
-
-        if last_stat_time.elapsed() >= Duration::from_secs(1) {
-            let elapsed = last_stat_time.elapsed().as_secs_f32();
-            let fps = ((video_packets_this_sec as f32 / elapsed) * 10.0).round() as u32;
-            let kbps = ((bytes_this_sec as f32 * 8.0 / 1000.0) / elapsed).round() as u32;
-            metrics.current_fps.store(fps, Ordering::Relaxed);
-            metrics.current_bitrate_kbps.store(kbps, Ordering::Relaxed);
-            metrics
-                .bytes_sent
-                .fetch_add(bytes_this_sec, Ordering::Relaxed);
-            video_packets_this_sec = 0;
-            bytes_this_sec = 0;
-            last_stat_time = Instant::now();
-        }
+    let mut mux = RtmpMuxState::new(&output);
+    while let Ok(mut item) = cfg.pkt_rx.recv() {
+        mux.prepare_packet(&mut item);
+        let pkt_bytes = item.packet.size() as u64;
+        write_packet_with_deadline(
+            &mut item.packet,
+            &mut output,
+            &interrupt_state,
+            cfg.io_timeout,
+        )?;
+        mux.record_sent(item.kind, pkt_bytes, &cfg.metrics);
     }
 
-    if bytes_this_sec > 0 {
-        metrics
+    if mux.bytes_this_sec > 0 {
+        cfg.metrics
             .bytes_sent
-            .fetch_add(bytes_this_sec, Ordering::Relaxed);
+            .fetch_add(mux.bytes_this_sec, Ordering::Relaxed);
     }
 
     interrupt_state.set_deadline(RTMP_STOP_GRACE_TIMEOUT);
@@ -1121,237 +1157,286 @@ fn run_rtmp_writer(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_broadcast_loop(
+struct BroadcastLoopInput {
     config: BroadcastConfig,
     video_rx: Receiver<VideoFrame>,
-    game_rx: Receiver<AudioBlock>,
-    game_free_tx: Sender<AudioBlock>,
-    mic_rx: Receiver<AudioBlock>,
-    mic_free_tx: Sender<AudioBlock>,
-    status: &Arc<Mutex<BroadcastStatus>>,
-    metrics: &Arc<BroadcastMetrics>,
-    stop: &Arc<AtomicBool>,
-    audio_tap: &Arc<crate::replay::AudioTap>,
+    audio: BroadcastAudioChannels,
+    status: Arc<Mutex<BroadcastStatus>>,
+    metrics: Arc<BroadcastMetrics>,
+    stop: Arc<AtomicBool>,
+    audio_tap: Arc<crate::replay::AudioTap>,
     io_timeout: Duration,
-) -> Result<()> {
-    // Wait for the first video frame to establish stream dimensions
-    let mut initial_frame = None;
+}
+
+fn wait_for_first_frame(video_rx: &Receiver<VideoFrame>, stop: &AtomicBool) -> Option<VideoFrame> {
     while !stop.load(Ordering::Acquire) {
         if let Ok(frame) = video_rx.recv_timeout(Duration::from_millis(50)) {
-            initial_frame = Some(frame);
-            break;
+            return Some(frame);
         }
     }
-    let Some(first_frame) = initial_frame else {
-        return Ok(());
-    };
+    None
+}
 
-    let (dst_w, dst_h) = clamp_broadcast_resolution(first_frame.width, first_frame.height);
-    let mut video_encoder =
-        LiveVideoEncoder::new(&config, first_frame.width, first_frame.height, dst_w, dst_h)?;
-    let mut audio_encoder = LiveAudioEncoder::new(config.audio_bitrate_kbps)?;
-
-    // Format full RTMP/RTMPS URL
+fn format_rtmp_url(config: &BroadcastConfig) -> String {
     let base = config.ingest_server.trim();
-    let url = if base.ends_with('/') {
+    if base.ends_with('/') {
         format!("{}{}", base, config.stream_key.trim())
     } else {
         format!("{}/{}", base, config.stream_key.trim())
-    };
+    }
+}
 
+struct WriterHandle {
+    pkt_tx: Sender<QueuedRtmpPacket>,
+    writer_failed: Arc<AtomicBool>,
+    writer_error: Arc<Mutex<Option<anyhow::Error>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+fn spawn_rtmp_writer_thread(
+    input: &BroadcastLoopInput,
+    video_params: codec::Parameters,
+    audio_params: codec::Parameters,
+) -> Result<WriterHandle> {
     let (pkt_tx, pkt_rx) = bounded::<QueuedRtmpPacket>(RTMP_PACKET_QUEUE_CAPACITY);
     let writer_failed = Arc::new(AtomicBool::new(false));
     let writer_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
-
-    let writer_status = status.clone();
-    let writer_metrics = metrics.clone();
-    let writer_stop = stop.clone();
     let writer_failed_flag = writer_failed.clone();
     let writer_error_slot = writer_error.clone();
-    let video_params = video_encoder.parameters();
-    let audio_params = audio_encoder.parameters();
+    let cfg = RtmpWriterConfig {
+        url: format_rtmp_url(&input.config),
+        video_params,
+        audio_params,
+        pkt_rx,
+        status: input.status.clone(),
+        metrics: input.metrics.clone(),
+        stop: input.stop.clone(),
+        io_timeout: input.io_timeout,
+    };
 
-    let writer_thread = std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("twitch-rtmp-writer".into())
         .spawn(move || {
-            if let Err(err) = run_rtmp_writer(
-                url,
-                video_params,
-                audio_params,
-                pkt_rx,
-                writer_status,
-                writer_metrics,
-                writer_stop,
-                io_timeout,
-            ) {
+            if let Err(err) = run_rtmp_writer(cfg) {
                 *writer_error_slot.lock().unwrap() = Some(err);
                 writer_failed_flag.store(true, Ordering::Release);
             }
         })
         .context("Failed to spawn twitch-rtmp-writer thread")?;
 
-    let start_epoch = first_frame.at;
-    let first_pts = 0i64;
-    let first_encode_res = video_encoder.encode(
-        &first_frame.rgba,
-        first_frame.width,
-        first_frame.height,
-        first_pts,
-    );
-    // Drop `first_frame` immediately so its SharedFrameBytes returns to its pool without waiting
-    // for the broadcast session to end.
-    drop(first_frame);
+    Ok(WriterHandle {
+        pkt_tx,
+        writer_failed,
+        writer_error,
+        thread,
+    })
+}
 
-    let first_pkts = match first_encode_res {
-        Ok(pkts) => pkts,
-        Err(err) => {
-            drop(pkt_tx);
-            let _ = writer_thread.join();
-            return Err(err);
-        }
-    };
-    for pkt in first_pkts {
-        if !enqueue_rtmp_packet(
-            &pkt_tx,
-            QueuedRtmpPacket {
-                kind: RtmpMediaKind::Video {
-                    fallback_pts: first_pts,
-                },
-                in_time_base: Rational(1, 1000),
-                packet: pkt,
-            },
-            stop,
-            &writer_failed,
-        ) {
-            break;
+struct BroadcastPipeline {
+    video_encoder: LiveVideoEncoder,
+    audio_encoder: LiveAudioEncoder,
+    pkt_tx: Sender<QueuedRtmpPacket>,
+    writer_failed: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    audio_clock: AudioClock,
+    mic_clock: AudioClock,
+    mixer: TimelineMixer,
+    audio_scratch: Vec<[f32; 2]>,
+    start_epoch: i64,
+    last_audio_sample_pts: Option<i64>,
+    last_video_pts: i64,
+}
+
+struct BroadcastEncoders {
+    video: LiveVideoEncoder,
+    audio: LiveAudioEncoder,
+}
+
+impl BroadcastPipeline {
+    fn new(
+        encoders: BroadcastEncoders,
+        writer: &WriterHandle,
+        input: &BroadcastLoopInput,
+        start_epoch: i64,
+    ) -> Self {
+        Self {
+            video_encoder: encoders.video,
+            audio_encoder: encoders.audio,
+            pkt_tx: writer.pkt_tx.clone(),
+            writer_failed: writer.writer_failed.clone(),
+            stop: input.stop.clone(),
+            audio_clock: AudioClock::new(),
+            mic_clock: AudioClock::new(),
+            mixer: TimelineMixer::new(),
+            audio_scratch: Vec::with_capacity(1024),
+            start_epoch,
+            last_audio_sample_pts: None,
+            last_video_pts: 0,
         }
     }
 
-    let mut audio_clock = AudioClock::new();
-    let mut mic_clock = AudioClock::new();
-    let mut mixer = TimelineMixer::new();
-    let mut audio_scratch = Vec::with_capacity(1024);
-
-    let mut last_audio_sample_pts: Option<i64> = None;
-    let mut last_video_pts = 0i64;
-    let mut loop_result: Result<()> = Ok(());
-
-    'encode_loop: while !stop.load(Ordering::Acquire) && !writer_failed.load(Ordering::Acquire) {
-        // Drain incoming audio from game
-        while let Ok(block) = game_rx.try_recv() {
-            let _ = audio_clock.append_recovering(&block, start_epoch);
-            let _ = game_free_tx.send(block);
+    fn enqueue_video_packets(&self, pkts: Vec<Packet>, fallback_pts: i64) -> bool {
+        for packet in pkts {
+            let item = QueuedRtmpPacket {
+                kind: RtmpMediaKind::Video { fallback_pts },
+                in_time_base: Rational(1, 1000),
+                packet,
+            };
+            if !enqueue_rtmp_packet(&self.pkt_tx, item, &self.stop, &self.writer_failed) {
+                return false;
+            }
         }
-        let vol = audio_tap.game_volume();
-        while let Some(sample_idx) = audio_clock.take_into(&mut audio_scratch) {
-            mixer.push(MixSource::Game, sample_idx, &audio_scratch, vol);
+        true
+    }
+
+    fn enqueue_audio_packets(&self, pkts: Vec<Packet>) -> bool {
+        for packet in pkts {
+            let item = QueuedRtmpPacket {
+                kind: RtmpMediaKind::Audio,
+                in_time_base: Rational(1, 48000),
+                packet,
+            };
+            if !enqueue_rtmp_packet(&self.pkt_tx, item, &self.stop, &self.writer_failed) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn drain_audio_and_encode(&mut self, input: &BroadcastLoopInput) -> Result<bool> {
+        while let Ok(block) = input.audio.game_rx.try_recv() {
+            let _ = self.audio_clock.append_recovering(&block, self.start_epoch);
+            let _ = input.audio.game_free_tx.send(block);
+        }
+        let vol = input.audio_tap.game_volume();
+        while let Some(idx) = self.audio_clock.take_into(&mut self.audio_scratch) {
+            self.mixer
+                .push(MixSource::Game, idx, &self.audio_scratch, vol);
         }
 
-        // Drain incoming audio from mic
-        while let Ok(block) = mic_rx.try_recv() {
-            let _ = mic_clock.append_recovering(&block, start_epoch);
-            let _ = mic_free_tx.send(block);
+        while let Ok(block) = input.audio.mic_rx.try_recv() {
+            let _ = self.mic_clock.append_recovering(&block, self.start_epoch);
+            let _ = input.audio.mic_free_tx.send(block);
         }
-        while let Some(sample_idx) = mic_clock.take_into(&mut audio_scratch) {
-            mixer.push(MixSource::Mic, sample_idx, &audio_scratch, 1.0);
+        while let Some(idx) = self.mic_clock.take_into(&mut self.audio_scratch) {
+            self.mixer
+                .push(MixSource::Mic, idx, &self.audio_scratch, 1.0);
         }
 
-        // Encode mixed 48kHz stereo audio frames
-        while let Some(sample_idx) = mixer.take_into(&mut audio_scratch) {
-            let sample_pts = match last_audio_sample_pts {
+        while let Some(sample_idx) = self.mixer.take_into(&mut self.audio_scratch) {
+            let sample_pts = match self.last_audio_sample_pts {
                 Some(prev) => sample_idx.max(prev + 1024),
                 None => sample_idx.max(0),
             };
-            last_audio_sample_pts = Some(sample_pts);
-            match audio_encoder.encode(&audio_scratch, sample_pts) {
-                Ok(pkts) => {
-                    for pkt in pkts {
-                        if !enqueue_rtmp_packet(
-                            &pkt_tx,
-                            QueuedRtmpPacket {
-                                kind: RtmpMediaKind::Audio,
-                                in_time_base: Rational(1, 48000),
-                                packet: pkt,
-                            },
-                            stop,
-                            &writer_failed,
-                        ) {
-                            break 'encode_loop;
-                        }
-                    }
-                }
-                Err(err) => {
-                    loop_result = Err(err);
-                    break 'encode_loop;
-                }
+            self.last_audio_sample_pts = Some(sample_pts);
+            let pkts = self.audio_encoder.encode(&self.audio_scratch, sample_pts)?;
+            if !self.enqueue_audio_packets(pkts) {
+                return Ok(false);
             }
         }
-
-        // Process incoming video frame
-        match video_rx.recv_timeout(Duration::from_millis(5)) {
-            Ok(frame) => {
-                let frame_ms = ((frame.at - start_epoch) as f64 / 1000.0).round() as i64;
-                let pts = frame_ms.max(last_video_pts + 1);
-                last_video_pts = pts;
-                let encode_res = video_encoder.encode(&frame.rgba, frame.width, frame.height, pts);
-                drop(frame);
-                match encode_res {
-                    Ok(pkts) => {
-                        for pkt in pkts {
-                            if !enqueue_rtmp_packet(
-                                &pkt_tx,
-                                QueuedRtmpPacket {
-                                    kind: RtmpMediaKind::Video { fallback_pts: pts },
-                                    in_time_base: Rational(1, 1000),
-                                    packet: pkt,
-                                },
-                                stop,
-                                &writer_failed,
-                            ) {
-                                break 'encode_loop;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        loop_result = Err(err);
-                        break 'encode_loop;
-                    }
-                }
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
+        Ok(true)
     }
 
-    if loop_result.is_ok() && !writer_failed.load(Ordering::Acquire) {
-        if let Ok(pkts) = video_encoder.flush() {
-            for pkt in pkts {
-                let _ = pkt_tx.try_send(QueuedRtmpPacket {
+    fn step_video(&mut self, video_rx: &Receiver<VideoFrame>) -> Result<bool> {
+        let frame = match video_rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(frame) => frame,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => return Ok(true),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(false),
+        };
+        let frame_ms = ((frame.at - self.start_epoch) as f64 / 1000.0).round() as i64;
+        let pts = frame_ms.max(self.last_video_pts + 1);
+        self.last_video_pts = pts;
+        let dims = VideoDimensions {
+            width: frame.width,
+            height: frame.height,
+        };
+        let encode_res = self.video_encoder.encode(&frame.rgba, dims, pts);
+        drop(frame);
+        Ok(self.enqueue_video_packets(encode_res?, pts))
+    }
+
+    fn run_encode_loop(&mut self, input: &BroadcastLoopInput) -> Result<()> {
+        while !input.stop.load(Ordering::Acquire) && !self.writer_failed.load(Ordering::Acquire) {
+            if !self.drain_audio_and_encode(input)? {
+                break;
+            }
+            if !self.step_video(&input.video_rx)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_to_writer(&mut self) {
+        if self.writer_failed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(pkts) = self.video_encoder.flush() {
+            for packet in pkts {
+                let _ = self.pkt_tx.try_send(QueuedRtmpPacket {
                     kind: RtmpMediaKind::Video {
-                        fallback_pts: last_video_pts + 1,
+                        fallback_pts: self.last_video_pts + 1,
                     },
                     in_time_base: Rational(1, 1000),
-                    packet: pkt,
+                    packet,
                 });
             }
         }
-        if let Ok(pkts) = audio_encoder.flush() {
-            for pkt in pkts {
-                let _ = pkt_tx.try_send(QueuedRtmpPacket {
+        if let Ok(pkts) = self.audio_encoder.flush() {
+            for packet in pkts {
+                let _ = self.pkt_tx.try_send(QueuedRtmpPacket {
                     kind: RtmpMediaKind::Audio,
                     in_time_base: Rational(1, 48000),
-                    packet: pkt,
+                    packet,
                 });
             }
         }
     }
+}
 
-    drop(pkt_tx);
-    let _ = writer_thread.join();
+fn open_broadcast_encoders(
+    config: &BroadcastConfig,
+    src_dims: VideoDimensions,
+) -> Result<BroadcastEncoders> {
+    let dst_dims = clamp_broadcast_resolution(src_dims);
+    let video = LiveVideoEncoder::new(config, src_dims, dst_dims)?;
+    let audio = LiveAudioEncoder::new(config.audio_bitrate_kbps)?;
+    Ok(BroadcastEncoders { video, audio })
+}
+
+fn run_broadcast_loop(input: BroadcastLoopInput) -> Result<()> {
+    let Some(first_frame) = wait_for_first_frame(&input.video_rx, &input.stop) else {
+        return Ok(());
+    };
+    let src_dims = VideoDimensions {
+        width: first_frame.width,
+        height: first_frame.height,
+    };
+    let mut encoders = open_broadcast_encoders(&input.config, src_dims)?;
+    let writer = spawn_rtmp_writer_thread(
+        &input,
+        encoders.video.parameters(),
+        encoders.audio.parameters(),
+    )?;
+
+    let start_epoch = first_frame.at;
+    let first_encode_res = encoders.video.encode(&first_frame.rgba, src_dims, 0);
+    drop(first_frame);
+
+    let mut pipeline = BroadcastPipeline::new(encoders, &writer, &input, start_epoch);
+    let loop_result = first_encode_res.and_then(|pkts| {
+        pipeline.enqueue_video_packets(pkts, 0);
+        pipeline.run_encode_loop(&input)
+    });
+    if loop_result.is_ok() {
+        pipeline.flush_to_writer();
+    }
+    drop(pipeline);
+    drop(writer.pkt_tx);
+    let _ = writer.thread.join();
 
     loop_result?;
-    if let Some(err) = writer_error.lock().unwrap().take() {
+    if let Some(err) = writer.writer_error.lock().unwrap().take() {
         return Err(err);
     }
     Ok(())
@@ -1361,49 +1446,59 @@ fn run_broadcast_loop(
 mod tests {
     use super::*;
 
+    fn dims(width: u32, height: u32) -> VideoDimensions {
+        VideoDimensions { width, height }
+    }
+
     #[test]
     fn test_clamp_broadcast_resolution_4k() {
         // 4K 16:9 downscales to 1080p
-        assert_eq!(clamp_broadcast_resolution(3840, 2160), (1920, 1080));
+        assert_eq!(
+            clamp_broadcast_resolution(dims(3840, 2160)),
+            dims(1920, 1080)
+        );
     }
 
     #[test]
     fn test_clamp_broadcast_resolution_1080p() {
         // 1080p is unchanged
-        assert_eq!(clamp_broadcast_resolution(1920, 1080), (1920, 1080));
+        assert_eq!(
+            clamp_broadcast_resolution(dims(1920, 1080)),
+            dims(1920, 1080)
+        );
     }
 
     #[test]
     fn test_clamp_broadcast_resolution_720p() {
         // Native 720p is kept at 720p (not upscaled)
-        assert_eq!(clamp_broadcast_resolution(1280, 720), (1280, 720));
+        assert_eq!(clamp_broadcast_resolution(dims(1280, 720)), dims(1280, 720));
     }
 
     #[test]
     fn test_clamp_broadcast_resolution_odd_dimensions() {
         // Odd numbers are truncated to even numbers for YUV420P compatibility
-        let (w, h) = clamp_broadcast_resolution(1919, 1079);
-        assert_eq!(w % 2, 0);
-        assert_eq!(h % 2, 0);
-        assert!(w <= 1920 && h <= 1080);
+        let out = clamp_broadcast_resolution(dims(1919, 1079));
+        assert_eq!(out.width % 2, 0);
+        assert_eq!(out.height % 2, 0);
+        assert!(out.width <= 1920 && out.height <= 1080);
     }
 
     #[test]
     fn test_clamp_broadcast_resolution_ultrawide() {
         // 3440x1440 (21:9) downscaled fits within 1920x1080 with even dimensions
-        let (w, h) = clamp_broadcast_resolution(3440, 1440);
-        assert_eq!(w, 1920);
-        assert_eq!(h % 2, 0);
-        assert!(h <= 1080);
+        let out = clamp_broadcast_resolution(dims(3440, 1440));
+        assert_eq!(out.width, 1920);
+        assert_eq!(out.height % 2, 0);
+        assert!(out.height <= 1080);
     }
 
     #[test]
     fn test_clamp_broadcast_resolution_vertical() {
         // Vertical 9:16 fits within max 1080 height
-        let (w, h) = clamp_broadcast_resolution(1080, 1920);
-        assert_eq!(h, 1080);
-        assert_eq!(w % 2, 0);
-        assert!(w <= 1920);
+        let out = clamp_broadcast_resolution(dims(1080, 1920));
+        assert_eq!(out.height, 1080);
+        assert_eq!(out.width % 2, 0);
+        assert!(out.width <= 1920);
     }
 
     #[test]
@@ -1694,7 +1789,14 @@ mod tests {
 
             // Submit 20ms of stereo 48kHz audio per video tick
             let pcm = vec![0.25f32; 960 * 2];
-            tap.submit(&pcm, 48000, 2, at);
+            tap.submit(
+                &pcm,
+                crate::replay::AudioFormat {
+                    rate: 48000,
+                    channels: 2,
+                },
+                at,
+            );
             std::thread::sleep(Duration::from_millis(8));
         }
 

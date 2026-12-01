@@ -198,21 +198,25 @@ fn normalize_path_identity(raw_path: &str) -> String {
     }
 }
 
+/// Inputs for deriving a collision-free canonical save-state directory key.
+#[derive(Debug, Clone)]
+pub struct CanonicalGameKeyInput {
+    pub system: String,
+    pub root_dir: String,
+    pub canonical_identity: String,
+    pub readable_hint: String,
+}
+
 /// Builds a collision-free save-state directory key combining a human-readable slug and a
 /// deterministic 64-bit FNV-1a digest of the system, library root, and canonical game/media identity.
-pub fn build_canonical_game_key(
-    system: &str,
-    root_dir: &str,
-    canonical_identity: &str,
-    readable_hint: &str,
-) -> String {
-    let slug = sanitize_slug_prefix(readable_hint);
-    let norm_root = normalize_path_identity(root_dir);
+pub fn build_canonical_game_key(input: &CanonicalGameKeyInput) -> String {
+    let slug = sanitize_slug_prefix(&input.readable_hint);
+    let norm_root = normalize_path_identity(&input.root_dir);
     let payload = format!(
         "michadame-savekey-v2\0system={}\0root={}\0id={}",
-        system.trim(),
+        input.system.trim(),
         norm_root,
-        canonical_identity.trim()
+        input.canonical_identity.trim()
     );
     let digest = fnv1a_64(payload.as_bytes());
     format!("{slug}__{digest:016x}")
@@ -228,93 +232,178 @@ fn extract_legacy_slug(game_key: &str) -> Option<&str> {
     }
 }
 
-/// Derives `(game_key, game_title)` from a `Pc98Config`.
-pub fn derive_pc98_game_key(config: &Pc98Config) -> (String, String) {
-    let selected = config.selected_game.trim();
+struct SystemGameKeySpec {
+    system: String,
+    games_dir: String,
+    selected_game: String,
+    media_paths: Vec<String>,
+    default_key: String,
+    default_title: String,
+}
+
+impl SystemGameKeySpec {
+    fn derive_media_game_key(&self, media_path: &str) -> Option<(String, String)> {
+        let trimmed = media_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let stem = Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let norm_media = normalize_path_identity(trimmed);
+        let key = build_canonical_game_key(&CanonicalGameKeyInput {
+            system: self.system.clone(),
+            root_dir: String::new(),
+            canonical_identity: format!("media:{norm_media}"),
+            readable_hint: stem.to_string(),
+        });
+        Some((key, stem.to_string()))
+    }
+}
+
+fn derive_system_game_key(spec: &SystemGameKeySpec) -> (String, String) {
+    let selected = spec.selected_game.trim();
     if !selected.is_empty() {
         let title = Path::new(selected)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(selected)
             .to_string();
-        let key = build_canonical_game_key(
-            "PC-98",
-            &config.games_dir,
-            &format!("selected:{selected}"),
-            selected,
-        );
+        let key = build_canonical_game_key(&CanonicalGameKeyInput {
+            system: spec.system.clone(),
+            root_dir: spec.games_dir.clone(),
+            canonical_identity: format!("selected:{selected}"),
+            readable_hint: selected.to_string(),
+        });
         return (key, title);
     }
 
-    for media_path in [
-        config.fdd1_path.trim(),
-        config.hdd1_path.trim(),
-        config.cdrom_path.trim(),
-        config.fdd2_path.trim(),
-    ] {
-        if !media_path.is_empty() {
-            let p = Path::new(media_path);
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                let trimmed_stem = stem.trim();
-                if !trimmed_stem.is_empty() {
-                    let norm_media = normalize_path_identity(media_path);
-                    let key = build_canonical_game_key(
-                        "PC-98",
-                        "",
-                        &format!("media:{norm_media}"),
-                        trimmed_stem,
-                    );
-                    return (key, trimmed_stem.to_string());
-                }
-            }
-        }
+    if let Some(found) = spec
+        .media_paths
+        .iter()
+        .find_map(|path| spec.derive_media_game_key(path))
+    {
+        return found;
     }
 
-    ("pc98_system".to_string(), "PC-98 System".to_string())
+    (spec.default_key.clone(), spec.default_title.clone())
+}
+
+/// Derives `(game_key, game_title)` from a `Pc98Config`.
+pub fn derive_pc98_game_key(config: &Pc98Config) -> (String, String) {
+    derive_system_game_key(&SystemGameKeySpec {
+        system: "PC-98".to_string(),
+        games_dir: config.games_dir.clone(),
+        selected_game: config.selected_game.clone(),
+        media_paths: vec![
+            config.fdd1_path.clone(),
+            config.hdd1_path.clone(),
+            config.cdrom_path.clone(),
+            config.fdd2_path.clone(),
+        ],
+        default_key: "pc98_system".to_string(),
+        default_title: "PC-98 System".to_string(),
+    })
 }
 
 /// Derives `(game_key, game_title)` from a `Pc88Config`.
 pub fn derive_pc88_game_key(config: &Pc88Config) -> (String, String) {
-    let selected = config.selected_game.trim();
-    if !selected.is_empty() {
-        let title = Path::new(selected)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(selected)
-            .to_string();
-        let key = build_canonical_game_key(
-            "PC-88",
-            &config.games_dir,
-            &format!("selected:{selected}"),
-            selected,
-        );
-        return (key, title);
-    }
+    derive_system_game_key(&SystemGameKeySpec {
+        system: "PC-88".to_string(),
+        games_dir: config.games_dir.clone(),
+        selected_game: config.selected_game.clone(),
+        media_paths: vec![
+            config.fdd1_path.clone(),
+            config.tape_path.clone(),
+            config.fdd2_path.clone(),
+        ],
+        default_key: "pc88_system".to_string(),
+        default_title: "PC-88 System".to_string(),
+    })
+}
 
-    for media_path in [
-        config.fdd1_path.trim(),
-        config.tape_path.trim(),
-        config.fdd2_path.trim(),
-    ] {
-        if !media_path.is_empty() {
-            let p = Path::new(media_path);
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                let trimmed_stem = stem.trim();
-                if !trimmed_stem.is_empty() {
-                    let norm_media = normalize_path_identity(media_path);
-                    let key = build_canonical_game_key(
-                        "PC-88",
-                        "",
-                        &format!("media:{norm_media}"),
-                        trimmed_stem,
-                    );
-                    return (key, trimmed_stem.to_string());
-                }
-            }
+struct LegacyMigrationFilter {
+    expected_title: Option<String>,
+    expected_media_dir: Option<PathBuf>,
+}
+
+fn legacy_slot_matches_filter(meta: &SaveStateMeta, filter: &LegacyMigrationFilter) -> bool {
+    if let Some(ref exp_title) = filter.expected_title {
+        if !meta.game_title.is_empty() && &meta.game_title != exp_title {
+            return false;
         }
     }
+    let Some(ref exp_dir) = filter.expected_media_dir else {
+        return true;
+    };
+    let slot_media = [
+        &meta.fdd1_path,
+        &meta.hdd1_path,
+        &meta.tape_path,
+        &meta.fdd2_path,
+    ]
+    .into_iter()
+    .find(|s| !s.trim().is_empty());
+    slot_media
+        .and_then(|m| Path::new(m.trim()).parent())
+        .is_none_or(|parent| parent == exp_dir.as_path())
+}
 
-    ("pc88_system".to_string(), "PC-88 System".to_string())
+fn write_migrated_slot_payload(
+    location: &SlotLocation,
+    meta: &SaveStateMeta,
+    state_bytes: &[u8],
+    leg_thumb: &Path,
+) {
+    let _ = write_slot_files(location, meta, state_bytes, None);
+    let thumb_bytes = leg_thumb
+        .is_file()
+        .then(|| fs::read(leg_thumb).ok())
+        .flatten();
+    if let Some(bytes) = thumb_bytes {
+        let _ = write_slot_files_raw_thumbnail(
+            location,
+            meta,
+            state_bytes,
+            &RawThumbnailWriteOptions {
+                jpeg_bytes: Some(bytes),
+                core_id: None,
+                fault: None,
+            },
+        );
+    }
+}
+
+fn migrate_single_legacy_slot(
+    location: &SlotLocation,
+    legacy_dir: &Path,
+    slot: u8,
+    filter: &LegacyMigrationFilter,
+) {
+    let leg_state = legacy_dir.join(format!("slot_{slot}.state"));
+    let leg_meta = legacy_dir.join(format!("slot_{slot}.json"));
+    let leg_thumb = legacy_dir.join(format!("slot_{slot}.jpg"));
+    if !leg_state.is_file() || !leg_meta.is_file() {
+        return;
+    }
+    let Ok(json_str) = fs::read_to_string(&leg_meta) else {
+        return;
+    };
+    let Ok(mut meta) = serde_json::from_str::<SaveStateMeta>(&json_str) else {
+        return;
+    };
+    if !legacy_slot_matches_filter(&meta, filter) {
+        return;
+    }
+    let Ok(state_bytes) = fs::read(&leg_state) else {
+        return;
+    };
+    meta.game_key = location.game_key.clone();
+    meta.size_bytes = state_bytes.len();
+    meta.state_len = Some(state_bytes.len() as u64);
+    write_migrated_slot_payload(location, &meta, &state_bytes, &leg_thumb);
 }
 
 /// Migrates or preserves legacy `<states_root>/<legacy_slug>` save slots when accessed via a new
@@ -342,65 +431,13 @@ pub fn migrate_legacy_slots_if_needed(
     }
 
     let _ = fs::create_dir_all(&canonical_dir);
-    for idx in 0..SAVE_SLOT_COUNT {
-        let slot = (idx + 1) as u8;
-        let leg_state = legacy_dir.join(format!("slot_{slot}.state"));
-        let leg_meta = legacy_dir.join(format!("slot_{slot}.json"));
-        let leg_thumb = legacy_dir.join(format!("slot_{slot}.jpg"));
-        if !leg_state.is_file() || !leg_meta.is_file() {
-            continue;
-        }
-        let Ok(json_str) = fs::read_to_string(&leg_meta) else {
-            continue;
-        };
-        let Ok(mut meta) = serde_json::from_str::<SaveStateMeta>(&json_str) else {
-            continue;
-        };
-
-        // Check whether this legacy slot belongs to a different colliding game
-        if let Some(exp_title) = expected_title {
-            if !meta.game_title.is_empty() && meta.game_title != exp_title {
-                continue;
-            }
-        }
-        if let Some(exp_dir) = expected_media_dir {
-            let slot_media = [
-                &meta.fdd1_path,
-                &meta.hdd1_path,
-                &meta.tape_path,
-                &meta.fdd2_path,
-            ]
-            .into_iter()
-            .find(|s| !s.trim().is_empty());
-            if let Some(mpath) = slot_media {
-                if let Some(parent) = Path::new(mpath.trim()).parent() {
-                    if parent != exp_dir {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let Ok(state_bytes) = fs::read(&leg_state) else {
-            continue;
-        };
-        meta.game_key = game_key.to_string();
-        meta.size_bytes = state_bytes.len();
-        meta.state_len = Some(state_bytes.len() as u64);
-        let _ = write_slot_files(states_root, game_key, &meta, &state_bytes, None);
-        if leg_thumb.is_file() {
-            if let Ok(thumb_bytes) = fs::read(&leg_thumb) {
-                let _ = write_slot_files_raw_thumbnail(
-                    states_root,
-                    game_key,
-                    &meta,
-                    &state_bytes,
-                    Some(&thumb_bytes),
-                    None,
-                    None,
-                );
-            }
-        }
+    let location = SlotLocation::new(states_root, game_key);
+    let filter = LegacyMigrationFilter {
+        expected_title: expected_title.map(str::to_string),
+        expected_media_dir: expected_media_dir.map(Path::to_path_buf),
+    };
+    for slot in 1..=(SAVE_SLOT_COUNT as u8) {
+        migrate_single_legacy_slot(&location, &legacy_dir, slot, &filter);
     }
 }
 
@@ -413,6 +450,12 @@ pub fn game_states_dir(states_root: &Path, game_key: &str) -> PathBuf {
 }
 
 const SLOT_MANIFEST_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotGeneration {
+    slot: u8,
+    generation: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SlotManifest {
@@ -432,12 +475,12 @@ struct SlotManifest {
     meta: SaveStateMeta,
 }
 
-fn slot_gen_state_path(dir: &Path, slot: u8, generation: u64) -> PathBuf {
-    dir.join(format!("slot_{slot}.gen_{generation}.state"))
+fn slot_gen_state_path(dir: &Path, sg: SlotGeneration) -> PathBuf {
+    dir.join(format!("slot_{}.gen_{}.state", sg.slot, sg.generation))
 }
 
-fn slot_gen_thumb_path(dir: &Path, slot: u8, generation: u64) -> PathBuf {
-    dir.join(format!("slot_{slot}.gen_{generation}.jpg"))
+fn slot_gen_thumb_path(dir: &Path, sg: SlotGeneration) -> PathBuf {
+    dir.join(format!("slot_{}.gen_{}.jpg", sg.slot, sg.generation))
 }
 
 fn read_slot_manifest(states_root: &Path, game_key: &str, slot: u8) -> Result<SlotManifest> {
@@ -457,16 +500,26 @@ fn read_slot_manifest(states_root: &Path, game_key: &str, slot: u8) -> Result<Sl
     Ok(manifest)
 }
 
+fn resolve_manifest_state_path(dir: &Path, slot: u8, manifest: &SlotManifest) -> Option<PathBuf> {
+    if manifest.schema_version < SLOT_MANIFEST_SCHEMA_VERSION || manifest.generation == 0 {
+        return None;
+    }
+    let sg = SlotGeneration {
+        slot,
+        generation: manifest.generation,
+    };
+    let gen_path = slot_gen_state_path(dir, sg);
+    gen_path.exists().then_some(gen_path)
+}
+
 pub fn slot_state_path(states_root: &Path, game_key: &str, slot: u8) -> PathBuf {
     let slot = slot.clamp(1, SAVE_SLOT_COUNT as u8);
     let dir = game_states_dir(states_root, game_key);
-    if let Ok(manifest) = read_slot_manifest(states_root, game_key, slot) {
-        if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION && manifest.generation > 0 {
-            let gen_path = slot_gen_state_path(&dir, slot, manifest.generation);
-            if gen_path.exists() {
-                return gen_path;
-            }
-        }
+    if let Some(gen_path) = read_slot_manifest(states_root, game_key, slot)
+        .ok()
+        .and_then(|m| resolve_manifest_state_path(&dir, slot, &m))
+    {
+        return gen_path;
     }
     dir.join(format!("slot_{}.state", slot))
 }
@@ -476,21 +529,34 @@ pub fn slot_meta_path(states_root: &Path, game_key: &str, slot: u8) -> PathBuf {
     game_states_dir(states_root, game_key).join(format!("slot_{}.json", slot))
 }
 
+fn resolve_manifest_thumb_path(dir: &Path, slot: u8, manifest: &SlotManifest) -> Option<PathBuf> {
+    if manifest.schema_version < SLOT_MANIFEST_SCHEMA_VERSION {
+        return None;
+    }
+    if !manifest.has_thumbnail {
+        return Some(dir.join(format!(
+            "slot_{}.gen_{}.no_thumb.jpg",
+            slot, manifest.generation
+        )));
+    }
+    if manifest.generation == 0 {
+        return None;
+    }
+    let sg = SlotGeneration {
+        slot,
+        generation: manifest.generation,
+    };
+    Some(slot_gen_thumb_path(dir, sg))
+}
+
 pub fn slot_thumb_path(states_root: &Path, game_key: &str, slot: u8) -> PathBuf {
     let slot = slot.clamp(1, SAVE_SLOT_COUNT as u8);
     let dir = game_states_dir(states_root, game_key);
-    if let Ok(manifest) = read_slot_manifest(states_root, game_key, slot) {
-        if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION {
-            if !manifest.has_thumbnail {
-                return dir.join(format!(
-                    "slot_{}.gen_{}.no_thumb.jpg",
-                    slot, manifest.generation
-                ));
-            }
-            if manifest.generation > 0 {
-                return slot_gen_thumb_path(&dir, slot, manifest.generation);
-            }
-        }
+    if let Some(gen_path) = read_slot_manifest(states_root, game_key, slot)
+        .ok()
+        .and_then(|m| resolve_manifest_thumb_path(&dir, slot, &m))
+    {
+        return gen_path;
     }
     dir.join(format!("slot_{}.jpg", slot))
 }
@@ -517,30 +583,66 @@ fn write_and_sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Target save-state root and canonical game key.
+#[derive(Debug, Clone)]
+pub struct SlotLocation {
+    pub states_root: PathBuf,
+    pub game_key: String,
+}
+
+impl SlotLocation {
+    pub fn new(states_root: &Path, game_key: &str) -> Self {
+        Self {
+            states_root: states_root.to_path_buf(),
+            game_key: game_key.to_string(),
+        }
+    }
+}
+
+/// Optional metadata, frame capture, and fault-injection hooks for writing a save slot.
+#[derive(Default)]
+pub struct SlotWriteOptions {
+    pub frame: Option<Arc<RawFrame>>,
+    pub core_id: Option<String>,
+    pub fault: Option<SaveFaultBoundary>,
+}
+
+struct RawThumbnailWriteOptions {
+    jpeg_bytes: Option<Vec<u8>>,
+    core_id: Option<String>,
+    fault: Option<SaveFaultBoundary>,
+}
+
 /// Atomically writes a new generation of `slot` state, thumbnail, and metadata manifest,
 /// retaining the previous valid generation until the manifest pointer is atomically replaced.
 pub fn write_slot_files(
-    states_root: &Path,
-    game_key: &str,
+    location: &SlotLocation,
     meta: &SaveStateMeta,
     state_bytes: &[u8],
     frame: Option<&RawFrame>,
 ) -> Result<()> {
-    write_slot_files_with_options(states_root, game_key, meta, state_bytes, frame, None, None)
+    let jpeg_bytes = frame.map(encode_frame_thumbnail_jpeg).transpose()?;
+    write_slot_files_raw_thumbnail(
+        location,
+        meta,
+        state_bytes,
+        &RawThumbnailWriteOptions {
+            jpeg_bytes,
+            core_id: None,
+            fault: None,
+        },
+    )
 }
 
 /// Extended slot writer supporting an explicit `core_id` and optional fault injection boundary.
 pub fn write_slot_files_with_options(
-    states_root: &Path,
-    game_key: &str,
+    location: &SlotLocation,
     meta: &SaveStateMeta,
     state_bytes: &[u8],
-    frame: Option<&RawFrame>,
-    core_id: Option<&str>,
-    fault: Option<SaveFaultBoundary>,
+    options: &SlotWriteOptions,
 ) -> Result<()> {
-    let thumb_bytes = if let Some(raw) = frame {
-        if fault == Some(SaveFaultBoundary::EncodeThumbnail) {
+    let jpeg_bytes = if let Some(ref raw) = options.frame {
+        if options.fault == Some(SaveFaultBoundary::EncodeThumbnail) {
             anyhow::bail!("Injected fault at EncodeThumbnail");
         }
         Some(encode_frame_thumbnail_jpeg(raw)?)
@@ -549,13 +651,14 @@ pub fn write_slot_files_with_options(
     };
 
     write_slot_files_raw_thumbnail(
-        states_root,
-        game_key,
+        location,
         meta,
         state_bytes,
-        thumb_bytes.as_deref(),
-        core_id,
-        fault,
+        &RawThumbnailWriteOptions {
+            jpeg_bytes,
+            core_id: options.core_id.clone(),
+            fault: options.fault,
+        },
     )
 }
 
@@ -571,7 +674,7 @@ pub struct SaveStateCommitRequest {
 }
 
 enum CommitWorkerCmd {
-    Commit(SaveStateCommitRequest),
+    Commit(Box<SaveStateCommitRequest>),
     Flush(crossbeam_channel::Sender<()>),
 }
 
@@ -591,9 +694,7 @@ impl SaveStateCommitWorker {
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
-                        CommitWorkerCmd::Commit(req) => {
-                            Self::execute_commit(req);
-                        }
+                        CommitWorkerCmd::Commit(req) => Self::execute_commit(*req),
                         CommitWorkerCmd::Flush(ack_tx) => {
                             let _ = ack_tx.send(());
                         }
@@ -620,33 +721,32 @@ impl SaveStateCommitWorker {
         committed_meta.slot = committed_meta.slot.clamp(1, SAVE_SLOT_COUNT as u8);
         committed_meta.size_bytes = req.state_bytes.len();
         committed_meta.state_len = Some(req.state_bytes.len() as u64);
-        let res = write_slot_files_with_options(
-            &req.states_root,
-            &req.game_key,
-            &committed_meta,
-            &req.state_bytes,
-            req.frame.as_deref(),
-            req.core_id.as_deref(),
-            None,
-        )
-        .map(|()| committed_meta);
+        let location = SlotLocation {
+            states_root: req.states_root,
+            game_key: req.game_key,
+        };
+        let options = SlotWriteOptions {
+            frame: req.frame,
+            core_id: req.core_id,
+            fault: None,
+        };
+        let res =
+            write_slot_files_with_options(&location, &committed_meta, &req.state_bytes, &options)
+                .map(|()| committed_meta);
         (req.on_complete)(res);
     }
 
     /// Enqueues a save-state commit in strict FIFO order (falling back synchronously only if
     /// spawning the worker thread failed).
     pub fn submit(&self, req: SaveStateCommitRequest) {
-        if let Some(ref tx) = self.cmd_tx {
-            match tx.send(CommitWorkerCmd::Commit(req)) {
-                Ok(()) => {}
-                Err(err) => {
-                    if let CommitWorkerCmd::Commit(req) = err.0 {
-                        Self::execute_commit(req);
-                    }
-                }
-            }
-        } else {
+        let Some(ref tx) = self.cmd_tx else {
             Self::execute_commit(req);
+            return;
+        };
+        if let Err(err) = tx.send(CommitWorkerCmd::Commit(Box::new(req))) {
+            if let CommitWorkerCmd::Commit(unsent) = err.0 {
+                Self::execute_commit(*unsent);
+            }
         }
     }
 
@@ -671,14 +771,142 @@ impl Drop for SaveStateCommitWorker {
     }
 }
 
-fn write_slot_files_raw_thumbnail(
-    states_root: &Path,
-    game_key: &str,
+struct StagedSlotPaths {
+    dir: PathBuf,
+    slot_gen: SlotGeneration,
+    gen_state: PathBuf,
+    tmp_state: PathBuf,
+    gen_thumb: PathBuf,
+    tmp_thumb: PathBuf,
+    meta: PathBuf,
+    tmp_meta: PathBuf,
+}
+
+impl StagedSlotPaths {
+    fn new(location: &SlotLocation, dir: PathBuf, slot_gen: SlotGeneration) -> Self {
+        let slot = slot_gen.slot;
+        let generation = slot_gen.generation;
+        Self {
+            gen_state: slot_gen_state_path(&dir, slot_gen),
+            tmp_state: dir.join(format!("slot_{slot}.gen_{generation}.state.tmp")),
+            gen_thumb: slot_gen_thumb_path(&dir, slot_gen),
+            tmp_thumb: dir.join(format!("slot_{slot}.gen_{generation}.jpg.tmp")),
+            meta: slot_meta_path(&location.states_root, &location.game_key, slot),
+            tmp_meta: dir.join(format!("slot_{slot}.gen_{generation}.json.tmp")),
+            dir,
+            slot_gen,
+        }
+    }
+
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.tmp_state);
+        let _ = fs::remove_file(&self.gen_state);
+        let _ = fs::remove_file(&self.tmp_thumb);
+        let _ = fs::remove_file(&self.gen_thumb);
+        let _ = fs::remove_file(&self.tmp_meta);
+    }
+}
+
+struct AtomicFileWriteSpec {
+    tmp_path: PathBuf,
+    dst_path: PathBuf,
+    write_fault: SaveFaultBoundary,
+    rename_fault: SaveFaultBoundary,
+    label: &'static str,
+}
+
+fn write_and_rename_staged(
+    spec: &AtomicFileWriteSpec,
+    bytes: &[u8],
+    injected_fault: Option<SaveFaultBoundary>,
+) -> Result<()> {
+    if injected_fault == Some(spec.write_fault) {
+        anyhow::bail!("Injected fault at {:?}", spec.write_fault);
+    }
+    write_and_sync_file(&spec.tmp_path, bytes)
+        .with_context(|| format!("Failed to write {} to {:?}", spec.label, spec.tmp_path))?;
+    if injected_fault == Some(spec.rename_fault) {
+        anyhow::bail!("Injected fault at {:?}", spec.rename_fault);
+    }
+    fs::rename(&spec.tmp_path, &spec.dst_path)
+        .with_context(|| format!("Failed to finalize {} {:?}", spec.label, spec.dst_path))?;
+    Ok(())
+}
+
+fn stage_slot_thumbnail(
+    paths: &StagedSlotPaths,
+    options: &RawThumbnailWriteOptions,
+) -> Result<(bool, Option<String>)> {
+    let Some(ref jpeg) = options.jpeg_bytes else {
+        return Ok((false, None));
+    };
+    let thumb_spec = AtomicFileWriteSpec {
+        tmp_path: paths.tmp_thumb.clone(),
+        dst_path: paths.gen_thumb.clone(),
+        write_fault: SaveFaultBoundary::WriteThumbnail,
+        rename_fault: SaveFaultBoundary::RenameThumbnail,
+        label: "thumbnail",
+    };
+    write_and_rename_staged(&thumb_spec, jpeg, options.fault)?;
+    Ok((true, Some(format!("{:016x}", fnv1a_64(jpeg)))))
+}
+
+fn build_slot_manifest(
+    slot_gen: SlotGeneration,
     meta: &SaveStateMeta,
     state_bytes: &[u8],
-    jpeg_bytes: Option<&[u8]>,
-    core_id: Option<&str>,
-    fault: Option<SaveFaultBoundary>,
+    thumb: (bool, Option<String>),
+) -> SlotManifest {
+    let mut normalized_meta = meta.clone();
+    normalized_meta.slot = slot_gen.slot;
+    normalized_meta.size_bytes = state_bytes.len();
+    normalized_meta.state_len = Some(state_bytes.len() as u64);
+    SlotManifest {
+        schema_version: SLOT_MANIFEST_SCHEMA_VERSION,
+        generation: slot_gen.generation,
+        state_checksum: format!("{:016x}", fnv1a_64(state_bytes)),
+        has_thumbnail: thumb.0,
+        thumb_checksum: thumb.1,
+        core_id: String::new(),
+        meta: normalized_meta,
+    }
+}
+
+fn commit_staged_slot_files(
+    paths: &StagedSlotPaths,
+    meta: &SaveStateMeta,
+    state_bytes: &[u8],
+    options: &RawThumbnailWriteOptions,
+) -> Result<()> {
+    let state_spec = AtomicFileWriteSpec {
+        tmp_path: paths.tmp_state.clone(),
+        dst_path: paths.gen_state.clone(),
+        write_fault: SaveFaultBoundary::WriteState,
+        rename_fault: SaveFaultBoundary::RenameState,
+        label: "state data",
+    };
+    write_and_rename_staged(&state_spec, state_bytes, options.fault)?;
+    let thumb = stage_slot_thumbnail(paths, options)?;
+
+    let mut manifest = build_slot_manifest(paths.slot_gen, meta, state_bytes, thumb);
+    manifest.core_id = options.core_id.clone().unwrap_or_default();
+    let json = serde_json::to_string_pretty(&manifest)
+        .context("Failed to serialize save-state metadata JSON")?;
+    let meta_spec = AtomicFileWriteSpec {
+        tmp_path: paths.tmp_meta.clone(),
+        dst_path: paths.meta.clone(),
+        write_fault: SaveFaultBoundary::WriteManifest,
+        rename_fault: SaveFaultBoundary::RenameManifest,
+        label: "metadata",
+    };
+    write_and_rename_staged(&meta_spec, json.as_bytes(), options.fault)
+}
+
+fn write_slot_files_raw_thumbnail(
+    location: &SlotLocation,
+    meta: &SaveStateMeta,
+    state_bytes: &[u8],
+    options: &RawThumbnailWriteOptions,
 ) -> Result<()> {
     if state_bytes.is_empty() {
         anyhow::bail!("Cannot save empty state buffer");
@@ -689,121 +917,33 @@ fn write_slot_files_raw_thumbnail(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let slot = meta.slot.clamp(1, SAVE_SLOT_COUNT as u8);
-    let dir = game_states_dir(states_root, game_key);
+    let dir = game_states_dir(&location.states_root, &location.game_key);
     fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create save-state directory {:?}", dir))?;
 
-    let prev_gen = read_slot_manifest(states_root, game_key, slot)
+    let prev_gen = read_slot_manifest(&location.states_root, &location.game_key, slot)
         .map(|m| m.generation)
         .unwrap_or(0);
     let next_counter = SLOT_GENERATION_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let generation = prev_gen.saturating_add(1).max(next_counter);
-
-    let gen_state_path = slot_gen_state_path(&dir, slot, generation);
-    let tmp_state_path = dir.join(format!("slot_{slot}.gen_{generation}.state.tmp"));
-    let gen_thumb_path = slot_gen_thumb_path(&dir, slot, generation);
-    let tmp_thumb_path = dir.join(format!("slot_{slot}.gen_{generation}.jpg.tmp"));
-    let meta_path = slot_meta_path(states_root, game_key, slot);
-    let tmp_meta_path = dir.join(format!("slot_{slot}.gen_{generation}.json.tmp"));
-
-    let cleanup_staged = || {
-        let _ = fs::remove_file(&tmp_state_path);
-        let _ = fs::remove_file(&gen_state_path);
-        let _ = fs::remove_file(&tmp_thumb_path);
-        let _ = fs::remove_file(&gen_thumb_path);
-        let _ = fs::remove_file(&tmp_meta_path);
+    let slot_gen = SlotGeneration {
+        slot,
+        generation: prev_gen.saturating_add(1).max(next_counter),
     };
+    let paths = StagedSlotPaths::new(location, dir, slot_gen);
 
-    // 1. Write and finalize generation state file
-    if fault == Some(SaveFaultBoundary::WriteState) {
-        cleanup_staged();
-        anyhow::bail!("Injected fault at WriteState");
-    }
-    if let Err(e) = write_and_sync_file(&tmp_state_path, state_bytes) {
-        cleanup_staged();
-        return Err(e)
-            .with_context(|| format!("Failed to write state data to {:?}", tmp_state_path));
-    }
-    if fault == Some(SaveFaultBoundary::RenameState) {
-        cleanup_staged();
-        anyhow::bail!("Injected fault at RenameState");
-    }
-    if let Err(e) = fs::rename(&tmp_state_path, &gen_state_path) {
-        cleanup_staged();
-        return Err(e)
-            .with_context(|| format!("Failed to finalize state file {:?}", gen_state_path));
+    if let Err(err) = commit_staged_slot_files(&paths, meta, state_bytes, options) {
+        paths.cleanup();
+        return Err(err);
     }
 
-    // 2. Write and finalize generation thumbnail file (if provided)
-    let (has_thumbnail, thumb_checksum) = if let Some(jpeg) = jpeg_bytes {
-        if fault == Some(SaveFaultBoundary::WriteThumbnail) {
-            cleanup_staged();
-            anyhow::bail!("Injected fault at WriteThumbnail");
-        }
-        if let Err(e) = write_and_sync_file(&tmp_thumb_path, jpeg) {
-            cleanup_staged();
-            return Err(e)
-                .with_context(|| format!("Failed to write thumbnail to {:?}", tmp_thumb_path));
-        }
-        if fault == Some(SaveFaultBoundary::RenameThumbnail) {
-            cleanup_staged();
-            anyhow::bail!("Injected fault at RenameThumbnail");
-        }
-        if let Err(e) = fs::rename(&tmp_thumb_path, &gen_thumb_path) {
-            cleanup_staged();
-            return Err(e)
-                .with_context(|| format!("Failed to finalize thumbnail {:?}", gen_thumb_path));
-        }
-        (true, Some(format!("{:016x}", fnv1a_64(jpeg))))
-    } else {
-        (false, None)
-    };
-
-    // 3. Build and write manifest JSON, then atomically replace `slot_{n}.json`
-    let mut normalized_meta = meta.clone();
-    normalized_meta.slot = slot;
-    normalized_meta.size_bytes = state_bytes.len();
-    normalized_meta.state_len = Some(state_bytes.len() as u64);
-
-    let manifest = SlotManifest {
-        schema_version: SLOT_MANIFEST_SCHEMA_VERSION,
-        generation,
-        state_checksum: format!("{:016x}", fnv1a_64(state_bytes)),
-        has_thumbnail,
-        thumb_checksum,
-        core_id: core_id.unwrap_or_default().to_string(),
-        meta: normalized_meta,
-    };
-
-    let json = serde_json::to_string_pretty(&manifest)
-        .context("Failed to serialize save-state metadata JSON")?;
-    if fault == Some(SaveFaultBoundary::WriteManifest) {
-        cleanup_staged();
-        anyhow::bail!("Injected fault at WriteManifest");
-    }
-    if let Err(e) = write_and_sync_file(&tmp_meta_path, json.as_bytes()) {
-        cleanup_staged();
-        return Err(e).with_context(|| format!("Failed to write metadata to {:?}", tmp_meta_path));
-    }
-    if fault == Some(SaveFaultBoundary::RenameManifest) {
-        cleanup_staged();
-        anyhow::bail!("Injected fault at RenameManifest");
-    }
-    if let Err(e) = fs::rename(&tmp_meta_path, &meta_path) {
-        cleanup_staged();
-        return Err(e).with_context(|| format!("Failed to finalize metadata file {:?}", meta_path));
-    }
-
-    // 4. Garbage-collect obsolete generations for this slot now that the new manifest is committed
-    garbage_collect_old_slot_generations(&dir, slot, generation);
-
+    garbage_collect_old_slot_generations(&paths.dir, slot_gen);
     Ok(())
 }
 
-fn garbage_collect_old_slot_generations(dir: &Path, slot: u8, active_gen: u64) {
-    let prefix = format!("slot_{slot}.gen_");
-    let keep_state = format!("slot_{slot}.gen_{active_gen}.state");
-    let keep_thumb = format!("slot_{slot}.gen_{active_gen}.jpg");
+fn garbage_collect_old_slot_generations(dir: &Path, active: SlotGeneration) {
+    let prefix = format!("slot_{}.gen_", active.slot);
+    let keep_state = format!("slot_{}.gen_{}.state", active.slot, active.generation);
+    let keep_thumb = format!("slot_{}.gen_{}.jpg", active.slot, active.generation);
 
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -814,7 +954,7 @@ fn garbage_collect_old_slot_generations(dir: &Path, slot: u8, active_gen: u64) {
         }
     }
     // Remove legacy un-versioned thumbnail if the new commit has no thumbnail
-    let legacy_thumb = dir.join(format!("slot_{slot}.jpg"));
+    let legacy_thumb = dir.join(format!("slot_{}.jpg", active.slot));
     if legacy_thumb.exists() {
         let _ = fs::remove_file(legacy_thumb);
     }
@@ -848,45 +988,56 @@ pub fn encode_frame_thumbnail_jpeg(raw: &RawFrame) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn read_and_validate_manifest_slot(
-    states_root: &Path,
-    game_key: &str,
-    slot: u8,
-) -> Result<(SlotManifest, Vec<u8>)> {
-    let slot = slot.clamp(1, SAVE_SLOT_COUNT as u8);
-    let dir = game_states_dir(states_root, game_key);
-    let meta_path = slot_meta_path(states_root, game_key, slot);
-
-    if !meta_path.is_file() {
-        let legacy_state = dir.join(format!("slot_{slot}.state"));
-        if legacy_state.is_file() {
-            anyhow::bail!(
-                "Slot {} is missing its metadata manifest (use explicit legacy recovery)",
-                slot
-            );
-        }
-        anyhow::bail!("Slot {} is empty (no save state found)", slot);
+fn ensure_manifest_file_exists(dir: &Path, meta_path: &Path, slot: u8) -> Result<()> {
+    if meta_path.is_file() {
+        return Ok(());
     }
-
-    let manifest = read_slot_manifest(states_root, game_key, slot)?;
-    let state_path =
-        if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION && manifest.generation > 0 {
-            slot_gen_state_path(&dir, slot, manifest.generation)
-        } else {
-            dir.join(format!("slot_{slot}.state"))
-        };
-
-    if !state_path.is_file() {
+    let legacy_state = dir.join(format!("slot_{slot}.state"));
+    if legacy_state.is_file() {
         anyhow::bail!(
-            "Slot {} state payload {:?} is missing",
-            slot,
-            state_path.file_name().unwrap_or_default()
+            "Slot {} is missing its metadata manifest (use explicit legacy recovery)",
+            slot
         );
     }
+    anyhow::bail!("Slot {} is empty (no save state found)", slot);
+}
 
-    let state_bytes = fs::read(&state_path)
-        .with_context(|| format!("Failed to read save state {:?}", state_path))?;
+fn active_state_path_for_manifest(dir: &Path, slot: u8, manifest: &SlotManifest) -> PathBuf {
+    if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION && manifest.generation > 0 {
+        slot_gen_state_path(
+            dir,
+            SlotGeneration {
+                slot,
+                generation: manifest.generation,
+            },
+        )
+    } else {
+        dir.join(format!("slot_{slot}.state"))
+    }
+}
 
+fn verify_state_checksum(slot: u8, manifest: &SlotManifest, state_bytes: &[u8]) -> Result<()> {
+    if manifest.schema_version < SLOT_MANIFEST_SCHEMA_VERSION || manifest.state_checksum.is_empty()
+    {
+        return Ok(());
+    }
+    let actual_checksum = format!("{:016x}", fnv1a_64(state_bytes));
+    if actual_checksum != manifest.state_checksum {
+        anyhow::bail!(
+            "Slot {} state checksum mismatch: expected {}, got {}",
+            slot,
+            manifest.state_checksum,
+            actual_checksum
+        );
+    }
+    Ok(())
+}
+
+fn validate_state_bytes_against_manifest(
+    slot: u8,
+    manifest: &SlotManifest,
+    state_bytes: &[u8],
+) -> Result<()> {
     if state_bytes.is_empty() {
         anyhow::bail!("Slot {} state file is empty", slot);
     }
@@ -908,20 +1059,32 @@ fn read_and_validate_manifest_slot(
             state_bytes.len()
         );
     }
-    if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION
-        && !manifest.state_checksum.is_empty()
-    {
-        let actual_checksum = format!("{:016x}", fnv1a_64(&state_bytes));
-        if actual_checksum != manifest.state_checksum {
-            anyhow::bail!(
-                "Slot {} state checksum mismatch: expected {}, got {}",
-                slot,
-                manifest.state_checksum,
-                actual_checksum
-            );
-        }
+    verify_state_checksum(slot, manifest, state_bytes)
+}
+
+fn read_and_validate_manifest_slot(
+    states_root: &Path,
+    game_key: &str,
+    slot: u8,
+) -> Result<(SlotManifest, Vec<u8>)> {
+    let slot = slot.clamp(1, SAVE_SLOT_COUNT as u8);
+    let dir = game_states_dir(states_root, game_key);
+    let meta_path = slot_meta_path(states_root, game_key, slot);
+    ensure_manifest_file_exists(&dir, &meta_path, slot)?;
+
+    let manifest = read_slot_manifest(states_root, game_key, slot)?;
+    let state_path = active_state_path_for_manifest(&dir, slot, &manifest);
+    if !state_path.is_file() {
+        anyhow::bail!(
+            "Slot {} state payload {:?} is missing",
+            slot,
+            state_path.file_name().unwrap_or_default()
+        );
     }
 
+    let state_bytes = fs::read(&state_path)
+        .with_context(|| format!("Failed to read save state {:?}", state_path))?;
+    validate_state_bytes_against_manifest(slot, &manifest, &state_bytes)?;
     Ok((manifest, state_bytes))
 }
 
@@ -935,15 +1098,21 @@ pub fn read_slot_state(
     Ok((manifest.meta, state_bytes))
 }
 
+/// Request parameters for recovering a legacy v1 orphaned `.state` file without a `.json` manifest.
+#[derive(Debug, Clone)]
+pub struct LegacyOrphanSlotRequest {
+    pub states_root: PathBuf,
+    pub game_key: String,
+    pub slot: u8,
+    pub system: String,
+}
+
 /// Explicit legacy recovery helper for orphaned v1 `.state` files that lack a `.json` manifest.
 pub fn recover_legacy_orphan_slot(
-    states_root: &Path,
-    game_key: &str,
-    slot: u8,
-    system: &str,
+    req: &LegacyOrphanSlotRequest,
 ) -> Result<(SaveStateMeta, Vec<u8>)> {
-    let slot = slot.clamp(1, SAVE_SLOT_COUNT as u8);
-    let dir = game_states_dir(states_root, game_key);
+    let slot = req.slot.clamp(1, SAVE_SLOT_COUNT as u8);
+    let dir = game_states_dir(&req.states_root, &req.game_key);
     let legacy_state = dir.join(format!("slot_{slot}.state"));
     let state_bytes = fs::read(&legacy_state)
         .with_context(|| format!("No legacy state file at {:?}", legacy_state))?;
@@ -959,9 +1128,9 @@ pub fn recover_legacy_orphan_slot(
     let meta = SaveStateMeta {
         slot,
         created_at: mtime,
-        system: system.to_string(),
-        game_key: game_key.to_string(),
-        game_title: game_key.to_string(),
+        system: req.system.clone(),
+        game_key: req.game_key.clone(),
+        game_title: req.game_key.clone(),
         fdd1_path: String::new(),
         fdd2_path: String::new(),
         hdd1_path: String::new(),
@@ -973,67 +1142,60 @@ pub fn recover_legacy_orphan_slot(
     Ok((meta, state_bytes))
 }
 
-/// Validates slot identity, core compatibility, state size, and referenced disk media before
-/// modifying a running emulator session (F07).
-pub fn validate_slot_for_session_load(
-    states_root: &Path,
-    game_key: &str,
-    slot: u8,
-    expected_system: &str,
-    expected_core_id: Option<&str>,
-    expected_serialize_size: Option<usize>,
-) -> Result<(SaveStateMeta, Vec<u8>)> {
-    let (manifest, state_bytes) = read_and_validate_manifest_slot(states_root, game_key, slot)?;
+/// Request parameters for validating a save slot before loading it into an active emulator session.
+#[derive(Debug, Clone)]
+pub struct SessionSlotValidationRequest {
+    pub states_root: PathBuf,
+    pub game_key: String,
+    pub slot: u8,
+    pub expected_system: String,
+    pub expected_core_id: Option<String>,
+    pub expected_serialize_size: Option<usize>,
+}
 
-    if !manifest.meta.system.is_empty() && manifest.meta.system != expected_system {
+fn validate_slot_identity(
+    manifest: &SlotManifest,
+    req: &SessionSlotValidationRequest,
+) -> Result<()> {
+    if !manifest.meta.system.is_empty() && manifest.meta.system != req.expected_system {
         anyhow::bail!(
             "Slot {} belongs to system '{}', expected '{}'",
-            slot,
+            req.slot,
             manifest.meta.system,
-            expected_system
+            req.expected_system
         );
     }
-
-    if !manifest.meta.game_key.is_empty() && manifest.meta.game_key != game_key {
+    if !manifest.meta.game_key.is_empty() && manifest.meta.game_key != req.game_key {
         let legacy_match =
-            extract_legacy_slug(game_key).is_some_and(|slug| manifest.meta.game_key == slug);
+            extract_legacy_slug(&req.game_key).is_some_and(|slug| manifest.meta.game_key == slug);
         if !legacy_match {
             anyhow::bail!(
                 "Slot {} belongs to game '{}', expected '{}'",
-                slot,
+                req.slot,
                 manifest.meta.game_key,
-                game_key
+                req.game_key
             );
         }
     }
-
-    if let Some(exp_core) = expected_core_id {
-        if !manifest.core_id.is_empty() && manifest.core_id != exp_core {
+    if let Some(ref exp_core) = req.expected_core_id {
+        if !manifest.core_id.is_empty() && &manifest.core_id != exp_core {
             anyhow::bail!(
                 "Slot {} was created with incompatible core '{}' (current: '{}')",
-                slot,
+                req.slot,
                 manifest.core_id,
                 exp_core
             );
         }
     }
+    Ok(())
+}
 
-    if let Some(max_size) = expected_serialize_size {
-        if max_size > 0 && state_bytes.len() > max_size {
-            anyhow::bail!(
-                "Slot {} state payload ({} bytes) exceeds core serialize capacity ({} bytes)",
-                slot,
-                state_bytes.len(),
-                max_size
-            );
-        }
-    }
-
+fn validate_slot_media_files(slot: u8, meta: &SaveStateMeta) -> Result<()> {
     for (drive_label, media_path) in [
-        ("FDD1", manifest.meta.fdd1_path.trim()),
-        ("FDD2", manifest.meta.fdd2_path.trim()),
-        ("HDD1", manifest.meta.hdd1_path.trim()),
-        ("TAPE", manifest.meta.tape_path.trim()),
+        ("FDD1", meta.fdd1_path.trim()),
+        ("FDD2", meta.fdd2_path.trim()),
+        ("HDD1", meta.hdd1_path.trim()),
+        ("TAPE", meta.tape_path.trim()),
     ] {
         if !media_path.is_empty() && !Path::new(media_path).is_file() {
             anyhow::bail!(
@@ -1044,8 +1206,96 @@ pub fn validate_slot_for_session_load(
             );
         }
     }
+    Ok(())
+}
 
+/// Validates slot identity, core compatibility, state size, and referenced disk media before
+/// modifying a running emulator session (F07).
+pub fn validate_slot_for_session_load(
+    req: &SessionSlotValidationRequest,
+) -> Result<(SaveStateMeta, Vec<u8>)> {
+    let (manifest, state_bytes) =
+        read_and_validate_manifest_slot(&req.states_root, &req.game_key, req.slot)?;
+    validate_slot_identity(&manifest, req)?;
+
+    if let Some(max_size) = req.expected_serialize_size {
+        if max_size > 0 && state_bytes.len() > max_size {
+            anyhow::bail!(
+                "Slot {} state payload ({} bytes) exceeds core serialize capacity ({} bytes)",
+                req.slot,
+                state_bytes.len(),
+                max_size
+            );
+        }
+    }
+    validate_slot_media_files(req.slot, &manifest.meta)?;
     Ok((manifest.meta, state_bytes))
+}
+
+/// Active floppy drive mounts updated atomically during save-state load with rollback.
+#[derive(Debug, Clone, Default)]
+pub struct MountedFloppyDrives {
+    pub fdd1: Option<PathBuf>,
+    pub fdd2: Option<PathBuf>,
+}
+
+/// Core mount and unserialize callbacks for `execute_load_state_with_rollback`.
+pub struct LoadStateCallbacks<M, U> {
+    pub mount_drive: M,
+    pub unserialize: U,
+}
+
+fn resolve_target_drive_path(
+    saved_path: &str,
+    fallback: &Option<PathBuf>,
+    drive_label: &str,
+) -> Result<Option<PathBuf>> {
+    let trimmed = saved_path.trim();
+    if trimmed.is_empty() {
+        return Ok(fallback.clone());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        anyhow::bail!(
+            "Saved {} image does not exist: {}",
+            drive_label,
+            path.display()
+        );
+    }
+    Ok(Some(path))
+}
+
+fn mount_target_drives_with_rollback<M>(
+    drives: &mut MountedFloppyDrives,
+    targets: MountedFloppyDrives,
+    prev: &MountedFloppyDrives,
+    mount_drive: &mut M,
+) -> Result<(bool, bool)>
+where
+    M: FnMut(u8, Option<&Path>) -> bool,
+{
+    let fdd1_changed = targets.fdd1 != drives.fdd1;
+    let fdd2_changed = targets.fdd2 != drives.fdd2;
+
+    if fdd1_changed {
+        if !mount_drive(0, targets.fdd1.as_deref()) {
+            let _ = mount_drive(0, prev.fdd1.as_deref());
+            anyhow::bail!("Core failed to mount saved FDD1 image before state load");
+        }
+        drives.fdd1 = targets.fdd1;
+    }
+    if fdd2_changed && !mount_drive(1, targets.fdd2.as_deref()) {
+        let _ = mount_drive(1, prev.fdd2.as_deref());
+        if fdd1_changed {
+            let _ = mount_drive(0, prev.fdd1.as_deref());
+            drives.fdd1 = prev.fdd1.clone();
+        }
+        anyhow::bail!("Core failed to mount saved FDD2 image before state load");
+    }
+    if fdd2_changed {
+        drives.fdd2 = targets.fdd2;
+    }
+    Ok((fdd1_changed, fdd2_changed))
 }
 
 /// Coordinates mounting saved floppy disks and invoking `unserialize` with automatic media and
@@ -1053,69 +1303,30 @@ pub fn validate_slot_for_session_load(
 pub fn execute_load_state_with_rollback<M, U>(
     meta: &SaveStateMeta,
     state_bytes: &[u8],
-    current_fdd1: &mut Option<PathBuf>,
-    current_fdd2: &mut Option<PathBuf>,
-    mut mount_drive: M,
-    mut unserialize: U,
+    drives: &mut MountedFloppyDrives,
+    mut callbacks: LoadStateCallbacks<M, U>,
 ) -> Result<()>
 where
     M: FnMut(u8, Option<&Path>) -> bool,
     U: FnMut(&[u8]) -> bool,
 {
-    let prev_fdd1 = current_fdd1.clone();
-    let prev_fdd2 = current_fdd2.clone();
-
-    let target_fdd1 = if meta.fdd1_path.trim().is_empty() {
-        prev_fdd1.clone()
-    } else {
-        let p = PathBuf::from(meta.fdd1_path.trim());
-        if !p.is_file() {
-            anyhow::bail!("Saved FDD1 image does not exist: {}", p.display());
-        }
-        Some(p)
+    let prev = drives.clone();
+    let targets = MountedFloppyDrives {
+        fdd1: resolve_target_drive_path(&meta.fdd1_path, &prev.fdd1, "FDD1")?,
+        fdd2: resolve_target_drive_path(&meta.fdd2_path, &prev.fdd2, "FDD2")?,
     };
 
-    let target_fdd2 = if meta.fdd2_path.trim().is_empty() {
-        prev_fdd2.clone()
-    } else {
-        let p = PathBuf::from(meta.fdd2_path.trim());
-        if !p.is_file() {
-            anyhow::bail!("Saved FDD2 image does not exist: {}", p.display());
-        }
-        Some(p)
-    };
+    let (fdd1_changed, fdd2_changed) =
+        mount_target_drives_with_rollback(drives, targets, &prev, &mut callbacks.mount_drive)?;
 
-    let fdd1_changed = &target_fdd1 != current_fdd1;
-    let fdd2_changed = &target_fdd2 != current_fdd2;
-
-    if fdd1_changed {
-        if !mount_drive(0, target_fdd1.as_deref()) {
-            let _ = mount_drive(0, prev_fdd1.as_deref());
-            anyhow::bail!("Core failed to mount saved FDD1 image before state load");
-        }
-        *current_fdd1 = target_fdd1;
-    }
-
-    if fdd2_changed {
-        if !mount_drive(1, target_fdd2.as_deref()) {
-            let _ = mount_drive(1, prev_fdd2.as_deref());
-            if fdd1_changed {
-                let _ = mount_drive(0, prev_fdd1.as_deref());
-                *current_fdd1 = prev_fdd1;
-            }
-            anyhow::bail!("Core failed to mount saved FDD2 image before state load");
-        }
-        *current_fdd2 = target_fdd2;
-    }
-
-    if !unserialize(state_bytes) {
+    if !(callbacks.unserialize)(state_bytes) {
         if fdd2_changed {
-            let _ = mount_drive(1, prev_fdd2.as_deref());
-            *current_fdd2 = prev_fdd2;
+            let _ = (callbacks.mount_drive)(1, prev.fdd2.as_deref());
+            drives.fdd2 = prev.fdd2;
         }
         if fdd1_changed {
-            let _ = mount_drive(0, prev_fdd1.as_deref());
-            *current_fdd1 = prev_fdd1;
+            let _ = (callbacks.mount_drive)(0, prev.fdd1.as_deref());
+            drives.fdd1 = prev.fdd1;
         }
         anyhow::bail!(
             "Core rejected save-state data in slot {}; restored previous mounted disks",
@@ -1126,59 +1337,35 @@ where
     Ok(())
 }
 
-/// Fast O(1) metadata + `stat()` summary reader for UI slot listing (`list_game_slots`).
-/// Verifies active generation / legacy slot resolution and checks `.state` file existence,
-/// regular-file status, non-zero size, and exact byte length (`meta.state_len`) via
-/// `std::fs::metadata` without reading or FNV-1a hashing multi-MB `.state` payloads.
-/// Falls back to full byte hashing ONLY for legacy manifests where `meta.state_len` is `None`.
-pub fn read_slot_summary_fast(
-    states_root: &Path,
-    game_key: &str,
+fn verify_legacy_summary_checksum(
     slot: u8,
-) -> Result<SaveStateMeta> {
-    let slot = slot.clamp(1, SAVE_SLOT_COUNT as u8);
-    let dir = game_states_dir(states_root, game_key);
-    let meta_path = slot_meta_path(states_root, game_key, slot);
-
-    if !meta_path.is_file() {
-        let legacy_state = dir.join(format!("slot_{slot}.state"));
-        if legacy_state.is_file() {
-            anyhow::bail!(
-                "Slot {} is missing its metadata manifest (use explicit legacy recovery)",
-                slot
-            );
-        }
-        anyhow::bail!("Slot {} is empty (no save state found)", slot);
+    manifest: &SlotManifest,
+    state_path: &Path,
+) -> Result<()> {
+    if manifest.schema_version < SLOT_MANIFEST_SCHEMA_VERSION || manifest.state_checksum.is_empty()
+    {
+        return Ok(());
     }
-
-    let manifest = read_slot_manifest(states_root, game_key, slot)?;
-    let state_path =
-        if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION && manifest.generation > 0 {
-            slot_gen_state_path(&dir, slot, manifest.generation)
-        } else {
-            dir.join(format!("slot_{slot}.state"))
-        };
-
-    let md = fs::metadata(&state_path).with_context(|| {
-        format!(
-            "Slot {} state payload {:?} is missing",
-            slot,
-            state_path.file_name().unwrap_or_default()
-        )
-    })?;
-    if !md.is_file() {
+    let state_bytes = fs::read(state_path)
+        .with_context(|| format!("Failed to read save state {:?}", state_path))?;
+    let actual_checksum = format!("{:016x}", fnv1a_64(&state_bytes));
+    if actual_checksum != manifest.state_checksum {
         anyhow::bail!(
-            "Slot {} state payload {:?} is not a regular file",
+            "Slot {} state checksum mismatch: expected {}, got {}",
             slot,
-            state_path.file_name().unwrap_or_default()
+            manifest.state_checksum,
+            actual_checksum
         );
     }
+    Ok(())
+}
 
-    let actual_len = md.len();
-    if actual_len == 0 {
-        anyhow::bail!("Slot {} state file is empty", slot);
-    }
-
+fn verify_summary_length_and_checksum(
+    slot: u8,
+    manifest: &SlotManifest,
+    state_path: &Path,
+    actual_len: u64,
+) -> Result<()> {
     if let Some(expected_len) = manifest.meta.state_len {
         if actual_len != expected_len {
             anyhow::bail!(
@@ -1196,32 +1383,56 @@ pub fn read_slot_summary_fast(
                 actual_len
             );
         }
-    } else {
-        if actual_len != manifest.meta.size_bytes as u64 {
-            anyhow::bail!(
-                "Slot {} state size mismatch: metadata declared {} bytes, got {} bytes",
-                slot,
-                manifest.meta.size_bytes,
-                actual_len
-            );
-        }
-        if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION
-            && !manifest.state_checksum.is_empty()
-        {
-            let state_bytes = fs::read(&state_path)
-                .with_context(|| format!("Failed to read save state {:?}", state_path))?;
-            let actual_checksum = format!("{:016x}", fnv1a_64(&state_bytes));
-            if actual_checksum != manifest.state_checksum {
-                anyhow::bail!(
-                    "Slot {} state checksum mismatch: expected {}, got {}",
-                    slot,
-                    manifest.state_checksum,
-                    actual_checksum
-                );
-            }
-        }
+        return Ok(());
+    }
+    if actual_len != manifest.meta.size_bytes as u64 {
+        anyhow::bail!(
+            "Slot {} state size mismatch: metadata declared {} bytes, got {} bytes",
+            slot,
+            manifest.meta.size_bytes,
+            actual_len
+        );
+    }
+    verify_legacy_summary_checksum(slot, manifest, state_path)
+}
+
+/// Fast O(1) metadata + `stat()` summary reader for UI slot listing (`list_game_slots`).
+/// Verifies active generation / legacy slot resolution and checks `.state` file existence,
+/// regular-file status, non-zero size, and exact byte length (`meta.state_len`) via
+/// `std::fs::metadata` without reading or FNV-1a hashing multi-MB `.state` payloads.
+/// Falls back to full byte hashing ONLY for legacy manifests where `meta.state_len` is `None`.
+pub fn read_slot_summary_fast(
+    states_root: &Path,
+    game_key: &str,
+    slot: u8,
+) -> Result<SaveStateMeta> {
+    let slot = slot.clamp(1, SAVE_SLOT_COUNT as u8);
+    let dir = game_states_dir(states_root, game_key);
+    let meta_path = slot_meta_path(states_root, game_key, slot);
+    ensure_manifest_file_exists(&dir, &meta_path, slot)?;
+
+    let manifest = read_slot_manifest(states_root, game_key, slot)?;
+    let state_path = active_state_path_for_manifest(&dir, slot, &manifest);
+    let md = fs::metadata(&state_path).with_context(|| {
+        format!(
+            "Slot {} state payload {:?} is missing",
+            slot,
+            state_path.file_name().unwrap_or_default()
+        )
+    })?;
+    if !md.is_file() {
+        anyhow::bail!(
+            "Slot {} state payload {:?} is not a regular file",
+            slot,
+            state_path.file_name().unwrap_or_default()
+        );
+    }
+    let actual_len = md.len();
+    if actual_len == 0 {
+        anyhow::bail!("Slot {} state file is empty", slot);
     }
 
+    verify_summary_length_and_checksum(slot, &manifest, &state_path, actual_len)?;
     Ok(manifest.meta)
 }
 
@@ -1232,10 +1443,10 @@ pub fn list_game_slots(
     game_key: &str,
 ) -> [Option<SaveStateMeta>; SAVE_SLOT_COUNT] {
     let mut slots: [Option<SaveStateMeta>; SAVE_SLOT_COUNT] = Default::default();
-    for idx in 0..SAVE_SLOT_COUNT {
+    for (idx, entry) in slots.iter_mut().enumerate() {
         let slot = (idx + 1) as u8;
         if let Ok(meta) = read_slot_summary_fast(states_root, game_key, slot) {
-            slots[idx] = Some(meta);
+            *entry = Some(meta);
         }
     }
     slots
@@ -1255,7 +1466,13 @@ pub fn load_slot_thumbnail_rgba(
     }
     let thumb_path =
         if manifest.schema_version >= SLOT_MANIFEST_SCHEMA_VERSION && manifest.generation > 0 {
-            slot_gen_thumb_path(&dir, slot, manifest.generation)
+            slot_gen_thumb_path(
+                &dir,
+                SlotGeneration {
+                    slot,
+                    generation: manifest.generation,
+                },
+            )
         } else {
             dir.join(format!("slot_{slot}.jpg"))
         };
@@ -1310,7 +1527,7 @@ mod tests {
 
     fn make_test_frame(r: u8, g: u8, b: u8) -> RawFrame {
         let mut rgba = vec![0u8; 64 * 40 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = r;
             px[1] = g;
             px[2] = b;
@@ -1350,8 +1567,10 @@ mod tests {
         assert!(key_sel.starts_with("Action_Rusty__"));
         assert_eq!(title_sel, "Rusty");
 
-        let mut cfg88 = Pc88Config::default();
-        cfg88.selected_game = "RPG/Ys_II".to_string();
+        let cfg88 = Pc88Config {
+            selected_game: "RPG/Ys_II".to_string(),
+            ..Default::default()
+        };
         let (key88, title88) = derive_pc88_game_key(&cfg88);
         assert!(key88.starts_with("RPG_Ys_II__"));
         assert_eq!(title88, "Ys_II");
@@ -1363,45 +1582,65 @@ mod tests {
         let root = tmp.path();
 
         // 1. Punctuation / separator collisions: "A/Game" vs "A_Game"
-        let mut c1 = Pc98Config::default();
-        c1.selected_game = "A/Game".to_string();
-        let mut c2 = Pc98Config::default();
-        c2.selected_game = "A_Game".to_string();
+        let c1 = Pc98Config {
+            selected_game: "A/Game".to_string(),
+            ..Default::default()
+        };
+        let c2 = Pc98Config {
+            selected_game: "A_Game".to_string(),
+            ..Default::default()
+        };
         let (k1, _) = derive_pc98_game_key(&c1);
         let (k2, _) = derive_pc98_game_key(&c2);
         assert_ne!(k1, k2, "A/Game and A_Game must not collide");
 
         // 2. Long common prefix > 80 chars
         let long_prefix = "Super_Long_PC98_Game_Title_With_More_Than_Eighty_Characters_In_Its_Prefix_Section_0123456789";
-        let mut cl1 = Pc98Config::default();
-        cl1.selected_game = format!("{long_prefix}_Part_A");
-        let mut cl2 = Pc98Config::default();
-        cl2.selected_game = format!("{long_prefix}_Part_B");
+        let cl1 = Pc98Config {
+            selected_game: format!("{long_prefix}_Part_A"),
+            ..Default::default()
+        };
+        let cl2 = Pc98Config {
+            selected_game: format!("{long_prefix}_Part_B"),
+            ..Default::default()
+        };
         assert_ne!(derive_pc98_game_key(&cl1).0, derive_pc98_game_key(&cl2).0);
 
         // 3. Unicode names
-        let mut cu1 = Pc98Config::default();
-        cu1.selected_game = "東方靈異伝/博麗".to_string();
-        let mut cu2 = Pc98Config::default();
-        cu2.selected_game = "東方靈異伝_博麗".to_string();
+        let cu1 = Pc98Config {
+            selected_game: "東方靈異伝/博麗".to_string(),
+            ..Default::default()
+        };
+        let cu2 = Pc98Config {
+            selected_game: "東方靈異伝_博麗".to_string(),
+            ..Default::default()
+        };
         assert_ne!(derive_pc98_game_key(&cu1).0, derive_pc98_game_key(&cu2).0);
 
         // 4. Identical media stems in different directories
-        let mut cm1 = Pc88Config::default();
-        cm1.fdd1_path = "/games/pc88/GameAlpha/disk1.d88".to_string();
-        let mut cm2 = Pc88Config::default();
-        cm2.fdd1_path = "/games/pc88/GameBeta/disk1.d88".to_string();
+        let cm1 = Pc88Config {
+            fdd1_path: "/games/pc88/GameAlpha/disk1.d88".to_string(),
+            ..Default::default()
+        };
+        let cm2 = Pc88Config {
+            fdd1_path: "/games/pc88/GameBeta/disk1.d88".to_string(),
+            ..Default::default()
+        };
         let (km1, _) = derive_pc88_game_key(&cm1);
         let (km2, _) = derive_pc88_game_key(&cm2);
         assert_ne!(km1, km2, "disk1.d88 in different folders must not collide");
 
         // 5. Same relative game in two different library roots
-        let mut cr1 = Pc98Config::default();
-        cr1.games_dir = "/mnt/lib_a".to_string();
-        cr1.selected_game = "RPG/Brandish".to_string();
-        let mut cr2 = Pc98Config::default();
-        cr2.games_dir = "/mnt/lib_b".to_string();
-        cr2.selected_game = "RPG/Brandish".to_string();
+        let cr1 = Pc98Config {
+            games_dir: "/mnt/lib_a".to_string(),
+            selected_game: "RPG/Brandish".to_string(),
+            ..Default::default()
+        };
+        let cr2 = Pc98Config {
+            games_dir: "/mnt/lib_b".to_string(),
+            selected_game: "RPG/Brandish".to_string(),
+            ..Default::default()
+        };
         assert_ne!(derive_pc98_game_key(&cr1).0, derive_pc98_game_key(&cr2).0);
 
         // 6. Saving in one must never overwrite the other
@@ -1421,8 +1660,8 @@ mod tests {
         };
         let mut meta2 = meta1.clone();
         meta2.game_key = k2.clone();
-        write_slot_files(root, &k1, &meta1, b"STATE1", None).unwrap();
-        write_slot_files(root, &k2, &meta2, b"STATE2", None).unwrap();
+        write_slot_files(&SlotLocation::new(root, &k1), &meta1, b"STATE1", None).unwrap();
+        write_slot_files(&SlotLocation::new(root, &k2), &meta2, b"STATE2", None).unwrap();
         assert_eq!(read_slot_state(root, &k1, 1).unwrap().1, b"STATE1");
         assert_eq!(read_slot_state(root, &k2, 1).unwrap().1, b"STATE2");
 
@@ -1450,10 +1689,14 @@ mod tests {
         )
         .unwrap();
 
-        let mut cfg_leg_a = Pc98Config::default();
-        cfg_leg_a.selected_game = "Legacy/Game".to_string();
-        let mut cfg_leg_b = Pc98Config::default();
-        cfg_leg_b.selected_game = "Legacy_Game".to_string();
+        let cfg_leg_a = Pc98Config {
+            selected_game: "Legacy/Game".to_string(),
+            ..Default::default()
+        };
+        let cfg_leg_b = Pc98Config {
+            selected_game: "Legacy_Game".to_string(),
+            ..Default::default()
+        };
         let (k_leg_a, _) = derive_pc98_game_key(&cfg_leg_a);
         let (k_leg_b, _) = derive_pc98_game_key(&cfg_leg_b);
         assert_eq!(
@@ -1473,6 +1716,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let game_key = "atomic_test_game";
+        let loc = SlotLocation::new(root, game_key);
 
         let frame_v1 = make_test_frame(20, 180, 240);
         let meta_v1 = SaveStateMeta {
@@ -1489,11 +1733,11 @@ mod tests {
             size_bytes: 8,
             state_len: Some(8),
         };
-        write_slot_files(root, game_key, &meta_v1, b"STATE_V1", Some(&frame_v1)).unwrap();
+        write_slot_files(&loc, &meta_v1, b"STATE_V1", Some(&frame_v1)).unwrap();
         let thumb_v1 = load_slot_thumbnail_rgba(root, game_key, 1).unwrap().2;
 
         // Inject failures at every boundary during an attempted overwrite with V2
-        let frame_v2 = make_test_frame(250, 30, 30);
+        let frame_v2 = Arc::new(make_test_frame(250, 30, 30));
         let meta_v2 = SaveStateMeta {
             slot: 1,
             created_at: 2_000,
@@ -1519,13 +1763,14 @@ mod tests {
             SaveFaultBoundary::RenameManifest,
         ] {
             let res = write_slot_files_with_options(
-                root,
-                game_key,
+                &loc,
                 &meta_v2,
                 b"STATE_V2",
-                Some(&frame_v2),
-                Some("np2kai"),
-                Some(fault),
+                &SlotWriteOptions {
+                    frame: Some(Arc::clone(&frame_v2)),
+                    core_id: Some("np2kai".to_string()),
+                    fault: Some(fault),
+                },
             );
             assert!(res.is_err(), "Fault {fault:?} should have returned Err");
 
@@ -1547,7 +1792,7 @@ mod tests {
         }
 
         // Now save V2 WITHOUT a frame (`frame = None`) -> stale V1 thumbnail must NOT be retained!
-        write_slot_files(root, game_key, &meta_v2, b"STATE_V2", None).unwrap();
+        write_slot_files(&loc, &meta_v2, b"STATE_V2", None).unwrap();
         let (loaded_meta, loaded_bytes) = read_slot_state(root, game_key, 1).unwrap();
         assert_eq!(loaded_meta, meta_v2);
         assert_eq!(loaded_bytes, b"STATE_V2");
@@ -1563,7 +1808,7 @@ mod tests {
         assert!(list_game_slots(root, game_key)[0].is_none());
 
         // Restore valid V2, then corrupt metadata JSON -> must be rejected rather than synthesizing fake defaults
-        write_slot_files(root, game_key, &meta_v2, b"STATE_V2", None).unwrap();
+        write_slot_files(&loc, &meta_v2, b"STATE_V2", None).unwrap();
         fs::write(slot_meta_path(root, game_key, 1), b"{corrupted json").unwrap();
         assert!(read_slot_state(root, game_key, 1).is_err());
         assert!(list_game_slots(root, game_key)[0].is_none());
@@ -1574,6 +1819,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let game_key = "rollback_test_game";
+        let loc = SlotLocation::new(root, game_key);
 
         let disk_orig_1 = root.join("orig1.d88");
         let disk_orig_2 = root.join("orig2.d88");
@@ -1598,82 +1844,93 @@ mod tests {
             state_len: Some(9),
         };
         write_slot_files_with_options(
-            root,
-            game_key,
+            &loc,
             &meta,
             b"GOODSTATE",
-            None,
-            Some("quasi88_v1"),
-            None,
+            &SlotWriteOptions {
+                frame: None,
+                core_id: Some("quasi88_v1".to_string()),
+                fault: None,
+            },
         )
         .unwrap();
 
         // 1. Incompatible core version is rejected before mounting
-        assert!(validate_slot_for_session_load(
-            root,
-            game_key,
-            1,
-            "PC-88",
-            Some("quasi88_v2"),
-            Some(64)
-        )
-        .is_err());
+        assert!(
+            validate_slot_for_session_load(&SessionSlotValidationRequest {
+                states_root: root.to_path_buf(),
+                game_key: game_key.to_string(),
+                slot: 1,
+                expected_system: "PC-88".to_string(),
+                expected_core_id: Some("quasi88_v2".to_string()),
+                expected_serialize_size: Some(64),
+            })
+            .is_err()
+        );
 
         // 2. State exceeding core serialize size is rejected
-        assert!(validate_slot_for_session_load(
-            root,
-            game_key,
-            1,
-            "PC-88",
-            Some("quasi88_v1"),
-            Some(4)
-        )
-        .is_err());
+        assert!(
+            validate_slot_for_session_load(&SessionSlotValidationRequest {
+                states_root: root.to_path_buf(),
+                game_key: game_key.to_string(),
+                slot: 1,
+                expected_system: "PC-88".to_string(),
+                expected_core_id: Some("quasi88_v1".to_string()),
+                expected_serialize_size: Some(4),
+            })
+            .is_err()
+        );
 
         // 3. Fake core that rejects unserialization leaves mounted disks rolled back to original
-        let (validated_meta, state_bytes) = validate_slot_for_session_load(
-            root,
-            game_key,
-            1,
-            "PC-88",
-            Some("quasi88_v1"),
-            Some(64),
-        )
-        .unwrap();
+        let (validated_meta, state_bytes) =
+            validate_slot_for_session_load(&SessionSlotValidationRequest {
+                states_root: root.to_path_buf(),
+                game_key: game_key.to_string(),
+                slot: 1,
+                expected_system: "PC-88".to_string(),
+                expected_core_id: Some("quasi88_v1".to_string()),
+                expected_serialize_size: Some(64),
+            })
+            .unwrap();
 
-        let mut cur_fdd1 = Some(disk_orig_1.clone());
-        let mut cur_fdd2 = Some(disk_orig_2.clone());
+        let mut drives = MountedFloppyDrives {
+            fdd1: Some(disk_orig_1.clone()),
+            fdd2: Some(disk_orig_2.clone()),
+        };
         let mut mounted_hw: [Option<PathBuf>; 2] =
             [Some(disk_orig_1.clone()), Some(disk_orig_2.clone())];
 
         let res = execute_load_state_with_rollback(
             &validated_meta,
             &state_bytes,
-            &mut cur_fdd1,
-            &mut cur_fdd2,
-            |drive, path| {
-                mounted_hw[drive as usize] = path.map(|p| p.to_path_buf());
-                true
+            &mut drives,
+            LoadStateCallbacks {
+                mount_drive: |drive: u8, path: Option<&Path>| {
+                    mounted_hw[drive as usize] = path.map(|p| p.to_path_buf());
+                    true
+                },
+                unserialize: |_bytes: &[u8]| false, // Fake core rejects unserialize!
             },
-            |_bytes| false, // Fake core rejects unserialize!
         );
         assert!(res.is_err());
-        assert_eq!(cur_fdd1.as_ref(), Some(&disk_orig_1));
-        assert_eq!(cur_fdd2.as_ref(), Some(&disk_orig_2));
+        assert_eq!(drives.fdd1.as_ref(), Some(&disk_orig_1));
+        assert_eq!(drives.fdd2.as_ref(), Some(&disk_orig_2));
         assert_eq!(mounted_hw[0].as_ref(), Some(&disk_orig_1));
         assert_eq!(mounted_hw[1].as_ref(), Some(&disk_orig_2));
 
         // 4. Missing saved media is rejected before any drive is changed
         fs::remove_file(&disk_save_2).unwrap();
-        assert!(validate_slot_for_session_load(
-            root,
-            game_key,
-            1,
-            "PC-88",
-            Some("quasi88_v1"),
-            Some(64)
-        )
-        .is_err());
+        assert!(
+            validate_slot_for_session_load(&SessionSlotValidationRequest {
+                states_root: root.to_path_buf(),
+                game_key: game_key.to_string(),
+                slot: 1,
+                expected_system: "PC-88".to_string(),
+                expected_core_id: Some("quasi88_v1".to_string()),
+                expected_serialize_size: Some(64),
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1698,7 +1955,13 @@ mod tests {
             state_len: Some(5),
         };
 
-        write_slot_files(root, game_key, &meta, b"STATE", Some(&frame)).unwrap();
+        write_slot_files(
+            &SlotLocation::new(root, game_key),
+            &meta,
+            b"STATE",
+            Some(&frame),
+        )
+        .unwrap();
 
         let slots = list_game_slots(root, game_key);
         assert!(slots[0].is_none());
@@ -1762,7 +2025,7 @@ mod tests {
             size_bytes: 0,
             state_len: None,
         };
-        write_slot_files(root, game_key, &meta, &payload, None).unwrap();
+        write_slot_files(&SlotLocation::new(root, game_key), &meta, &payload, None).unwrap();
 
         // 1. `write_slot_files` populates `state_len` and `size_bytes` in the persisted manifest.
         let listed = list_game_slots(root, game_key);

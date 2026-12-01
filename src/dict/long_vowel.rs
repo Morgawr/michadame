@@ -65,6 +65,83 @@ fn replacements_for(prev: char) -> &'static [char] {
     }
 }
 
+enum Seg {
+    Lit(String),
+    Run {
+        original: String,
+        options: Vec<char>,
+    },
+}
+
+fn push_literal_char(segs: &mut Vec<Seg>, c: char) {
+    match segs.last_mut() {
+        Some(Seg::Lit(lit)) => lit.push(c),
+        _ => segs.push(Seg::Lit(c.to_string())),
+    }
+}
+
+fn parse_long_vowel_segments(chars: &[char]) -> (Vec<Seg>, usize) {
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut runs = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if !is_long_mark(c) || i == 0 {
+            push_literal_char(&mut segs, c);
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && is_long_mark(chars[j]) {
+            j += 1;
+        }
+        let original: String = chars[i..j].iter().collect();
+        let prev = chars[i - 1];
+        let opts = replacements_for(prev);
+        if runs < MAX_EXPANDED_RUNS && !opts.is_empty() {
+            let kata = is_katakana(prev);
+            let options = opts
+                .iter()
+                .map(|&o| if kata { to_katakana(o) } else { o })
+                .collect();
+            segs.push(Seg::Run { original, options });
+            runs += 1;
+        } else {
+            segs.push(Seg::Lit(original));
+        }
+        i = j;
+    }
+    (segs, runs)
+}
+
+fn expand_long_vowel_segments(segs: &[Seg]) -> Vec<(String, Vec<String>)> {
+    let mut acc: Vec<(String, Vec<String>)> = vec![(String::new(), Vec::new())];
+    for seg in segs {
+        match seg {
+            Seg::Lit(lit) => {
+                for (text, _) in &mut acc {
+                    text.push_str(lit);
+                }
+            }
+            Seg::Run { original, options } => {
+                acc = acc
+                    .iter()
+                    .flat_map(|(text, reasons)| {
+                        options.iter().map(move |&o| {
+                            let mut t = text.clone();
+                            t.push(o);
+                            let mut r = reasons.clone();
+                            r.push(format!("{original}→{o}"));
+                            (t, r)
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
+    acc
+}
+
 /// Generates spelling variants of `s` with `ー` runs replaced by vowel kana.
 ///
 /// Returns `(variant, reason)` pairs, excluding the original string. `reason` describes the
@@ -73,81 +150,13 @@ pub fn long_vowel_variants(s: &str) -> Vec<(String, String)> {
     if !s.chars().any(is_long_mark) {
         return Vec::new();
     }
-
-    // Split into segments: literal text and expandable ー runs with their options.
-    enum Seg {
-        Lit(String),
-        Run {
-            original: String,
-            options: Vec<char>,
-        },
-    }
-
     let chars: Vec<char> = s.chars().collect();
-    let mut segs: Vec<Seg> = Vec::new();
-    let mut runs = 0usize;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if is_long_mark(c) && i > 0 {
-            let mut j = i;
-            while j < chars.len() && is_long_mark(chars[j]) {
-                j += 1;
-            }
-            let original: String = chars[i..j].iter().collect();
-            let prev = chars[i - 1];
-            let opts = replacements_for(prev);
-            if runs < MAX_EXPANDED_RUNS && !opts.is_empty() {
-                let kata = is_katakana(prev);
-                let options = opts
-                    .iter()
-                    .map(|&o| if kata { to_katakana(o) } else { o })
-                    .collect();
-                segs.push(Seg::Run { original, options });
-                runs += 1;
-            } else {
-                segs.push(Seg::Lit(original));
-            }
-            i = j;
-        } else {
-            match segs.last_mut() {
-                Some(Seg::Lit(lit)) => lit.push(c),
-                _ => segs.push(Seg::Lit(c.to_string())),
-            }
-            i += 1;
-        }
-    }
-
+    let (segs, runs) = parse_long_vowel_segments(&chars);
     if runs == 0 {
         return Vec::new();
     }
-
-    // Cartesian product, preserving priority order (first option of each run first).
-    let mut acc: Vec<(String, Vec<String>)> = vec![(String::new(), Vec::new())];
-    for seg in &segs {
-        match seg {
-            Seg::Lit(lit) => {
-                for (text, _) in acc.iter_mut() {
-                    text.push_str(lit);
-                }
-            }
-            Seg::Run { original, options } => {
-                let mut next = Vec::with_capacity(acc.len() * options.len());
-                for (text, reasons) in &acc {
-                    for &o in options {
-                        let mut t = text.clone();
-                        t.push(o);
-                        let mut r = reasons.clone();
-                        r.push(format!("{}→{}", original, o));
-                        next.push((t, r));
-                    }
-                }
-                acc = next;
-            }
-        }
-    }
-
-    acc.into_iter()
+    expand_long_vowel_segments(&segs)
+        .into_iter()
         .filter(|(t, _)| t != s)
         .map(|(t, r)| (t, r.join(", ")))
         .collect()

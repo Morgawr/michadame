@@ -6,6 +6,23 @@ fn default_fsr1_sharpness() -> f32 {
     super::fsr1::DEFAULT_FSR1_SHARPNESS
 }
 
+fn background_color_from_state(state: &AppState) -> [f32; 3] {
+    if state.video.use_magenta_background {
+        [1.0, 0.0, 1.0]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+fn border_crop_from_state(state: &AppState) -> [f32; 4] {
+    [
+        state.video.border_crop_left,
+        state.video.border_crop_right,
+        state.video.border_crop_top,
+        state.video.border_crop_bottom,
+    ]
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ShaderParams {
     pub hard_scan: f32,
@@ -194,84 +211,132 @@ pub struct BeamShaderParams {
     pub steady_state_one_shot: bool,
 }
 
+struct BeamScanConfig {
+    frames_per_hz: f32,
+    fps_divisor: f32,
+    lcd_anti_retention: bool,
+    scan_direction: u8,
+    i_frame_override: Option<i32>,
+}
+
+const DEFAULT_BEAM_SHADER_PARAMS: BeamShaderParams = BeamShaderParams {
+    frames_per_hz: 2.0,
+    gamma: 2.4,
+    gain_vs_blur: 0.75,
+    fps_divisor: 1.0,
+    lcd_anti_retention: false,
+    lcd_inversion_compensation_slew: 0.001,
+    scan_direction: 1,
+    splitscreen: false,
+    splitscreen_x: 0.50,
+    splitscreen_y: 0.00,
+    splitscreen_border_px: 2,
+    splitscreen_match_brightness: true,
+    curvature: true,
+    warp_x: 0.031,
+    warp_y: 0.041,
+    corner_size: 0.020,
+    screen_scale: 100.0,
+    scanline_strength: 0.35,
+    beam_min: 1.35,
+    beam_max: 1.05,
+    h_sharp: 2.50,
+    brightboost: 1.0,
+    shadow_mask: 6.0,
+    mask_strength: 0.30,
+    mask_size: 1.0,
+    mask_cutoff: 0.75,
+    slot_mask: 0.0,
+    double_slot: 2.0,
+    smooth_mask: 0.50,
+    halation: 0.08,
+    background_color: [0.0, 0.0, 0.0],
+    horizontal_stretch: 1.0,
+    vibrance: 1.0,
+    scaler_filter: 2,
+    border_crop: [0.0, 0.0, 0.0, 0.0],
+    i_frame_override: None,
+    steady_state_one_shot: false,
+};
+
+fn resolve_beam_scan_config(state: &AppState) -> BeamScanConfig {
+    let focused = state.ui.is_window_focused;
+    let base_fph = if state.beam.frames_per_hz.is_finite() {
+        state.beam.frames_per_hz.max(1.0)
+    } else {
+        2.0
+    };
+    let fps_divisor = state.beam.fps_divisor.clamp(0.05, 1.0);
+    let is_integer_lockstep =
+        (base_fph - base_fph.round()).abs() < 1e-4 && (fps_divisor - 1.0).abs() < 1e-4;
+    // When unfocused, drop out of rolling-shutter scanout into 1x steady-state persistence
+    // while keeping Stage 2 CRT geometry, scanlines, phosphor mask, and halation active.
+    // In integer VRR lockstep mode, disable LCD anti-retention slew to prevent phase drift.
+    BeamScanConfig {
+        frames_per_hz: if focused {
+            state.beam.frames_per_hz
+        } else {
+            1.0
+        },
+        fps_divisor: if focused { state.beam.fps_divisor } else { 1.0 },
+        lcd_anti_retention: focused && state.beam.lcd_anti_retention && !is_integer_lockstep,
+        scan_direction: if focused {
+            state.beam.scan_direction
+        } else {
+            0
+        },
+        i_frame_override: focused.then_some(state.beam_lockstep.current_i_frame),
+    }
+}
+
 impl BeamShaderParams {
     pub fn from_state(state: &AppState) -> Self {
-        let focused = state.ui.is_window_focused;
-        let base_fph = if state.beam.frames_per_hz.is_finite() {
-            state.beam.frames_per_hz.max(1.0)
-        } else {
-            2.0
-        };
-        let fps_divisor = state.beam.fps_divisor.clamp(0.05, 1.0);
-        let is_integer_lockstep =
-            (base_fph - base_fph.round()).abs() < 1e-4 && (fps_divisor - 1.0).abs() < 1e-4;
+        let scan = resolve_beam_scan_config(state);
         Self {
-            // When the video window loses focus, drop out of sub-frame rolling-shutter scanout
-            // into steady-state 1x persistence (`frames_per_hz = 1.0, scan_direction = 0`) so
-            // background compositor throttling cannot cause rolling-shutter flicker while
-            // keeping Stage 2 CRT curvature, scanlines, phosphor mask, and halation active.
-            frames_per_hz: if focused {
-                state.beam.frames_per_hz
-            } else {
-                1.0
-            },
+            frames_per_hz: scan.frames_per_hz,
             gamma: state.beam.gamma,
             gain_vs_blur: state.beam.gain_vs_blur,
-            fps_divisor: if focused { state.beam.fps_divisor } else { 1.0 },
-            // In integer VRR lockstep mode (`i_frame = sweep_counter * N + subframe_index`),
-            // keep `effective_frames_per_hz` equal to the exact integer `N` so `crtHzCounter`
-            // and `crtRasterPos` never drift out of phase with Sub-frame 0.
-            lcd_anti_retention: focused && state.beam.lcd_anti_retention && !is_integer_lockstep,
+            fps_divisor: scan.fps_divisor,
+            lcd_anti_retention: scan.lcd_anti_retention,
             lcd_inversion_compensation_slew: state.beam.lcd_inversion_compensation_slew,
-            scan_direction: if focused {
-                state.beam.scan_direction
-            } else {
-                0
-            },
+            scan_direction: scan.scan_direction,
             splitscreen: state.beam.splitscreen,
             splitscreen_x: state.beam.splitscreen_x,
             splitscreen_y: state.beam.splitscreen_y,
             splitscreen_border_px: state.beam.splitscreen_border_px,
             splitscreen_match_brightness: state.beam.splitscreen_match_brightness,
-            curvature: state.beam.curvature,
-            warp_x: state.beam.warp_x,
-            warp_y: state.beam.warp_y,
-            corner_size: state.beam.corner_size,
-            screen_scale: state.beam.screen_scale,
-            scanline_strength: state.beam.scanline_strength,
-            beam_min: state.beam.beam_min,
-            beam_max: state.beam.beam_max,
-            h_sharp: state.beam.h_sharp,
-            brightboost: state.beam.brightboost,
-            shadow_mask: state.beam.shadow_mask,
-            mask_strength: state.beam.mask_strength,
-            mask_size: state.beam.mask_size,
-            mask_cutoff: state.beam.mask_cutoff,
-            slot_mask: state.beam.slot_mask,
-            double_slot: state.beam.double_slot,
-            smooth_mask: state.beam.smooth_mask,
-            halation: state.beam.halation,
-            background_color: if state.video.use_magenta_background {
-                [1.0, 0.0, 1.0]
-            } else {
-                [0.0, 0.0, 0.0]
-            },
-            horizontal_stretch: state.video.horizontal_stretch,
-            vibrance: state.video.vibrance,
-            scaler_filter: state.scaler_filter.load(Ordering::Relaxed),
-            border_crop: [
-                state.video.border_crop_left,
-                state.video.border_crop_right,
-                state.video.border_crop_top,
-                state.video.border_crop_bottom,
-            ],
-            i_frame_override: if focused {
-                Some(state.beam_lockstep.current_i_frame)
-            } else {
-                None
-            },
+            i_frame_override: scan.i_frame_override,
             steady_state_one_shot: false,
+            ..DEFAULT_BEAM_SHADER_PARAMS
         }
+        .with_stage2_from_state(state)
+    }
+
+    fn with_stage2_from_state(mut self, state: &AppState) -> Self {
+        self.curvature = state.beam.curvature;
+        self.warp_x = state.beam.warp_x;
+        self.warp_y = state.beam.warp_y;
+        self.corner_size = state.beam.corner_size;
+        self.screen_scale = state.beam.screen_scale;
+        self.scanline_strength = state.beam.scanline_strength;
+        self.beam_min = state.beam.beam_min;
+        self.beam_max = state.beam.beam_max;
+        self.h_sharp = state.beam.h_sharp;
+        self.brightboost = state.beam.brightboost;
+        self.shadow_mask = state.beam.shadow_mask;
+        self.mask_strength = state.beam.mask_strength;
+        self.mask_size = state.beam.mask_size;
+        self.mask_cutoff = state.beam.mask_cutoff;
+        self.slot_mask = state.beam.slot_mask;
+        self.double_slot = state.beam.double_slot;
+        self.smooth_mask = state.beam.smooth_mask;
+        self.halation = state.beam.halation;
+        self.background_color = background_color_from_state(state);
+        self.horizontal_stretch = state.video.horizontal_stretch;
+        self.vibrance = state.video.vibrance;
+        self.scaler_filter = state.scaler_filter.load(Ordering::Relaxed);
+        self.border_crop = border_crop_from_state(state);
+        self
     }
 
     /// Returns a one-shot 1x global persistence copy of these parameters for still-image
@@ -308,45 +373,7 @@ impl BeamShaderParams {
 
 impl Default for BeamShaderParams {
     fn default() -> Self {
-        Self {
-            frames_per_hz: 2.0,
-            gamma: 2.4,
-            gain_vs_blur: 0.75,
-            fps_divisor: 1.0,
-            lcd_anti_retention: false,
-            lcd_inversion_compensation_slew: 0.001,
-            scan_direction: 1,
-            splitscreen: false,
-            splitscreen_x: 0.50,
-            splitscreen_y: 0.00,
-            splitscreen_border_px: 2,
-            splitscreen_match_brightness: true,
-            curvature: true,
-            warp_x: 0.031,
-            warp_y: 0.041,
-            corner_size: 0.020,
-            screen_scale: 100.0,
-            scanline_strength: 0.35,
-            beam_min: 1.35,
-            beam_max: 1.05,
-            h_sharp: 2.50,
-            brightboost: 1.0,
-            shadow_mask: 6.0,
-            mask_strength: 0.30,
-            mask_size: 1.0,
-            mask_cutoff: 0.75,
-            slot_mask: 0.0,
-            double_slot: 2.0,
-            smooth_mask: 0.50,
-            halation: 0.08,
-            background_color: [0.0, 0.0, 0.0],
-            horizontal_stretch: 1.0,
-            vibrance: 1.0,
-            scaler_filter: 2,
-            border_crop: [0.0, 0.0, 0.0, 0.0],
-            i_frame_override: None,
-            steady_state_one_shot: false,
-        }
+        DEFAULT_BEAM_SHADER_PARAMS
     }
 }
 
@@ -566,6 +593,41 @@ impl Default for GlassShaderParams {
     }
 }
 
+const DEFAULT_SHADER_PARAMS: ShaderParams = ShaderParams {
+    hard_scan: -8.0,
+    warp_x: 0.031,
+    warp_y: 0.041,
+    shadow_mask: 3.0,
+    brightboost: 1.0,
+    hard_bloom_pix: -1.5,
+    hard_bloom_scan: -2.0,
+    bloom_amount: 0.15,
+    shape: 2.0,
+    hard_pix: -3.0,
+    background_color: [0.0, 0.0, 0.0],
+    horizontal_stretch: 1.0,
+    median_filter_enabled: false,
+    median_mix: 1.0,
+    deinterlace_filter_enabled: false,
+    deinterlace_mode: 0,
+    deinterlace_blend: 0.5,
+    deinterlace_motion_threshold: 0.08,
+    deinterlace_line_spacing: 1.0,
+    deinterlace_spatial_mix: 0.75,
+    vibrance: 1.0,
+    brightness: 1.0,
+    gamma: 1.0,
+    scaler_filter: crate::video::types::ScalerFilter::FastBilinear as u8,
+    fsr1_sharpness: super::fsr1::DEFAULT_FSR1_SHARPNESS,
+    overscan_x: 0.0,
+    overscan_y: 0.0,
+    underscan_x: 0.0,
+    underscan_y: 0.0,
+    border_crop: [0.0, 0.0, 0.0, 0.0],
+    fallback_captured_at: None,
+    render_fft_spectrum: false,
+};
+
 impl ShaderParams {
     pub fn from_state(state: &AppState) -> Self {
         Self {
@@ -579,80 +641,44 @@ impl ShaderParams {
             bloom_amount: state.crt.bloom_amount,
             shape: state.crt.shape,
             hard_pix: state.crt.hard_pix,
-            background_color: if state.video.use_magenta_background {
-                [1.0, 0.0, 1.0]
-            } else {
-                [0.0, 0.0, 0.0]
-            },
+            background_color: background_color_from_state(state),
             horizontal_stretch: state.video.horizontal_stretch,
-            median_filter_enabled: state.video.median_filter_enabled,
-            median_mix: state.video.median_mix,
-            deinterlace_filter_enabled: state.video.deinterlace_filter_enabled,
-            deinterlace_mode: state.video.deinterlace_mode,
-            deinterlace_blend: state.video.deinterlace_blend,
-            deinterlace_motion_threshold: state.video.deinterlace_motion_threshold,
-            deinterlace_line_spacing: state.video.deinterlace_line_spacing,
-            deinterlace_spatial_mix: state.video.deinterlace_spatial_mix,
-            vibrance: state.video.vibrance,
-            brightness: state.video.brightness,
-            gamma: state.video.gamma,
-            scaler_filter: state.scaler_filter.load(Ordering::Relaxed),
-            fsr1_sharpness: state.video.fsr1_sharpness,
-            overscan_x: state.video.overscan_x,
-            overscan_y: state.video.overscan_y,
-            underscan_x: state.video.underscan_x,
-            underscan_y: state.video.underscan_y,
-            border_crop: [
-                state.video.border_crop_left,
-                state.video.border_crop_right,
-                state.video.border_crop_top,
-                state.video.border_crop_bottom,
-            ],
+            border_crop: border_crop_from_state(state),
             fallback_captured_at: state
                 .gamescope_hook
                 .as_ref()
                 .and_then(|h| h.current_dmabuf_frame.as_ref().map(|f| f.captured_at)),
             render_fft_spectrum: state.video.fft_mask_window_open,
+            ..DEFAULT_SHADER_PARAMS
         }
+        .with_video_filters_from_state(state)
+    }
+
+    fn with_video_filters_from_state(mut self, state: &AppState) -> Self {
+        self.median_filter_enabled = state.video.median_filter_enabled;
+        self.median_mix = state.video.median_mix;
+        self.deinterlace_filter_enabled = state.video.deinterlace_filter_enabled;
+        self.deinterlace_mode = state.video.deinterlace_mode;
+        self.deinterlace_blend = state.video.deinterlace_blend;
+        self.deinterlace_motion_threshold = state.video.deinterlace_motion_threshold;
+        self.deinterlace_line_spacing = state.video.deinterlace_line_spacing;
+        self.deinterlace_spatial_mix = state.video.deinterlace_spatial_mix;
+        self.vibrance = state.video.vibrance;
+        self.brightness = state.video.brightness;
+        self.gamma = state.video.gamma;
+        self.scaler_filter = state.scaler_filter.load(Ordering::Relaxed);
+        self.fsr1_sharpness = state.video.fsr1_sharpness;
+        self.overscan_x = state.video.overscan_x;
+        self.overscan_y = state.video.overscan_y;
+        self.underscan_x = state.video.underscan_x;
+        self.underscan_y = state.video.underscan_y;
+        self
     }
 }
 
 impl Default for ShaderParams {
     fn default() -> Self {
-        Self {
-            hard_scan: -8.0,
-            warp_x: 0.031,
-            warp_y: 0.041,
-            shadow_mask: 3.0,
-            brightboost: 1.0,
-            hard_bloom_pix: -1.5,
-            hard_bloom_scan: -2.0,
-            bloom_amount: 0.15,
-            shape: 2.0,
-            hard_pix: -3.0,
-            background_color: [0.0, 0.0, 0.0],
-            horizontal_stretch: 1.0,
-            median_filter_enabled: false,
-            median_mix: 1.0,
-            deinterlace_filter_enabled: false,
-            deinterlace_mode: 0,
-            deinterlace_blend: 0.5,
-            deinterlace_motion_threshold: 0.08,
-            deinterlace_line_spacing: 1.0,
-            deinterlace_spatial_mix: 0.75,
-            vibrance: 1.0,
-            brightness: 1.0,
-            gamma: 1.0,
-            scaler_filter: crate::video::types::ScalerFilter::FastBilinear as u8,
-            fsr1_sharpness: super::fsr1::DEFAULT_FSR1_SHARPNESS,
-            overscan_x: 0.0,
-            overscan_y: 0.0,
-            underscan_x: 0.0,
-            underscan_y: 0.0,
-            border_crop: [0.0, 0.0, 0.0, 0.0],
-            fallback_captured_at: None,
-            render_fft_spectrum: false,
-        }
+        DEFAULT_SHADER_PARAMS
     }
 }
 

@@ -4,16 +4,59 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct UsbBusAddress {
+    bus: u8,
+    addr: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UsbVidPid {
+    vid: u16,
+    pid: u16,
+}
+
+impl UsbVidPid {
+    fn from_descriptor(desc: &rusb::DeviceDescriptor) -> Self {
+        Self {
+            vid: desc.vendor_id(),
+            pid: desc.product_id(),
+        }
+    }
+
+    fn parse(device_id: &str) -> Result<Self> {
+        let mut parts = device_id.split(':');
+        let (Some(vid_str), Some(pid_str), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(anyhow!("Invalid device ID format. Expected VID:PID"));
+        };
+        Ok(Self {
+            vid: u16::from_str_radix(vid_str, 16)?,
+            pid: u16::from_str_radix(pid_str, 16)?,
+        })
+    }
+
+    fn format_id(self) -> String {
+        format!("{:04x}:{:04x}", self.vid, self.pid)
+    }
+}
+
+struct SysfsUsbEntry {
+    id: String,
+    label: String,
+    bus_addr: Option<UsbBusAddress>,
+}
+
 #[derive(Default, Debug)]
 struct SysfsUsbNames {
-    by_bus_addr: HashMap<(u8, u8), String>,
+    by_bus_addr: HashMap<UsbBusAddress, String>,
     by_id: HashMap<String, String>,
 }
 
 impl SysfsUsbNames {
-    fn lookup(&self, bus: u8, addr: u8, id: &str) -> Option<String> {
+    fn lookup(&self, location: UsbBusAddress, id: &str) -> Option<String> {
         self.by_bus_addr
-            .get(&(bus, addr))
+            .get(&location)
             .or_else(|| self.by_id.get(id))
             .cloned()
     }
@@ -22,11 +65,7 @@ impl SysfsUsbNames {
 fn read_trimmed_sysfs_attr(dir: &Path, attr: &str) -> Option<String> {
     let raw = std::fs::read_to_string(dir.join(attr)).ok()?;
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn format_sysfs_usb_label(manufacturer: Option<&str>, product: Option<&str>) -> Option<String> {
@@ -46,6 +85,27 @@ fn format_sysfs_usb_label(manufacturer: Option<&str>, product: Option<&str>) -> 
     Some(prod.to_string())
 }
 
+fn read_sysfs_bus_addr(dir: &Path) -> Option<UsbBusAddress> {
+    let bus = read_trimmed_sysfs_attr(dir, "busnum")?.parse::<u8>().ok()?;
+    let addr = read_trimmed_sysfs_attr(dir, "devnum")?.parse::<u8>().ok()?;
+    Some(UsbBusAddress { bus, addr })
+}
+
+fn read_sysfs_usb_entry(dir: &Path) -> Option<SysfsUsbEntry> {
+    let vid = u16::from_str_radix(&read_trimmed_sysfs_attr(dir, "idVendor")?, 16).ok()?;
+    let pid = u16::from_str_radix(&read_trimmed_sysfs_attr(dir, "idProduct")?, 16).ok()?;
+    let mfg = read_trimmed_sysfs_attr(dir, "manufacturer");
+    let prod = read_trimmed_sysfs_attr(dir, "product");
+    let label = format_sysfs_usb_label(mfg.as_deref(), prod.as_deref())?;
+    let id = UsbVidPid { vid, pid }.format_id();
+    let bus_addr = read_sysfs_bus_addr(dir);
+    Some(SysfsUsbEntry {
+        id,
+        label,
+        bus_addr,
+    })
+}
+
 /// Reads cached USB device strings directly from Linux sysfs (`/sys/bus/usb/devices/*`)
 /// without spawning `lsusb` or opening USB device handles for live EP0 descriptor transfers.
 fn read_sysfs_usb_names_from(sysfs_root: &Path) -> SysfsUsbNames {
@@ -54,70 +114,98 @@ fn read_sysfs_usb_names_from(sysfs_root: &Path) -> SysfsUsbNames {
         return out;
     };
 
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        if file_name.to_string_lossy().contains(':') {
-            // Skip USB interface subdirectories (e.g. `1-2:1.0`).
-            continue;
-        }
-        let dir = entry.path();
-        let Some(vid_str) = read_trimmed_sysfs_attr(&dir, "idVendor") else {
-            continue;
-        };
-        let Some(pid_str) = read_trimmed_sysfs_attr(&dir, "idProduct") else {
-            continue;
-        };
-        let Ok(vid) = u16::from_str_radix(&vid_str, 16) else {
-            continue;
-        };
-        let Ok(pid) = u16::from_str_radix(&pid_str, 16) else {
-            continue;
-        };
+    let parsed = entries
+        .flatten()
+        // Skip USB interface subdirectories (e.g. `1-2:1.0`).
+        .filter(|entry| !entry.file_name().to_string_lossy().contains(':'))
+        .filter_map(|entry| read_sysfs_usb_entry(&entry.path()));
 
-        let mfg = read_trimmed_sysfs_attr(&dir, "manufacturer");
-        let prod = read_trimmed_sysfs_attr(&dir, "product");
-        let Some(label) = format_sysfs_usb_label(mfg.as_deref(), prod.as_deref()) else {
-            continue;
-        };
-
-        let id = format!("{vid:04x}:{pid:04x}");
-        out.by_id.entry(id).or_insert_with(|| label.clone());
-
-        if let (Some(bus_s), Some(dev_s)) = (
-            read_trimmed_sysfs_attr(&dir, "busnum"),
-            read_trimmed_sysfs_attr(&dir, "devnum"),
-        ) {
-            if let (Ok(bus), Ok(addr)) = (bus_s.parse::<u8>(), dev_s.parse::<u8>()) {
-                out.by_bus_addr.insert((bus, addr), label);
-            }
+    for item in parsed {
+        out.by_id
+            .entry(item.id)
+            .or_insert_with(|| item.label.clone());
+        if let Some(bus_addr) = item.bus_addr {
+            out.by_bus_addr.insert(bus_addr, item.label);
         }
     }
 
     out
 }
 
-fn parse_lsusb_output(out_str: &str) -> HashMap<String, String> {
-    let mut names = HashMap::new();
-    for line in out_str.lines() {
-        if let Some(id_pos) = line.find("ID ") {
-            let rest = &line[id_pos + 3..];
-            if rest.len() >= 9 && rest.as_bytes()[4] == b':' {
-                let id = &rest[0..9];
-                let name = &rest[9..].trim();
-                names.insert(id.to_string(), name.to_string());
-            }
-        }
+fn parse_lsusb_line(line: &str) -> Option<(String, String)> {
+    let rest = &line[line.find("ID ")? + 3..];
+    if rest.len() >= 9 && rest.as_bytes()[4] == b':' {
+        Some((rest[0..9].to_string(), rest[9..].trim().to_string()))
+    } else {
+        None
     }
-    names
+}
+
+fn parse_lsusb_output(out_str: &str) -> HashMap<String, String> {
+    out_str.lines().filter_map(parse_lsusb_line).collect()
 }
 
 fn get_lsusb_names() -> HashMap<String, String> {
-    if let Ok(output) = Command::new("lsusb").output() {
-        if let Ok(out_str) = String::from_utf8(output.stdout) {
-            return parse_lsusb_output(&out_str);
-        }
+    Command::new("lsusb")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|out_str| parse_lsusb_output(&out_str))
+        .unwrap_or_default()
+}
+
+fn read_device_product_name(
+    device: &rusb::Device<rusb::GlobalContext>,
+    desc: &rusb::DeviceDescriptor,
+) -> std::result::Result<Option<String>, rusb::Error> {
+    let handle = device.open()?;
+    let product = handle
+        .read_product_string_ascii(desc)
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    Ok(product)
+}
+
+fn lookup_lsusb_or_default(
+    fallback_lsusb: &mut Option<HashMap<String, String>>,
+    id: &str,
+    restricted: bool,
+) -> String {
+    fallback_lsusb
+        .get_or_insert_with(get_lsusb_names)
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| {
+            if restricted {
+                "Restricted System Device".to_string()
+            } else {
+                "Generic Device".to_string()
+            }
+        })
+}
+
+fn resolve_usb_device_name(
+    device: &rusb::Device<rusb::GlobalContext>,
+    desc: &rusb::DeviceDescriptor,
+    sysfs_names: &SysfsUsbNames,
+    fallback_lsusb: &mut Option<HashMap<String, String>>,
+) -> String {
+    let id = UsbVidPid::from_descriptor(desc).format_id();
+    let location = UsbBusAddress {
+        bus: device.bus_number(),
+        addr: device.address(),
+    };
+    // 1. Prefer kernel-cached sysfs descriptor strings (zero USB EP0 traffic, zero subprocesses).
+    if let Some(sysfs_name) = sysfs_names.lookup(location, &id) {
+        return sysfs_name;
     }
-    HashMap::new()
+    // 2. Fallback to libusb string descriptor read, then lazy `lsusb` lookup.
+    match read_device_product_name(device, desc) {
+        Ok(Some(name)) => name,
+        Ok(None) => lookup_lsusb_or_default(fallback_lsusb, &id, false),
+        Err(_) => lookup_lsusb_or_default(fallback_lsusb, &id, true),
+    }
 }
 
 pub fn find_usb_devices() -> Result<Vec<(String, String)>> {
@@ -127,96 +215,78 @@ pub fn find_usb_devices() -> Result<Vec<(String, String)>> {
     let mut fallback_lsusb: Option<HashMap<String, String>> = None;
 
     for device in devices.iter() {
-        if let Ok(desc) = device.device_descriptor() {
-            let vid = desc.vendor_id();
-            let pid = desc.product_id();
-            let id = format!("{:04x}:{:04x}", vid, pid);
-
-            // Deduplicate IDs early in case of multi-device / hub entries.
-            if result.iter().any(|(existing_id, _)| existing_id == &id) {
-                continue;
-            }
-
-            // 1. Prefer kernel-cached sysfs descriptor strings (zero USB EP0 traffic, zero subprocesses).
-            let name = if let Some(sysfs_name) =
-                sysfs_names.lookup(device.bus_number(), device.address(), &id)
-            {
-                sysfs_name
-            } else {
-                // 2. Fallback to libusb string descriptor read, then lazy `lsusb` lookup.
-                match device.open() {
-                    Ok(timeout_handle) => match timeout_handle.read_product_string_ascii(&desc) {
-                        Ok(n) if !n.trim().is_empty() => n.trim().to_string(),
-                        _ => fallback_lsusb
-                            .get_or_insert_with(get_lsusb_names)
-                            .get(&id)
-                            .cloned()
-                            .unwrap_or_else(|| "Generic Device".to_string()),
-                    },
-                    Err(_) => fallback_lsusb
-                        .get_or_insert_with(get_lsusb_names)
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| "Restricted System Device".to_string()),
-                }
-            };
-
-            result.push((id, name));
+        let Ok(desc) = device.device_descriptor() else {
+            continue;
+        };
+        let id = UsbVidPid::from_descriptor(&desc).format_id();
+        // Deduplicate IDs early in case of multi-device / hub entries.
+        if result.iter().any(|(existing_id, _)| existing_id == &id) {
+            continue;
         }
+        let name = resolve_usb_device_name(&device, &desc, &sysfs_names, &mut fallback_lsusb);
+        result.push((id, name));
     }
     result.sort();
     Ok(result)
 }
 
-pub fn reset_usb_device(device_id: &str) -> Result<()> {
-    let parts: Vec<&str> = device_id.split(':').collect();
-    if parts.len() != 2 {
-        return Err(anyhow!("Invalid device ID format. Expected VID:PID"));
-    }
+fn find_matching_usb_device(
+    devices: &rusb::DeviceList<rusb::GlobalContext>,
+    target: UsbVidPid,
+) -> Option<rusb::Device<rusb::GlobalContext>> {
+    devices.iter().find(|device| {
+        device
+            .device_descriptor()
+            .is_ok_and(|desc| UsbVidPid::from_descriptor(&desc) == target)
+    })
+}
 
-    let vid: u16 = u16::from_str_radix(parts[0], 16)?;
-    let pid: u16 = u16::from_str_radix(parts[1], 16)?;
-
-    let devices = rusb::devices()?;
-    for device in devices.iter() {
-        if let Ok(desc) = device.device_descriptor() {
-            if desc.vendor_id() == vid && desc.product_id() == pid {
-                match device.open() {
-                    Ok(handle) => {
-                        if let Err(e) = handle.reset() {
-                            tracing::warn!("Native reset failed: {}. Falling back to pkexec.", e);
-                        } else {
-                            tracing::info!(
-                                "Successfully sent IOCTL port reset to USB bus {:04x}:{:04x}",
-                                vid,
-                                pid
-                            );
-                            return Ok(());
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Insufficient privileges to open bus natively: {}. Falling back to pkexec.", e);
-                    }
-                }
-
-                let status = std::process::Command::new("pkexec")
-                    .arg("usbreset")
-                    .arg(device_id)
-                    .status()
-                    .context(
-                        "Failed to execute 'pkexec usbreset'. Is pkexec and usbreset installed?",
-                    )?;
-
-                if status.success() {
-                    return Ok(());
-                } else {
-                    return Err(anyhow!("'pkexec usbreset' failed with status: {}", status));
-                }
-            }
+fn try_native_usb_reset(device: &rusb::Device<rusb::GlobalContext>, target: UsbVidPid) -> bool {
+    let handle = match device.open() {
+        Ok(handle) => handle,
+        Err(e) => {
+            tracing::warn!(
+                "Insufficient privileges to open bus natively: {}. Falling back to pkexec.",
+                e
+            );
+            return false;
         }
+    };
+    if let Err(e) = handle.reset() {
+        tracing::warn!("Native reset failed: {}. Falling back to pkexec.", e);
+        return false;
     }
+    tracing::info!(
+        "Successfully sent IOCTL port reset to USB bus {:04x}:{:04x}",
+        target.vid,
+        target.pid
+    );
+    true
+}
 
-    Err(anyhow!("Device not currently connected to the bus."))
+fn run_pkexec_usbreset(device_id: &str) -> Result<()> {
+    let status = Command::new("pkexec")
+        .arg("usbreset")
+        .arg(device_id)
+        .status()
+        .context("Failed to execute 'pkexec usbreset'. Is pkexec and usbreset installed?")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("'pkexec usbreset' failed with status: {}", status))
+    }
+}
+
+pub fn reset_usb_device(device_id: &str) -> Result<()> {
+    let target = UsbVidPid::parse(device_id)?;
+    let devices = rusb::devices()?;
+    let Some(device) = find_matching_usb_device(&devices, target) else {
+        return Err(anyhow!("Device not currently connected to the bus."));
+    };
+    if try_native_usb_reset(&device, target) {
+        return Ok(());
+    }
+    run_pkexec_usbreset(device_id)
 }
 
 #[cfg(test)]
@@ -308,17 +378,26 @@ Bus 001 Device 038: ID 1397:00d4 Valid Device\n";
 
         let sysfs = read_sysfs_usb_names_from(root);
         assert_eq!(
-            sysfs.lookup(4, 2, "345f:2131").as_deref(),
+            sysfs
+                .lookup(UsbBusAddress { bus: 4, addr: 2 }, "345f:2131")
+                .as_deref(),
             Some("MACROSILICON UGREEN 25773")
         );
         assert_eq!(
-            sysfs.lookup(1, 5, "054c:0ce6").as_deref(),
+            sysfs
+                .lookup(UsbBusAddress { bus: 1, addr: 5 }, "054c:0ce6")
+                .as_deref(),
             Some("Sony DualSense")
         );
         assert_eq!(
-            sysfs.lookup(1, 1, "1d6b:0002").as_deref(),
+            sysfs
+                .lookup(UsbBusAddress { bus: 1, addr: 1 }, "1d6b:0002")
+                .as_deref(),
             Some("xHCI Host Controller")
         );
-        assert_eq!(sysfs.lookup(9, 9, "dead:beef"), None);
+        assert_eq!(
+            sysfs.lookup(UsbBusAddress { bus: 9, addr: 9 }, "dead:beef"),
+            None
+        );
     }
 }

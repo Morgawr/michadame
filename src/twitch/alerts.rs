@@ -123,53 +123,61 @@ impl AlertsState {
 
     /// Synthesizes and enqueues a test alert for local preview.
     pub fn trigger_test(&mut self, kind: AlertTestKind) {
-        let seq = next_alert_seq();
-        let event = match kind {
-            AlertTestKind::Follow => AlertEvent {
-                id: format!("test-follow-{seq}"),
-                kind: AlertKind::Follow {
-                    user: "NeonRacer".to_string(),
-                },
+        self.enqueue(build_test_alert(kind, next_alert_seq()));
+    }
+}
+
+fn build_test_alert(kind: AlertTestKind, seq: u64) -> AlertEvent {
+    let (prefix, alert_kind) = match kind {
+        AlertTestKind::Follow => (
+            "follow",
+            AlertKind::Follow {
+                user: "NeonRacer".to_string(),
             },
-            AlertTestKind::Sub => AlertEvent {
-                id: format!("test-sub-{seq}"),
-                kind: AlertKind::Subscription {
-                    user: "CyberSamurai".to_string(),
-                    tier: "Tier 1".to_string(),
-                    months: 3,
-                    is_gift: false,
-                    gifter: None,
-                    message: Some("Loving the retro stream vibes!".to_string()),
-                },
+        ),
+        AlertTestKind::Sub => ("sub", sample_sub_alert()),
+        AlertTestKind::GiftSub => ("giftsub", sample_gift_sub_alert()),
+        AlertTestKind::Bits => (
+            "bits",
+            AlertKind::Bits {
+                user: "ArcadeHero".to_string(),
+                amount: 500,
+                message: Some("GG WP on that high score!".to_string()),
             },
-            AlertTestKind::GiftSub => AlertEvent {
-                id: format!("test-giftsub-{seq}"),
-                kind: AlertKind::Subscription {
-                    user: "PixelKnight".to_string(),
-                    tier: "Tier 1".to_string(),
-                    months: 1,
-                    is_gift: true,
-                    gifter: Some("RetroLord".to_string()),
-                    message: None,
-                },
+        ),
+        AlertTestKind::Raid => (
+            "raid",
+            AlertKind::Raid {
+                user: "VaporStreamer".to_string(),
+                viewers: 42,
             },
-            AlertTestKind::Bits => AlertEvent {
-                id: format!("test-bits-{seq}"),
-                kind: AlertKind::Bits {
-                    user: "ArcadeHero".to_string(),
-                    amount: 500,
-                    message: Some("GG WP on that high score!".to_string()),
-                },
-            },
-            AlertTestKind::Raid => AlertEvent {
-                id: format!("test-raid-{seq}"),
-                kind: AlertKind::Raid {
-                    user: "VaporStreamer".to_string(),
-                    viewers: 42,
-                },
-            },
-        };
-        self.enqueue(event);
+        ),
+    };
+    AlertEvent {
+        id: format!("test-{prefix}-{seq}"),
+        kind: alert_kind,
+    }
+}
+
+fn sample_sub_alert() -> AlertKind {
+    AlertKind::Subscription {
+        user: "CyberSamurai".to_string(),
+        tier: "Tier 1".to_string(),
+        months: 3,
+        is_gift: false,
+        gifter: None,
+        message: Some("Loving the retro stream vibes!".to_string()),
+    }
+}
+
+fn sample_gift_sub_alert() -> AlertKind {
+    AlertKind::Subscription {
+        user: "PixelKnight".to_string(),
+        tier: "Tier 1".to_string(),
+        months: 1,
+        is_gift: true,
+        gifter: Some("RetroLord".to_string()),
+        message: None,
     }
 }
 

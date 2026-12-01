@@ -6,22 +6,301 @@ use crate::{
 use eframe::egui;
 use std::sync::atomic::Ordering;
 
+fn consume_debug_toggle_key(ctx: &egui::Context) -> bool {
+    !ctx.wants_keyboard_input()
+        && ctx.input(|i| i.focused)
+        && ctx.input_mut(|i| {
+            let pressed = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::D,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none()
+                )
+            });
+            pressed && i.consume_key(egui::Modifiers::NONE, egui::Key::D)
+        })
+}
+
+fn format_gamescope_live_info(state: &AppState) -> Option<String> {
+    let hook = state.gamescope_hook.as_ref().filter(|h| h.is_active)?;
+    if let Some(frame) = &hook.current_dmabuf_frame {
+        return Some(format!(
+            "Gamescope DMA-BUF: {} × {} · FourCC: {:#x} · modifier: {:#x}",
+            frame.width, frame.height, frame.drm_fourcc, frame.modifier
+        ));
+    }
+    if let Some(frame) = &state.latest_frame {
+        return Some(format!(
+            "Gamescope fallback: {} × {} · {:?} · {:.3} FPS nominal",
+            frame.width,
+            frame.height,
+            frame.format,
+            frame.rate.num as f64 / frame.rate.den as f64
+        ));
+    }
+    Some("Gamescope: waiting for frames...".to_string())
+}
+
+fn draw_live_video_status(state: &AppState, ui: &mut egui::Ui) {
+    if !state.ui.video_window_open {
+        ui.label("Stream stopped");
+        return;
+    }
+    if let Some(info) = format_gamescope_live_info(state) {
+        ui.label(info);
+    } else if let Some(frame) = &state.latest_frame {
+        ui.label(format!(
+            "Decoded: {} × {} · {:?} · {:.3} FPS nominal",
+            frame.width,
+            frame.height,
+            frame.format,
+            frame.rate.num as f64 / frame.rate.den as f64
+        ));
+        ui.label(format!(
+            "Decoded frame: {:.2} MiB · input queue: {} frames",
+            frame.data.len() as f64 / 1_048_576.0,
+            state.frame_receiver.as_ref().map_or(0, |rx| rx.len())
+        ));
+    } else {
+        ui.label("Waiting for video");
+    }
+}
+
+fn draw_scaler_and_framegen_status(
+    state: &AppState,
+    active_scaler: ScalerFilter,
+    ui: &mut egui::Ui,
+) {
+    if active_scaler == ScalerFilter::Fsr1 {
+        let fsr1_info = state
+            .crt_renderer
+            .as_ref()
+            .and_then(|r| r.try_lock().ok().and_then(|g| g.last_fsr1_run()));
+        ui.label(format_fsr1_debug_status(fsr1_info));
+    }
+    if state.steam_deck.is_none()
+        && state.ps5.is_active
+        && state.ps5.active_session_fps == Some(crate::ps5::Ps5Fps::Fps30)
+        && state.ps5.config.framegen_enabled
+    {
+        let beam_blocked =
+            CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed)) == CrtFilter::Beam;
+        let (fg_info, fg_err) = state
+            .crt_renderer
+            .as_ref()
+            .and_then(|r| {
+                r.try_lock()
+                    .ok()
+                    .map(|g| (g.last_framegen_run(), g.last_framegen_error()))
+            })
+            .unwrap_or((None, None));
+        ui.label(format_framegen_debug_status(
+            fg_info,
+            fg_err.as_deref(),
+            beam_blocked,
+        ));
+    }
+}
+
+fn ps5_audio_target_suffix(state: &AppState) -> String {
+    let target_ms = state
+        .ps5
+        .audio_telemetry
+        .effective_target_ms
+        .load(Ordering::Relaxed);
+    if target_ms > 0 {
+        format!(" (target: {target_ms} ms)")
+    } else {
+        String::new()
+    }
+}
+
+fn draw_ps5_audio_status(state: &AppState, ui: &mut egui::Ui) {
+    let rate = state
+        .ps5
+        .audio_telemetry
+        .sample_rate
+        .load(Ordering::Relaxed);
+    if rate == 0 {
+        ui.label("PS5 Audio: waiting for stream…");
+        return;
+    }
+    let channels = state.ps5.audio_telemetry.channels.load(Ordering::Relaxed);
+    let stats = &state.ps5.audio_telemetry.statistics;
+    let ms = 1000.0 / rate as f64;
+    ui.label(format!(
+        "PS5 Audio: {} Hz · {} channels · queued: {:.1} ms{}",
+        rate,
+        channels,
+        stats.queued_frames.load(Ordering::Relaxed) as f64 * ms,
+        ps5_audio_target_suffix(state)
+    ));
+    ui.label(format!(
+        "Estimated audio latency: {} ms",
+        state.hardware.audio_latency_ms.load(Ordering::Relaxed)
+    ));
+    ui.label(format!(
+        "Playback underrun silence: {:.1} ms · drift drops: {} audio frames",
+        stats.silence_frames.load(Ordering::Relaxed) as f64 * ms,
+        stats.drift_dropped_frames.load(Ordering::Relaxed)
+    ));
+}
+
+fn draw_live_audio_status(state: &AppState, ui: &mut egui::Ui) {
+    if let Some(audio) = &state.hardware.active_audio_stream {
+        let stats = &audio.statistics;
+        let ms = 1000.0 / audio.sample_rate.max(1) as f64;
+        ui.label(format!(
+            "Audio: {} Hz · {} channels · queued: {:.1} ms",
+            audio.sample_rate,
+            audio.channels,
+            stats.queued_frames.load(Ordering::Relaxed) as f64 * ms
+        ));
+        ui.label(format!(
+            "Estimated audio latency: {} ms",
+            state.hardware.audio_latency_ms.load(Ordering::Relaxed)
+        ));
+        ui.label(format!(
+            "Playback underrun silence: {:.1} ms · drift drops: {} audio frames",
+            stats.silence_frames.load(Ordering::Relaxed) as f64 * ms,
+            stats.drift_dropped_frames.load(Ordering::Relaxed)
+        ));
+    } else if state.ps5.is_active {
+        draw_ps5_audio_status(state, ui);
+    } else {
+        ui.label("Audio inactive");
+    }
+}
+
+fn draw_live_playback_section(
+    state: &AppState,
+    ctx: &egui::Context,
+    active_scaler: ScalerFilter,
+    ui: &mut egui::Ui,
+) {
+    ui.strong("Live playback");
+    ui.label(format!(
+        "UI: {:.1} FPS · received video: {:.1} FPS",
+        state.gui_fps, state.video_fps
+    ));
+    ui.label(format!(
+        "Video queue drops: {}",
+        state.hardware.video_queue_drops.load(Ordering::Relaxed)
+    ));
+    draw_live_video_status(state, ui);
+    let size = ctx.screen_rect().size() * ctx.pixels_per_point();
+    ui.label(format!("Video window: {:.0} × {:.0} px", size.x, size.y));
+    draw_scaler_and_framegen_status(state, active_scaler, ui);
+    draw_live_audio_status(state, ui);
+}
+
+fn draw_configured_source_line(state: &AppState, ui: &mut egui::Ui) {
+    if let Some(hook) = state.gamescope_hook.as_ref().filter(|h| h.is_active) {
+        let res = hook.resolution();
+        let mode = if hook.dma_handle.is_some() {
+            "zero-copy DMA-BUF PipeWire"
+        } else {
+            "GStreamer pipewiresrc fallback"
+        };
+        ui.label(format!(
+            "Gamescope Hook · {} × {} @ 60 FPS ({})",
+            res.0, res.1, mode
+        ));
+        return;
+    }
+    let hw = &state.hardware;
+    let format = hw
+        .supported_formats
+        .get(hw.selected_format_index)
+        .map_or("—", |f| f.fourcc.as_str());
+    ui.label(format!(
+        "{} · {} · {} × {} @ {} FPS",
+        hw.selected_video_device,
+        format,
+        hw.selected_resolution.0,
+        hw.selected_resolution.1,
+        hw.selected_framerate
+    ));
+}
+
+fn draw_configured_filters_section(
+    state: &AppState,
+    active_scaler: ScalerFilter,
+    ui: &mut egui::Ui,
+) {
+    let hw = &state.hardware;
+    ui.separator();
+    ui.strong("Configured stream / filters");
+    draw_configured_source_line(state, ui);
+    ui.label(format!(
+        "Audio: {} · {} Hz · {} · buffer {} frames",
+        hw.selected_audio_source_name.as_deref().unwrap_or("—"),
+        hw.audio_sample_rate,
+        hw.audio_sample_format,
+        hw.audio_buffer_size
+    ));
+    let scaler_label = if active_scaler == ScalerFilter::Fsr1 {
+        format!(
+            "{} (sharpness {:.0}%)",
+            active_scaler,
+            state.video.fsr1_sharpness * 100.0
+        )
+    } else {
+        active_scaler.to_string()
+    };
+    ui.label(format!(
+        "Profile: {} · CRT: {} · scaler: {}",
+        state.active_profile,
+        CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed)),
+        scaler_label
+    ));
+    draw_video_geometry_and_fx_lines(state, ui);
+}
+
+fn draw_video_geometry_and_fx_lines(state: &AppState, ui: &mut egui::Ui) {
+    ui.label(format!(
+        "Color range: {} · stretch: {:.3} · overscan X/Y: {:.3} / {:.3} · underscan X/Y: {:.3} / {:.3}",
+        ColorRange::from_u8(state.color_range.load(Ordering::Relaxed)),
+        state.video.horizontal_stretch,
+        state.video.overscan_x,
+        state.video.overscan_y,
+        state.video.underscan_x,
+        state.video.underscan_y,
+    ));
+    ui.label(format!(
+        "Border cut-off (T/B/L/R): {:.1}% / {:.1}% / {:.1}% / {:.1}%",
+        state.video.border_crop_top * 100.0,
+        state.video.border_crop_bottom * 100.0,
+        state.video.border_crop_left * 100.0,
+        state.video.border_crop_right * 100.0,
+    ));
+    ui.label(format!(
+        "Pixelate: {} · FFT: {} · median: {} ({:.2}) · deinterlace: {} (m:{}, b:{:.2}) · vibrance: {:.2} · brightness: {:.2} · gamma: {:.2}",
+        state.video.pixelate_filter_enabled,
+        state.video.fft_filter_enabled,
+        state.video.median_filter_enabled,
+        state.video.median_mix,
+        state.video.deinterlace_filter_enabled,
+        state.video.deinterlace_mode,
+        state.video.deinterlace_blend,
+        state.video.vibrance,
+        state.video.brightness,
+        state.video.gamma,
+    ));
+}
+
 /// Called only for the root video viewport, after its video paint callback.
 /// Floating UI leaves the rendering surface unchanged and out of replay readback.
 pub fn draw(state: &mut AppState, ctx: &egui::Context) {
     if ctx.viewport_id() != egui::ViewportId::ROOT {
         return;
     }
-    if !ctx.wants_keyboard_input()
-        && ctx.input(|i| i.focused)
-        && ctx.input_mut(|i| {
-            let pressed = i.events.iter().any(|event| matches!(event,
-                egui::Event::Key { key: egui::Key::D, pressed: true, repeat: false, modifiers, .. }
-                if modifiers.is_none()
-            ));
-            pressed && i.consume_key(egui::Modifiers::NONE, egui::Key::D)
-        })
-    {
+    if consume_debug_toggle_key(ctx) {
         state.ui.debug_open = !state.ui.debug_open;
     }
     if !state.ui.debug_open {
@@ -39,233 +318,9 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) {
         .max_height((ctx.screen_rect().height() - 64.0).max(100.0))
         .vscroll(true)
         .show(ctx, |ui| {
-            ui.strong("Live playback");
-            ui.label(format!(
-                "UI: {:.1} FPS · received video: {:.1} FPS",
-                state.gui_fps, state.video_fps
-            ));
-            ui.label(format!(
-                "Video queue drops: {}",
-                state.hardware.video_queue_drops.load(Ordering::Relaxed)
-            ));
-            if state.ui.video_window_open {
-                let gamescope_info = if let Some(hook) = &state.gamescope_hook {
-                    if hook.is_active {
-                        if let Some(frame) = &hook.current_dmabuf_frame {
-                            Some(format!(
-                                "Gamescope DMA-BUF: {} × {} · FourCC: {:#x} · modifier: {:#x}",
-                                frame.width, frame.height, frame.drm_fourcc, frame.modifier
-                            ))
-                        } else if let Some(frame) = &state.latest_frame {
-                            Some(format!(
-                                "Gamescope fallback: {} × {} · {:?} · {:.3} FPS nominal",
-                                frame.width,
-                                frame.height,
-                                frame.format,
-                                frame.rate.num as f64 / frame.rate.den as f64
-                            ))
-                        } else {
-                            Some("Gamescope: waiting for frames...".to_string())
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(info) = gamescope_info {
-                    ui.label(info);
-                } else if let Some(frame) = &state.latest_frame {
-                    ui.label(format!(
-                        "Decoded: {} × {} · {:?} · {:.3} FPS nominal",
-                        frame.width,
-                        frame.height,
-                        frame.format,
-                        frame.rate.num as f64 / frame.rate.den as f64
-                    ));
-                    ui.label(format!(
-                        "Decoded frame: {:.2} MiB · input queue: {} frames",
-                        frame.data.len() as f64 / 1_048_576.0,
-                        state.frame_receiver.as_ref().map_or(0, |rx| rx.len())
-                    ));
-                } else {
-                    ui.label("Waiting for video");
-                }
-            } else {
-                ui.label("Stream stopped");
-            }
-            let size = ctx.screen_rect().size() * ctx.pixels_per_point();
-            ui.label(format!("Video window: {:.0} × {:.0} px", size.x, size.y));
             let active_scaler = ScalerFilter::from_u8(state.scaler_filter.load(Ordering::Relaxed));
-            if active_scaler == ScalerFilter::Fsr1 {
-                let fsr1_info = state
-                    .crt_renderer
-                    .as_ref()
-                    .and_then(|r| r.try_lock().ok().and_then(|g| g.last_fsr1_run()));
-                ui.label(format_fsr1_debug_status(fsr1_info));
-            }
-            if state.steam_deck.is_none()
-                && state.ps5.is_active
-                && state.ps5.active_session_fps == Some(crate::ps5::Ps5Fps::Fps30)
-                && state.ps5.config.framegen_enabled
-            {
-                let beam_blocked = CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed))
-                    == CrtFilter::Beam;
-                let (fg_info, fg_err) = state
-                    .crt_renderer
-                    .as_ref()
-                    .and_then(|r| {
-                        r.try_lock()
-                            .ok()
-                            .map(|g| (g.last_framegen_run(), g.last_framegen_error()))
-                    })
-                    .unwrap_or((None, None));
-                ui.label(format_framegen_debug_status(
-                    fg_info,
-                    fg_err.as_deref(),
-                    beam_blocked,
-                ));
-            }
-            if let Some(audio) = &state.hardware.active_audio_stream {
-                let stats = &audio.statistics;
-                let ms = 1000.0 / audio.sample_rate.max(1) as f64;
-                ui.label(format!(
-                    "Audio: {} Hz · {} channels · queued: {:.1} ms",
-                    audio.sample_rate,
-                    audio.channels,
-                    stats.queued_frames.load(Ordering::Relaxed) as f64 * ms
-                ));
-                ui.label(format!(
-                    "Estimated audio latency: {} ms",
-                    state.hardware.audio_latency_ms.load(Ordering::Relaxed)
-                ));
-                ui.label(format!(
-                    "Playback underrun silence: {:.1} ms · drift drops: {} audio frames",
-                    stats.silence_frames.load(Ordering::Relaxed) as f64 * ms,
-                    stats.drift_dropped_frames.load(Ordering::Relaxed)
-                ));
-            } else if state.ps5.is_active {
-                let rate = state.ps5.audio_telemetry.sample_rate.load(Ordering::Relaxed);
-                let channels = state.ps5.audio_telemetry.channels.load(Ordering::Relaxed);
-                let stats = &state.ps5.audio_telemetry.statistics;
-                if rate > 0 {
-                    let ms = 1000.0 / rate as f64;
-                    let target_ms = state
-                        .ps5
-                        .audio_telemetry
-                        .effective_target_ms
-                        .load(Ordering::Relaxed);
-                    let target_suffix = if target_ms > 0 {
-                        format!(" (target: {target_ms} ms)")
-                    } else {
-                        String::new()
-                    };
-                    ui.label(format!(
-                        "PS5 Audio: {} Hz · {} channels · queued: {:.1} ms{}",
-                        rate,
-                        channels,
-                        stats.queued_frames.load(Ordering::Relaxed) as f64 * ms,
-                        target_suffix
-                    ));
-                    ui.label(format!(
-                        "Estimated audio latency: {} ms",
-                        state.hardware.audio_latency_ms.load(Ordering::Relaxed)
-                    ));
-                    ui.label(format!(
-                        "Playback underrun silence: {:.1} ms · drift drops: {} audio frames",
-                        stats.silence_frames.load(Ordering::Relaxed) as f64 * ms,
-                        stats.drift_dropped_frames.load(Ordering::Relaxed)
-                    ));
-                } else {
-                    ui.label("PS5 Audio: waiting for stream…");
-                }
-            } else {
-                ui.label("Audio inactive");
-            }
-
-            ui.separator();
-            ui.strong("Configured stream / filters");
-            let hw = &state.hardware;
-            let is_gamescope = state.gamescope_hook.as_ref().map_or(false, |h| h.is_active);
-            if is_gamescope {
-                let hook = state.gamescope_hook.as_ref().unwrap();
-                let res = hook.resolution();
-                let mode = if hook.dma_handle.is_some() {
-                    "zero-copy DMA-BUF PipeWire"
-                } else {
-                    "GStreamer pipewiresrc fallback"
-                };
-                ui.label(format!(
-                    "Gamescope Hook · {} × {} @ 60 FPS ({})",
-                    res.0, res.1, mode
-                ));
-            } else {
-                let format = hw
-                    .supported_formats
-                    .get(hw.selected_format_index)
-                    .map_or("—", |f| f.fourcc.as_str());
-                ui.label(format!(
-                    "{} · {} · {} × {} @ {} FPS",
-                    hw.selected_video_device,
-                    format,
-                    hw.selected_resolution.0,
-                    hw.selected_resolution.1,
-                    hw.selected_framerate
-                ));
-            }
-            ui.label(format!(
-                "Audio: {} · {} Hz · {} · buffer {} frames",
-                hw.selected_audio_source_name.as_deref().unwrap_or("—"),
-                hw.audio_sample_rate,
-                hw.audio_sample_format,
-                hw.audio_buffer_size
-            ));
-            let scaler_label = if active_scaler == ScalerFilter::Fsr1 {
-                format!(
-                    "{} (sharpness {:.0}%)",
-                    active_scaler,
-                    state.video.fsr1_sharpness * 100.0
-                )
-            } else {
-                active_scaler.to_string()
-            };
-            ui.label(format!(
-                "Profile: {} · CRT: {} · scaler: {}",
-                state.active_profile,
-                CrtFilter::from_u8(state.crt_filter.load(Ordering::Relaxed)),
-                scaler_label
-            ));
-            ui.label(format!(
-                "Color range: {} · stretch: {:.3} · overscan X/Y: {:.3} / {:.3} · underscan X/Y: {:.3} / {:.3}",
-                ColorRange::from_u8(state.color_range.load(Ordering::Relaxed)),
-                state.video.horizontal_stretch,
-                state.video.overscan_x,
-                state.video.overscan_y,
-                state.video.underscan_x,
-                state.video.underscan_y,
-            ));
-            ui.label(format!(
-                "Border cut-off (T/B/L/R): {:.1}% / {:.1}% / {:.1}% / {:.1}%",
-                state.video.border_crop_top * 100.0,
-                state.video.border_crop_bottom * 100.0,
-                state.video.border_crop_left * 100.0,
-                state.video.border_crop_right * 100.0,
-            ));
-            ui.label(format!(
-                "Pixelate: {} · FFT: {} · median: {} ({:.2}) · deinterlace: {} (m:{}, b:{:.2}) · vibrance: {:.2} · brightness: {:.2} · gamma: {:.2}",
-                state.video.pixelate_filter_enabled,
-                state.video.fft_filter_enabled,
-                state.video.median_filter_enabled,
-                state.video.median_mix,
-                state.video.deinterlace_filter_enabled,
-                state.video.deinterlace_mode,
-                state.video.deinterlace_blend,
-                state.video.vibrance,
-                state.video.brightness,
-                state.video.gamma,
-            ));
-
+            draw_live_playback_section(state, ctx, active_scaler, ui);
+            draw_configured_filters_section(state, active_scaler, ui);
             ui.separator();
             ui.strong(if state.replay.runtime.is_some() {
                 "Replay · enabled"
@@ -379,9 +434,11 @@ mod tests {
         state.ui.debug_open = true;
         state.ui.video_window_open = true;
 
-        let mut hook = crate::gamescope::GamescopeHookState::default();
-        hook.is_active = true;
-        hook.initial_resolution = (3840, 2160);
+        let hook = crate::gamescope::GamescopeHookState {
+            is_active: true,
+            initial_resolution: (3840, 2160),
+            ..Default::default()
+        };
         state.gamescope_hook = Some(hook);
 
         let input = egui::RawInput {

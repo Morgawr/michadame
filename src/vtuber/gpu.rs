@@ -1,12 +1,30 @@
 use crate::config::{VtuberBackgroundKind, VtuberConfig, VtuberDisplayStyle};
 use crate::vtuber::rig::EvaluatedAvatarPose;
 use crate::vtuber::vrm::loader::{DecodedRgbaTexture, LoadedVrmAsset};
-use crate::vtuber::vrm::{compile_gl_program, upload_decoded_texture, GpuVrmAvatar};
+pub use crate::vtuber::vrm::PixelDims;
+use crate::vtuber::vrm::{
+    compile_gl_program, upload_decoded_texture, AvatarDrawFrame, GlShaderSources, GpuVrmAvatar,
+};
 use eframe::glow::{self, HasContext};
 use std::num::NonZeroU32;
 
 const VS_QUAD_SRC: &str = include_str!("vrm/shaders/vs_vtuber_quad.glsl");
 const FS_QUAD_SRC: &str = include_str!("vrm/shaders/fs_vtuber_quad.glsl");
+
+#[derive(Clone, Copy, Debug)]
+pub struct VtuberRenderFrame {
+    pub target_size: PixelDims,
+    pub dt: f32,
+    pub uv_crop_top_down: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct QuadDrawSpec {
+    rect_ndc: [f32; 4],
+    uv_rect: [f32; 4],
+    tex: Option<glow::Texture>,
+    mode: i32,
+}
 
 struct QuadBlitter {
     program: glow::Program,
@@ -20,7 +38,13 @@ struct QuadBlitter {
 
 impl QuadBlitter {
     unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        let program = compile_gl_program(gl, VS_QUAD_SRC, FS_QUAD_SRC)?;
+        let program = compile_gl_program(
+            gl,
+            GlShaderSources {
+                vertex: VS_QUAD_SRC,
+                fragment: FS_QUAD_SRC,
+            },
+        )?;
         let vao = gl
             .create_vertex_array()
             .map_err(|e| format!("Failed to create quad VAO: {e}"))?;
@@ -52,23 +76,16 @@ impl QuadBlitter {
         })
     }
 
-    unsafe fn draw(
-        &self,
-        gl: &glow::Context,
-        rect_ndc: [f32; 4],
-        uv_rect: [f32; 4],
-        tex: Option<glow::Texture>,
-        mode: i32,
-    ) {
+    unsafe fn draw(&self, gl: &glow::Context, spec: &QuadDrawSpec) {
         gl.use_program(Some(self.program));
         gl.bind_vertex_array(Some(self.vao));
-        gl.uniform_4_f32_slice(self.u_rect_ndc.as_ref(), &rect_ndc);
-        gl.uniform_4_f32_slice(self.u_uv_rect.as_ref(), &uv_rect);
+        gl.uniform_4_f32_slice(self.u_rect_ndc.as_ref(), &spec.rect_ndc);
+        gl.uniform_4_f32_slice(self.u_uv_rect.as_ref(), &spec.uv_rect);
         gl.uniform_1_i32(self.u_tex.as_ref(), 0);
-        gl.uniform_1_i32(self.u_mode.as_ref(), mode);
+        gl.uniform_1_i32(self.u_mode.as_ref(), spec.mode);
 
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, tex);
+        gl.bind_texture(glow::TEXTURE_2D, spec.tex);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.bind_vertex_array(None);
     }
@@ -80,186 +97,52 @@ impl QuadBlitter {
     }
 }
 
+struct MsaaAttachments {
+    fbo: glow::Framebuffer,
+    color_rbo: glow::Renderbuffer,
+    depth_rbo: glow::Renderbuffer,
+}
+
 struct OffscreenTargets {
-    width: u32,
-    height: u32,
-    msaa_fbo: Option<glow::Framebuffer>,
-    msaa_color_rbo: Option<glow::Renderbuffer>,
-    msaa_depth_rbo: Option<glow::Renderbuffer>,
+    dims: PixelDims,
+    msaa: Option<MsaaAttachments>,
     resolve_fbo: glow::Framebuffer,
     resolved_tex: glow::Texture,
     single_depth_rbo: Option<glow::Renderbuffer>,
 }
 
 impl OffscreenTargets {
-    unsafe fn create(gl: &glow::Context, width: u32, height: u32) -> Result<Self, String> {
-        let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).max(0);
-        let samples = if max_samples >= 4 {
-            4
-        } else if max_samples >= 2 {
-            2
+    unsafe fn create(gl: &glow::Context, dims: PixelDims) -> Result<Self, String> {
+        let samples = select_msaa_samples(gl);
+        let (resolve_fbo, resolved_tex) = create_resolve_target(gl, dims)?;
+        let msaa = if samples > 0 {
+            try_create_msaa_target(gl, dims, samples).inspect_err(|_| {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_framebuffer(resolve_fbo);
+                gl.delete_texture(resolved_tex);
+            })?
         } else {
-            0
+            None
         };
 
-        let resolved_tex = gl
-            .create_texture()
-            .map_err(|e| format!("Failed to create VTuber resolve texture: {e}"))?;
-        gl.bind_texture(glow::TEXTURE_2D, Some(resolved_tex));
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::RGBA8 as i32,
-            width as i32,
-            height as i32,
-            0,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            None,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            glow::LINEAR as i32,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MAG_FILTER,
-            glow::LINEAR as i32,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_WRAP_S,
-            glow::CLAMP_TO_EDGE as i32,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_WRAP_T,
-            glow::CLAMP_TO_EDGE as i32,
-        );
-        gl.bind_texture(glow::TEXTURE_2D, None);
-
-        let resolve_fbo = gl
-            .create_framebuffer()
-            .map_err(|e| format!("Failed to create VTuber resolve FBO: {e}"))?;
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolve_fbo));
-        gl.framebuffer_texture_2d(
-            glow::FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::TEXTURE_2D,
-            Some(resolved_tex),
-            0,
-        );
-
-        let mut msaa_fbo = None;
-        let mut msaa_color_rbo = None;
-        let mut msaa_depth_rbo = None;
-        let mut single_depth_rbo = None;
-
-        if samples > 0 {
-            let status_resolve = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            if status_resolve != glow::FRAMEBUFFER_COMPLETE {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                gl.delete_framebuffer(resolve_fbo);
-                gl.delete_texture(resolved_tex);
-                return Err(format!(
-                    "VTuber resolve FBO incomplete (status 0x{status_resolve:x})"
-                ));
+        let single_depth_rbo = if msaa.is_none() {
+            match attach_single_sample_depth(gl, resolve_fbo, dims) {
+                Ok(rbo) => Some(rbo),
+                Err(e) => {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    gl.delete_framebuffer(resolve_fbo);
+                    gl.delete_texture(resolved_tex);
+                    return Err(e);
+                }
             }
-
-            let m_fbo = gl
-                .create_framebuffer()
-                .map_err(|e| format!("Failed to create VTuber MSAA FBO: {e}"))?;
-            let c_rbo = gl
-                .create_renderbuffer()
-                .map_err(|e| format!("Failed to create MSAA color RBO: {e}"))?;
-            let d_rbo = gl
-                .create_renderbuffer()
-                .map_err(|e| format!("Failed to create MSAA depth RBO: {e}"))?;
-
-            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(c_rbo));
-            gl.renderbuffer_storage_multisample(
-                glow::RENDERBUFFER,
-                samples,
-                glow::RGBA8,
-                width as i32,
-                height as i32,
-            );
-            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(d_rbo));
-            gl.renderbuffer_storage_multisample(
-                glow::RENDERBUFFER,
-                samples,
-                glow::DEPTH24_STENCIL8,
-                width as i32,
-                height as i32,
-            );
-            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(m_fbo));
-            gl.framebuffer_renderbuffer(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::RENDERBUFFER,
-                Some(c_rbo),
-            );
-            gl.framebuffer_renderbuffer(
-                glow::FRAMEBUFFER,
-                glow::DEPTH_STENCIL_ATTACHMENT,
-                glow::RENDERBUFFER,
-                Some(d_rbo),
-            );
-
-            let status_msaa = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            if status_msaa == glow::FRAMEBUFFER_COMPLETE {
-                msaa_fbo = Some(m_fbo);
-                msaa_color_rbo = Some(c_rbo);
-                msaa_depth_rbo = Some(d_rbo);
-            } else {
-                // Graceful fallback to single-sample depth attachment on resolve_fbo
-                gl.delete_framebuffer(m_fbo);
-                gl.delete_renderbuffer(c_rbo);
-                gl.delete_renderbuffer(d_rbo);
-            }
-        }
-
-        if msaa_fbo.is_none() {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolve_fbo));
-            let d_rbo = gl
-                .create_renderbuffer()
-                .map_err(|e| format!("Failed to create single-sample depth RBO: {e}"))?;
-            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(d_rbo));
-            gl.renderbuffer_storage(
-                glow::RENDERBUFFER,
-                glow::DEPTH24_STENCIL8,
-                width as i32,
-                height as i32,
-            );
-            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-            gl.framebuffer_renderbuffer(
-                glow::FRAMEBUFFER,
-                glow::DEPTH_STENCIL_ATTACHMENT,
-                glow::RENDERBUFFER,
-                Some(d_rbo),
-            );
-            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            if status != glow::FRAMEBUFFER_COMPLETE {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                gl.delete_renderbuffer(d_rbo);
-                gl.delete_framebuffer(resolve_fbo);
-                gl.delete_texture(resolved_tex);
-                return Err(format!("VTuber FBO incomplete (status 0x{status:x})"));
-            }
-            single_depth_rbo = Some(d_rbo);
-        }
+        } else {
+            None
+        };
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-
         Ok(Self {
-            width,
-            height,
-            msaa_fbo,
-            msaa_color_rbo,
-            msaa_depth_rbo,
+            dims,
+            msaa,
             resolve_fbo,
             resolved_tex,
             single_depth_rbo,
@@ -267,38 +150,35 @@ impl OffscreenTargets {
     }
 
     fn draw_fbo(&self) -> glow::Framebuffer {
-        self.msaa_fbo.unwrap_or(self.resolve_fbo)
+        self.msaa.as_ref().map_or(self.resolve_fbo, |m| m.fbo)
     }
 
     unsafe fn resolve_if_multisampled(&self, gl: &glow::Context) {
-        if let Some(m_fbo) = self.msaa_fbo {
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m_fbo));
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.resolve_fbo));
-            gl.disable(glow::SCISSOR_TEST);
-            gl.blit_framebuffer(
-                0,
-                0,
-                self.width as i32,
-                self.height as i32,
-                0,
-                0,
-                self.width as i32,
-                self.height as i32,
-                glow::COLOR_BUFFER_BIT,
-                glow::NEAREST,
-            );
-        }
+        let Some(msaa) = &self.msaa else {
+            return;
+        };
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(msaa.fbo));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.resolve_fbo));
+        gl.disable(glow::SCISSOR_TEST);
+        gl.blit_framebuffer(
+            0,
+            0,
+            self.dims.width as i32,
+            self.dims.height as i32,
+            0,
+            0,
+            self.dims.width as i32,
+            self.dims.height as i32,
+            glow::COLOR_BUFFER_BIT,
+            glow::NEAREST,
+        );
     }
 
     unsafe fn destroy(&self, gl: &glow::Context) {
-        if let Some(fbo) = self.msaa_fbo {
-            gl.delete_framebuffer(fbo);
-        }
-        if let Some(rbo) = self.msaa_color_rbo {
-            gl.delete_renderbuffer(rbo);
-        }
-        if let Some(rbo) = self.msaa_depth_rbo {
-            gl.delete_renderbuffer(rbo);
+        if let Some(msaa) = &self.msaa {
+            gl.delete_framebuffer(msaa.fbo);
+            gl.delete_renderbuffer(msaa.color_rbo);
+            gl.delete_renderbuffer(msaa.depth_rbo);
         }
         if let Some(rbo) = self.single_depth_rbo {
             gl.delete_renderbuffer(rbo);
@@ -306,6 +186,190 @@ impl OffscreenTargets {
         gl.delete_framebuffer(self.resolve_fbo);
         gl.delete_texture(self.resolved_tex);
     }
+}
+
+unsafe fn select_msaa_samples(gl: &glow::Context) -> i32 {
+    let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).max(0);
+    if max_samples >= 4 {
+        4
+    } else if max_samples >= 2 {
+        2
+    } else {
+        0
+    }
+}
+
+struct MsaaRboSpec {
+    dims: PixelDims,
+    samples: i32,
+    internal_format: u32,
+}
+
+unsafe fn create_resolve_texture(
+    gl: &glow::Context,
+    dims: PixelDims,
+) -> Result<glow::Texture, String> {
+    let tex = gl
+        .create_texture()
+        .map_err(|e| format!("Failed to create VTuber resolve texture: {e}"))?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA8 as i32,
+        dims.width as i32,
+        dims.height as i32,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        None,
+    );
+    for (param, val) in [
+        (glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32),
+        (glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32),
+        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
+        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
+    ] {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, param, val);
+    }
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    Ok(tex)
+}
+
+unsafe fn create_resolve_target(
+    gl: &glow::Context,
+    dims: PixelDims,
+) -> Result<(glow::Framebuffer, glow::Texture), String> {
+    let tex = create_resolve_texture(gl, dims)?;
+    let fbo = gl
+        .create_framebuffer()
+        .map_err(|e| format!("Failed to create VTuber resolve FBO: {e}"))?;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    gl.framebuffer_texture_2d(
+        glow::FRAMEBUFFER,
+        glow::COLOR_ATTACHMENT0,
+        glow::TEXTURE_2D,
+        Some(tex),
+        0,
+    );
+    Ok((fbo, tex))
+}
+
+unsafe fn try_create_msaa_target(
+    gl: &glow::Context,
+    dims: PixelDims,
+    samples: i32,
+) -> Result<Option<MsaaAttachments>, String> {
+    let status_resolve = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+    if status_resolve != glow::FRAMEBUFFER_COMPLETE {
+        return Err(format!(
+            "VTuber resolve FBO incomplete (status 0x{status_resolve:x})"
+        ));
+    }
+    let fbo = gl
+        .create_framebuffer()
+        .map_err(|e| format!("Failed to create VTuber MSAA FBO: {e}"))?;
+    let color_rbo = create_msaa_rbo(
+        gl,
+        &MsaaRboSpec {
+            dims,
+            samples,
+            internal_format: glow::RGBA8,
+        },
+    )?;
+    let depth_rbo = create_msaa_rbo(
+        gl,
+        &MsaaRboSpec {
+            dims,
+            samples,
+            internal_format: glow::DEPTH24_STENCIL8,
+        },
+    )?;
+    Ok(attach_and_validate_msaa(
+        gl,
+        MsaaAttachments {
+            fbo,
+            color_rbo,
+            depth_rbo,
+        },
+    ))
+}
+
+unsafe fn attach_and_validate_msaa(
+    gl: &glow::Context,
+    msaa: MsaaAttachments,
+) -> Option<MsaaAttachments> {
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(msaa.fbo));
+    gl.framebuffer_renderbuffer(
+        glow::FRAMEBUFFER,
+        glow::COLOR_ATTACHMENT0,
+        glow::RENDERBUFFER,
+        Some(msaa.color_rbo),
+    );
+    gl.framebuffer_renderbuffer(
+        glow::FRAMEBUFFER,
+        glow::DEPTH_STENCIL_ATTACHMENT,
+        glow::RENDERBUFFER,
+        Some(msaa.depth_rbo),
+    );
+    if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+        Some(msaa)
+    } else {
+        gl.delete_framebuffer(msaa.fbo);
+        gl.delete_renderbuffer(msaa.color_rbo);
+        gl.delete_renderbuffer(msaa.depth_rbo);
+        None
+    }
+}
+
+unsafe fn create_msaa_rbo(
+    gl: &glow::Context,
+    spec: &MsaaRboSpec,
+) -> Result<glow::Renderbuffer, String> {
+    let rbo = gl
+        .create_renderbuffer()
+        .map_err(|e| format!("Failed to create MSAA RBO: {e}"))?;
+    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rbo));
+    gl.renderbuffer_storage_multisample(
+        glow::RENDERBUFFER,
+        spec.samples,
+        spec.internal_format,
+        spec.dims.width as i32,
+        spec.dims.height as i32,
+    );
+    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+    Ok(rbo)
+}
+
+unsafe fn attach_single_sample_depth(
+    gl: &glow::Context,
+    resolve_fbo: glow::Framebuffer,
+    dims: PixelDims,
+) -> Result<glow::Renderbuffer, String> {
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolve_fbo));
+    let d_rbo = gl
+        .create_renderbuffer()
+        .map_err(|e| format!("Failed to create single-sample depth RBO: {e}"))?;
+    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(d_rbo));
+    gl.renderbuffer_storage(
+        glow::RENDERBUFFER,
+        glow::DEPTH24_STENCIL8,
+        dims.width as i32,
+        dims.height as i32,
+    );
+    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+    gl.framebuffer_renderbuffer(
+        glow::FRAMEBUFFER,
+        glow::DEPTH_STENCIL_ATTACHMENT,
+        glow::RENDERBUFFER,
+        Some(d_rbo),
+    );
+    let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+    if status != glow::FRAMEBUFFER_COMPLETE {
+        gl.delete_renderbuffer(d_rbo);
+        return Err(format!("VTuber FBO incomplete (status 0x{status:x})"));
+    }
+    Ok(d_rbo)
 }
 
 struct SavedGlState {
@@ -391,31 +455,24 @@ impl SavedGlState {
 
     unsafe fn restore_pipeline(&self, gl: &glow::Context) {
         self.restore_target_and_viewport(gl);
+        self.restore_depth_and_cull(gl);
+        self.restore_blend_and_bindings(gl);
+    }
 
-        if self.depth_test {
-            gl.enable(glow::DEPTH_TEST);
-        } else {
-            gl.disable(glow::DEPTH_TEST);
-        }
+    unsafe fn restore_depth_and_cull(&self, gl: &glow::Context) {
+        set_gl_cap(gl, glow::DEPTH_TEST, self.depth_test);
         gl.depth_mask(self.depth_writemask);
-
-        if self.cull_face {
-            gl.enable(glow::CULL_FACE);
-        } else {
-            gl.disable(glow::CULL_FACE);
-        }
+        set_gl_cap(gl, glow::CULL_FACE, self.cull_face);
         if self.cull_face_mode != 0 {
             gl.cull_face(self.cull_face_mode);
         }
         if self.front_face != 0 {
             gl.front_face(self.front_face);
         }
+    }
 
-        if self.blend {
-            gl.enable(glow::BLEND);
-        } else {
-            gl.disable(glow::BLEND);
-        }
+    unsafe fn restore_blend_and_bindings(&self, gl: &glow::Context) {
+        set_gl_cap(gl, glow::BLEND, self.blend);
         if self.blend_src_rgb != 0 && self.blend_dst_rgb != 0 {
             gl.blend_func_separate(
                 self.blend_src_rgb,
@@ -424,36 +481,44 @@ impl SavedGlState {
                 self.blend_dst_alpha,
             );
         }
-
-        gl.active_texture(glow::TEXTURE3);
-        gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
-        gl.active_texture(glow::TEXTURE2);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, None);
+        for (unit, target) in [
+            (glow::TEXTURE3, glow::TEXTURE_2D_ARRAY),
+            (glow::TEXTURE2, glow::TEXTURE_2D),
+            (glow::TEXTURE1, glow::TEXTURE_2D),
+            (glow::TEXTURE0, glow::TEXTURE_2D),
+        ] {
+            gl.active_texture(unit);
+            gl.bind_texture(target, None);
+        }
         if self.active_texture != 0 {
             gl.active_texture(self.active_texture);
         }
-
         gl.bind_vertex_array(self.vao);
         gl.use_program(self.program);
     }
 }
 
+unsafe fn set_gl_cap(gl: &glow::Context, cap: u32, enabled: bool) {
+    if enabled {
+        gl.enable(cap);
+    } else {
+        gl.disable(cap);
+    }
+}
+
 /// Quantizes requested offscreen pixel dimensions to 32px steps (`128..=1280`) so dragging
 /// resize handles never reallocates multisample renderbuffers on every single pixel.
-pub fn quantize_offscreen_dims(req_w: u32, req_h: u32) -> (u32, u32) {
-    let qw = ((req_w.max(1) + 31) & !31).clamp(128, 1280);
-    let qh = ((req_h.max(1) + 31) & !31).clamp(128, 1280);
-    (qw, qh)
+pub fn quantize_offscreen_dims(req: PixelDims) -> PixelDims {
+    PixelDims {
+        width: ((req.width.max(1) + 31) & !31).clamp(128, 1280),
+        height: ((req.height.max(1) + 31) & !31).clamp(128, 1280),
+    }
 }
 
 /// Computes aspect-ratio-preserving "cover" crop `(u0, v0, u1, v1)` in top-down image UVs.
-pub fn compute_cover_uv_bounds(img_w: u32, img_h: u32, dst_w: u32, dst_h: u32) -> [f32; 4] {
-    let img_aspect = img_w.max(1) as f32 / img_h.max(1) as f32;
-    let dst_aspect = dst_w.max(1) as f32 / dst_h.max(1) as f32;
+pub fn compute_cover_uv_bounds(image: PixelDims, target: PixelDims) -> [f32; 4] {
+    let img_aspect = image.width.max(1) as f32 / image.height.max(1) as f32;
+    let dst_aspect = target.width.max(1) as f32 / target.height.max(1) as f32;
     if (img_aspect - dst_aspect).abs() < 1e-4 {
         [0.0, 0.0, 1.0, 1.0]
     } else if img_aspect > dst_aspect {
@@ -474,7 +539,7 @@ pub struct VtuberGpuRenderer {
     quad: Option<QuadBlitter>,
     targets: Option<OffscreenTargets>,
     avatar: Option<GpuVrmAvatar>,
-    bg_texture: Option<(glow::Texture, u32, u32)>,
+    bg_texture: Option<(glow::Texture, PixelDims)>,
     pending_vrm_upload: Option<LoadedVrmAsset>,
     pending_clear_vrm: bool,
     pending_bg_upload: Option<DecodedRgbaTexture>,
@@ -517,6 +582,11 @@ impl VtuberGpuRenderer {
     }
 
     unsafe fn process_pending_uploads(&mut self, gl: &glow::Context) {
+        self.process_pending_vrm_upload(gl);
+        self.process_pending_bg_upload(gl);
+    }
+
+    unsafe fn process_pending_vrm_upload(&mut self, gl: &glow::Context) {
         if self.pending_clear_vrm {
             self.pending_clear_vrm = false;
             if let Some(mut old) = self.avatar.take() {
@@ -528,34 +598,34 @@ impl VtuberGpuRenderer {
                 old.destroy(gl);
             }
             match GpuVrmAvatar::upload(gl, asset) {
-                Ok(gpu_avatar) => {
-                    self.avatar = Some(gpu_avatar);
-                }
-                Err(e) => {
-                    self.last_gpu_error = Some(e);
-                }
+                Ok(gpu_avatar) => self.avatar = Some(gpu_avatar),
+                Err(e) => self.last_gpu_error = Some(e),
             }
         }
+    }
 
+    unsafe fn process_pending_bg_upload(&mut self, gl: &glow::Context) {
         if self.pending_clear_bg {
             self.pending_clear_bg = false;
-            if let Some((old_tex, _, _)) = self.bg_texture.take() {
+            if let Some((old_tex, _)) = self.bg_texture.take() {
                 gl.delete_texture(old_tex);
             }
         }
         if let Some(bg_cpu) = self.pending_bg_upload.take() {
-            if let Some((old_tex, _, _)) = self.bg_texture.take() {
+            if let Some((old_tex, _)) = self.bg_texture.take() {
                 gl.delete_texture(old_tex);
             }
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             match upload_decoded_texture(gl, &bg_cpu) {
                 Ok(tex) => {
-                    self.bg_texture = Some((tex, bg_cpu.width, bg_cpu.height));
+                    let dims = PixelDims {
+                        width: bg_cpu.width,
+                        height: bg_cpu.height,
+                    };
+                    self.bg_texture = Some((tex, dims));
                 }
-                Err(e) => {
-                    self.last_gpu_error = Some(e);
-                }
+                Err(e) => self.last_gpu_error = Some(e),
             }
         }
     }
@@ -567,15 +637,13 @@ impl VtuberGpuRenderer {
     pub fn render_offscreen(
         &mut self,
         gl: &glow::Context,
-        req_width_px: u32,
-        req_height_px: u32,
-        dt: f32,
+        frame: VtuberRenderFrame,
         pose: &EvaluatedAvatarPose,
         cfg: &VtuberConfig,
     ) -> Option<glow::Texture> {
         unsafe {
             let saved = SavedGlState::capture(gl);
-            let res = self.render_offscreen_inner(gl, req_width_px, req_height_px, dt, pose, cfg);
+            let res = self.render_offscreen_inner(gl, frame, pose, cfg);
             saved.restore_pipeline(gl);
             res
         }
@@ -583,96 +651,140 @@ impl VtuberGpuRenderer {
 
     /// Renders the offscreen VTuber scene and immediately composites the resolved premultiplied
     /// texture onto the caller's currently active viewport/scissor (`egui_glow` `PaintCallback`).
-    /// `uv_crop_top_down` is `[u_left, v_top, u_right, v_bottom]` in `[0..1]`.
     pub fn render_and_composite(
         &mut self,
         gl: &glow::Context,
-        req_width_px: u32,
-        req_height_px: u32,
-        dt: f32,
+        frame: VtuberRenderFrame,
         pose: &EvaluatedAvatarPose,
         cfg: &VtuberConfig,
-        uv_crop_top_down: [f32; 4],
     ) {
         unsafe {
             let saved = SavedGlState::capture(gl);
-            if let Some(resolved_tex) =
-                self.render_offscreen_inner(gl, req_width_px, req_height_px, dt, pose, cfg)
-            {
+            if let Some(resolved_tex) = self.render_offscreen_inner(gl, frame, pose, cfg) {
                 saved.restore_target_and_viewport(gl);
-                if let Some(quad) = &self.quad {
-                    gl.disable(glow::DEPTH_TEST);
-                    gl.depth_mask(false);
-                    gl.disable(glow::CULL_FACE);
-                    gl.enable(glow::BLEND);
-                    gl.blend_func_separate(
-                        glow::ONE,
-                        glow::ONE_MINUS_SRC_ALPHA,
-                        glow::ONE,
-                        glow::ONE_MINUS_SRC_ALPHA,
-                    );
-                    // Map top-down crop UVs `[u0, v_top, u1, v_bot]` to OpenGL bottom-up texture UVs
-                    let gl_uv = [
-                        uv_crop_top_down[0],
-                        1.0 - uv_crop_top_down[3],
-                        uv_crop_top_down[2],
-                        1.0 - uv_crop_top_down[1],
-                    ];
-                    quad.draw(gl, [-1.0, -1.0, 1.0, 1.0], gl_uv, Some(resolved_tex), 0);
-                }
+                self.composite_resolved_texture(gl, resolved_tex, frame.uv_crop_top_down);
             }
             saved.restore_pipeline(gl);
+        }
+    }
+
+    unsafe fn composite_resolved_texture(
+        &self,
+        gl: &glow::Context,
+        resolved_tex: glow::Texture,
+        uv_crop_top_down: [f32; 4],
+    ) {
+        let Some(quad) = &self.quad else {
+            return;
+        };
+        gl.disable(glow::DEPTH_TEST);
+        gl.depth_mask(false);
+        gl.disable(glow::CULL_FACE);
+        gl.enable(glow::BLEND);
+        gl.blend_func_separate(
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+        );
+        let gl_uv = [
+            uv_crop_top_down[0],
+            1.0 - uv_crop_top_down[3],
+            uv_crop_top_down[2],
+            1.0 - uv_crop_top_down[1],
+        ];
+        quad.draw(
+            gl,
+            &QuadDrawSpec {
+                rect_ndc: [-1.0, -1.0, 1.0, 1.0],
+                uv_rect: gl_uv,
+                tex: Some(resolved_tex),
+                mode: 0,
+            },
+        );
+    }
+
+    unsafe fn ensure_quad_blitter(&mut self, gl: &glow::Context) -> bool {
+        if self.quad.is_some() {
+            return true;
+        }
+        match QuadBlitter::new(gl) {
+            Ok(q) => {
+                self.quad = Some(q);
+                true
+            }
+            Err(e) => {
+                self.last_gpu_error = Some(e);
+                false
+            }
+        }
+    }
+
+    unsafe fn ensure_offscreen_targets(&mut self, gl: &glow::Context, fbo_dims: PixelDims) -> bool {
+        let needs_recreate = self.targets.as_ref().is_none_or(|t| t.dims != fbo_dims);
+        if !needs_recreate {
+            return true;
+        }
+        if let Some(old) = self.targets.take() {
+            old.destroy(gl);
+        }
+        match OffscreenTargets::create(gl, fbo_dims) {
+            Ok(t) => {
+                self.targets = Some(t);
+                true
+            }
+            Err(e) => {
+                self.last_gpu_error = Some(e);
+                false
+            }
         }
     }
 
     unsafe fn render_offscreen_inner(
         &mut self,
         gl: &glow::Context,
-        req_width_px: u32,
-        req_height_px: u32,
-        dt: f32,
+        frame: VtuberRenderFrame,
         pose: &EvaluatedAvatarPose,
         cfg: &VtuberConfig,
     ) -> Option<glow::Texture> {
-        if self.quad.is_none() {
-            match QuadBlitter::new(gl) {
-                Ok(q) => self.quad = Some(q),
-                Err(e) => {
-                    self.last_gpu_error = Some(e);
-                    return None;
-                }
-            }
+        if !self.ensure_quad_blitter(gl) {
+            return None;
         }
-
         self.process_pending_uploads(gl);
 
-        let (fbo_w, fbo_h) = quantize_offscreen_dims(req_width_px, req_height_px);
-        let needs_recreate = self
-            .targets
-            .as_ref()
-            .is_none_or(|t| t.width != fbo_w || t.height != fbo_h);
-        if needs_recreate {
-            if let Some(old) = self.targets.take() {
-                old.destroy(gl);
-            }
-            match OffscreenTargets::create(gl, fbo_w, fbo_h) {
-                Ok(t) => self.targets = Some(t),
-                Err(e) => {
-                    self.last_gpu_error = Some(e);
-                    return None;
-                }
-            }
+        let fbo_dims = quantize_offscreen_dims(frame.target_size);
+        if !self.ensure_offscreen_targets(gl, fbo_dims) {
+            return None;
         }
 
-        let targets = self.targets.as_ref()?;
-        let quad = self.quad.as_ref()?;
-
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(targets.draw_fbo()));
-        gl.viewport(0, 0, fbo_w as i32, fbo_h as i32);
+        let draw_fbo = self.targets.as_ref()?.draw_fbo();
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(draw_fbo));
+        gl.viewport(0, 0, fbo_dims.width as i32, fbo_dims.height as i32);
         gl.disable(glow::SCISSOR_TEST);
         gl.depth_mask(true);
 
-        // 1. Render background (forced transparent in BorderlessCutout mode)
+        self.render_background_pass(gl, fbo_dims, cfg);
+        let draw_frame = AvatarDrawFrame {
+            dt: frame.dt,
+            viewport: fbo_dims,
+            camera_zoom: cfg.camera_zoom,
+            camera_offset_y: cfg.camera_offset_y,
+        };
+        if let Some(avatar) = &mut self.avatar {
+            avatar.animate_and_draw(gl, pose, draw_frame);
+        }
+
+        let targets = self.targets.as_ref()?;
+        targets.resolve_if_multisampled(gl);
+        Some(targets.resolved_tex)
+    }
+
+    unsafe fn render_background_pass(
+        &self,
+        gl: &glow::Context,
+        fbo_dims: PixelDims,
+        cfg: &VtuberConfig,
+    ) {
         let effective_bg = if cfg.display_style == VtuberDisplayStyle::BorderlessCutout {
             VtuberBackgroundKind::Transparent
         } else {
@@ -684,58 +796,32 @@ impl VtuberGpuRenderer {
                 gl.clear_color(0.0, 0.0, 0.0, 0.0);
                 gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             }
-            VtuberBackgroundKind::SolidColor => {
-                let [r, g, b, a] = cfg.background_color;
-                let af = a as f32 / 255.0;
-                let rf = (r as f32 / 255.0) * af;
-                let gf = (g as f32 / 255.0) * af;
-                let bf = (b as f32 / 255.0) * af;
-                gl.clear_color(rf, gf, bf, af);
-                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-            }
+            VtuberBackgroundKind::SolidColor => clear_premultiplied_rgba(gl, cfg.background_color),
             VtuberBackgroundKind::StaticImage => {
-                let [r, g, b, a] = cfg.background_color;
-                let af = a as f32 / 255.0;
-                let rf = (r as f32 / 255.0) * af;
-                let gf = (g as f32 / 255.0) * af;
-                let bf = (b as f32 / 255.0) * af;
-                gl.clear_color(rf, gf, bf, af);
-                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-                if let Some((bg_tex, img_w, img_h)) = self.bg_texture {
-                    let [u0, v0, u1, v1] = compute_cover_uv_bounds(img_w, img_h, fbo_w, fbo_h);
-                    gl.disable(glow::DEPTH_TEST);
-                    gl.depth_mask(false);
-                    gl.disable(glow::CULL_FACE);
-                    gl.disable(glow::BLEND);
-                    // Top of image `v0` -> top of FBO (`NDC +1`), bottom `v1` -> bottom (`NDC -1`)
-                    quad.draw(
-                        gl,
-                        [-1.0, -1.0, 1.0, 1.0],
-                        [u0, v1, u1, v0],
-                        Some(bg_tex),
-                        1,
-                    );
-                }
+                clear_premultiplied_rgba(gl, cfg.background_color);
+                self.draw_static_background_quad(gl, fbo_dims);
             }
         }
+    }
 
-        // 2. Render MToon 3D VRM avatar
-        if let Some(avatar) = &mut self.avatar {
-            avatar.animate_and_draw(
-                gl,
-                dt,
-                pose,
-                fbo_w,
-                fbo_h,
-                cfg.camera_zoom,
-                cfg.camera_offset_y,
-            );
-        }
-
-        // 3. Resolve MSAA -> single-sample premultiplied RGBA8 texture
-        targets.resolve_if_multisampled(gl);
-
-        Some(targets.resolved_tex)
+    unsafe fn draw_static_background_quad(&self, gl: &glow::Context, fbo_dims: PixelDims) {
+        let (Some((bg_tex, img_dims)), Some(quad)) = (self.bg_texture, &self.quad) else {
+            return;
+        };
+        let [u0, v0, u1, v1] = compute_cover_uv_bounds(img_dims, fbo_dims);
+        gl.disable(glow::DEPTH_TEST);
+        gl.depth_mask(false);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::BLEND);
+        quad.draw(
+            gl,
+            &QuadDrawSpec {
+                rect_ndc: [-1.0, -1.0, 1.0, 1.0],
+                uv_rect: [u0, v1, u1, v0],
+                tex: Some(bg_tex),
+                mode: 1,
+            },
+        );
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
@@ -743,7 +829,7 @@ impl VtuberGpuRenderer {
             if let Some(mut avatar) = self.avatar.take() {
                 avatar.destroy(gl);
             }
-            if let Some((bg_tex, _, _)) = self.bg_texture.take() {
+            if let Some((bg_tex, _)) = self.bg_texture.take() {
                 gl.delete_texture(bg_tex);
             }
             if let Some(targets) = self.targets.take() {
@@ -758,9 +844,20 @@ impl VtuberGpuRenderer {
     }
 }
 
+unsafe fn clear_premultiplied_rgba(gl: &glow::Context, rgba: [u8; 4]) {
+    let [r, g, b, a] = rgba;
+    let af = a as f32 / 255.0;
+    gl.clear_color(
+        (r as f32 / 255.0) * af,
+        (g as f32 / 255.0) * af,
+        (b as f32 / 255.0) * af,
+        af,
+    );
+    gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+}
+
 #[cfg(test)]
-#[path = "../../tests/support/software_gl.rs"]
-mod software_gl;
+use crate::software_gl;
 
 #[cfg(test)]
 mod tests {
@@ -768,23 +865,66 @@ mod tests {
 
     #[test]
     fn test_quantize_offscreen_dims_clamps_and_steps_by_32() {
-        assert_eq!(quantize_offscreen_dims(10, 20), (128, 128));
-        assert_eq!(quantize_offscreen_dims(300, 200), (320, 224));
-        assert_eq!(quantize_offscreen_dims(512, 512), (512, 512));
-        assert_eq!(quantize_offscreen_dims(4000, 3000), (1280, 1280));
+        let q = |width, height| quantize_offscreen_dims(PixelDims { width, height });
+        assert_eq!(
+            q(10, 20),
+            PixelDims {
+                width: 128,
+                height: 128
+            }
+        );
+        assert_eq!(
+            q(300, 200),
+            PixelDims {
+                width: 320,
+                height: 224
+            }
+        );
+        assert_eq!(
+            q(512, 512),
+            PixelDims {
+                width: 512,
+                height: 512
+            }
+        );
+        assert_eq!(
+            q(4000, 3000),
+            PixelDims {
+                width: 1280,
+                height: 1280
+            }
+        );
     }
 
     #[test]
     fn test_compute_cover_uv_bounds_preserves_aspect_without_stretching() {
         // 16:9 image into 1:1 square crops left and right symmetrically
-        let [u0, v0, u1, v1] = compute_cover_uv_bounds(1600, 900, 500, 500);
+        let [u0, v0, u1, v1] = compute_cover_uv_bounds(
+            PixelDims {
+                width: 1600,
+                height: 900,
+            },
+            PixelDims {
+                width: 500,
+                height: 500,
+            },
+        );
         assert!(u0 > 0.20 && u0 < 0.25);
         assert!((u0 + u1 - 1.0).abs() < 1e-5);
         assert_eq!(v0, 0.0);
         assert_eq!(v1, 1.0);
 
         // 3:4 tall image into 16:9 wide crops top and bottom symmetrically
-        let [u0, v0, u1, v1] = compute_cover_uv_bounds(600, 800, 1600, 900);
+        let [u0, v0, u1, v1] = compute_cover_uv_bounds(
+            PixelDims {
+                width: 600,
+                height: 800,
+            },
+            PixelDims {
+                width: 1600,
+                height: 900,
+            },
+        );
         assert_eq!(u0, 0.0);
         assert_eq!(u1, 1.0);
         assert!(v0 > 0.25 && v0 < 0.30);
@@ -805,11 +945,21 @@ mod tests {
         renderer.queue_vrm_upload(asset);
 
         let pose = crate::vtuber::rig::EvaluatedAvatarPose::default();
-        let mut cfg = VtuberConfig::default();
-        cfg.display_style = VtuberDisplayStyle::BorderlessCutout;
+        let mut cfg = VtuberConfig {
+            display_style: VtuberDisplayStyle::BorderlessCutout,
+            ..VtuberConfig::default()
+        };
+        let frame = VtuberRenderFrame {
+            target_size: PixelDims {
+                width: 256,
+                height: 256,
+            },
+            dt: 1.0 / 60.0,
+            uv_crop_top_down: [0.0, 0.0, 1.0, 1.0],
+        };
 
         let _tex = renderer
-            .render_offscreen(&gl, 256, 256, 1.0 / 60.0, &pose, &cfg)
+            .render_offscreen(&gl, frame, &pose, &cfg)
             .expect("offscreen cutout render should succeed");
         assert!(
             renderer.take_gpu_error().is_none(),
@@ -837,7 +987,12 @@ mod tests {
         // Top-left corner in BorderlessCutout must be 100% transparent (alpha == 0)
         assert_eq!(pixels[3], 0, "BorderlessCutout corner alpha must be 0");
         // At least some avatar pixels in the bust frame must have non-zero alpha
-        let opaque_pixels = pixels.chunks_exact(4).filter(|px| px[3] > 200).count();
+        let opaque_pixels = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 200)
+            .count();
         assert!(
             opaque_pixels > 50,
             "Expected visible MToon avatar geometry in bust frame, got {opaque_pixels} pixels"
@@ -848,7 +1003,7 @@ mod tests {
         cfg.background_kind = VtuberBackgroundKind::SolidColor;
         cfg.background_color = [40, 80, 160, 255];
         let _tex2 = renderer
-            .render_offscreen(&gl, 256, 256, 1.0 / 60.0, &pose, &cfg)
+            .render_offscreen(&gl, frame, &pose, &cfg)
             .expect("offscreen solid-color render should succeed");
         unsafe {
             let resolve_fbo = renderer.targets.as_ref().unwrap().resolve_fbo;

@@ -1,213 +1,270 @@
 use super::{
-    config::{DenoiseBackend, FilterPreset, HumFilterMode, SAFETY_RESERVE},
-    Replay,
+    config::{
+        AudioFilterConfig, DenoiseBackend, FilterPreset, HumFilterMode, ReplayConfig,
+        SAFETY_RESERVE,
+    },
+    Replay, Status,
 };
 use eframe::egui;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayGroupOptions {
+    pub streaming: bool,
+    pub steam_deck: bool,
+}
+
+const PRESET_OPTIONS: [(FilterPreset, &str); 5] = [
+    (
+        FilterPreset::DreamcastNtsc,
+        "Dreamcast / NTSC (FFmpeg afftdn + 60 Hz Notch + 15.7 kHz CRT)",
+    ),
+    (
+        FilterPreset::ConsolePal,
+        "PAL Console (FFmpeg afftdn + 50 Hz Notch + 15.6 kHz CRT)",
+    ),
+    (
+        FilterPreset::MainsHum60,
+        "60 Hz Mains Hum (Single Notch Only)",
+    ),
+    (
+        FilterPreset::VoiceChat,
+        "Voice Chat / Mic (RNNoise Neural Network)",
+    ),
+    (FilterPreset::Custom, "Custom DSP Configuration"),
+];
+
+const DENOISE_OPTIONS: [(DenoiseBackend, &str); 3] = [
+    (
+        DenoiseBackend::Afftdn,
+        "FFmpeg afftdn (Adaptive FFT - Recommended for Games)",
+    ),
+    (
+        DenoiseBackend::Rnnoise,
+        "RNNoise (AI Voice / Mic Only - Mutes Game Music)",
+    ),
+    (DenoiseBackend::Disabled, "Disabled (Pass-through)"),
+];
+
+const HUM_MODE_OPTIONS: [(HumFilterMode, &str); 6] = [
+    (
+        HumFilterMode::HarmonicNotch60Hz,
+        "Harmonic Buzz Filter (59.94 Hz NTSC / Dreamcast Harmonics to 1.5 kHz - 24 surgical notches)",
+    ),
+    (
+        HumFilterMode::HarmonicNotch50Hz,
+        "Harmonic Buzz Filter (50.00 Hz PAL Harmonics to 1.5 kHz - 30 surgical notches)",
+    ),
+    (
+        HumFilterMode::SingleNotch60Hz,
+        "Single 60 Hz Notch (Sub-bass hum only)",
+    ),
+    (
+        HumFilterMode::SingleNotch50Hz,
+        "Single 50 Hz Notch (Sub-bass hum only)",
+    ),
+    (HumFilterMode::Custom, "Custom Frequency Notch"),
+    (HumFilterMode::Disabled, "Disabled"),
+];
 
 fn gib(n: usize) -> String {
     format!("{:.2} GiB", n as f64 / (1024. * 1024. * 1024.))
 }
+
+fn mono_field_label(ui: &mut egui::Ui, width: f32, text: &str) {
+    ui.add_sized(
+        [width, 18.0],
+        egui::Label::new(
+            egui::RichText::new(text)
+                .monospace()
+                .size(11.0)
+                .color(egui::Color32::from_rgb(170, 170, 170)),
+        ),
+    );
+}
+
 pub fn draw_toggle(replay: &mut Replay, ui: &mut egui::Ui, streaming: bool) {
     let mut enabled = replay.runtime.is_some();
-    if ui
+    let changed = ui
         .add_enabled(
             streaming || enabled,
             egui::Checkbox::new(&mut enabled, "Enable replay buffer"),
         )
-        .changed()
-    {
-        if enabled {
-            if let Err(e) = replay.enable() {
-                replay.last_status.message = e.to_string();
-            }
-        } else {
-            replay.disable();
+        .changed();
+    if !changed {
+        return;
+    }
+    if enabled {
+        if let Err(e) = replay.enable() {
+            replay.last_status.message = e.to_string();
         }
+    } else {
+        replay.disable();
     }
 }
 
 pub fn draw_replay_buffer_group(
     replay: &mut Replay,
     ui: &mut egui::Ui,
-    streaming: bool,
-    steam_deck: bool,
+    options: ReplayGroupOptions,
 ) -> bool {
     let mut changed = false;
-
     crate::ui::controls::technical_group(ui, "Live Replay Buffer:", |ui| {
-        ui.horizontal(|ui| {
-            draw_toggle(replay, ui, streaming);
-
-            ui.add_space(16.0);
-
-            changed |= ui
-                .checkbox(
-                    &mut replay.config.capture_overlays,
-                    "Capture overlays in replay buffer (popup & OCR)",
-                )
-                .on_hover_text(
-                    "Include active dictionary popups and OCR overlay boxes in replay recordings.\nIf 'Hide OCR boxes overlay' is enabled in OCR settings, only the dictionary popup is captured.\nWhen unchecked, replays record clean game video without any overlays.",
-                )
-                .changed();
-        });
-
-        if replay.runtime.is_none()
-            && replay.available_now.is_some_and(|available| {
-                replay.config.budget().saturating_add(SAFETY_RESERVE) >= available
-            })
-        {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "Budget exceeds available RAM with the 512 MiB safety reserve.",
-            );
-        }
+        changed |= draw_replay_header(replay, ui, options.streaming);
         let status = replay.status();
-        if !status.message.is_empty() {
-            ui.label(&status.message);
-        }
-        if replay.runtime.is_none()
-            && !replay.last_status.message.is_empty()
-            && replay.last_status.message != status.message
-        {
-            ui.label(&replay.last_status.message);
-        }
-        if status.saving {
-            ui.label("Saving…");
-        }
-
+        draw_replay_status_messages(replay, ui, &status);
         ui.add_space(4.0);
-
         ui.add_enabled_ui(replay.runtime.is_none(), |ui| {
-            crate::ui::controls::two_columns(ui, |c1, c2| {
-                c1.horizontal(|ui| {
-                    ui.add_sized(
-                        [180.0, 18.0],
-                        egui::Label::new(
-                            egui::RichText::new("Maximum history (seconds):")
-                                .monospace()
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(170, 170, 170)),
-                        ),
-                    );
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut replay.config.history_seconds)
-                                .clamp_range(1..=3600),
-                        )
-                        .changed();
-                });
-
-                c2.horizontal(|ui| {
-                    ui.add_sized(
-                        [160.0, 18.0],
-                        egui::Label::new(
-                            egui::RichText::new("RAM budget (MiB):")
-                                .monospace()
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(170, 170, 170)),
-                        ),
-                    );
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut replay.config.memory_mib)
-                                .clamp_range(256..=32768),
-                        )
-                        .changed();
-                });
-            });
-
-            crate::ui::controls::two_columns(ui, |c1, c2| {
-                c1.horizontal(|ui| {
-                    ui.add_sized(
-                        [180.0, 18.0],
-                        egui::Label::new(
-                            egui::RichText::new("Work queue RAM (MiB):")
-                                .monospace()
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(170, 170, 170)),
-                        ),
-                    );
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut replay.config.work_queue_mib)
-                                .clamp_range(32..=8192),
-                        )
-                        .changed();
-                });
-
-                c2.horizontal(|ui| {
-                    ui.add_sized(
-                        [160.0, 18.0],
-                        egui::Label::new(
-                            egui::RichText::new("GPU render device:")
-                                .monospace()
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(170, 170, 170)),
-                        ),
-                    );
-                    let avail = (ui.available_width() - 4.0).max(60.0);
-                    changed |= ui
-                        .add_sized(
-                            [avail, 18.0],
-                            egui::TextEdit::singleline(&mut replay.config.render_device),
-                        )
-                        .changed();
-                });
-            });
-
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [180.0, 18.0],
-                    egui::Label::new(
-                        egui::RichText::new("Save folder:")
-                            .monospace()
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(170, 170, 170)),
-                    ),
-                );
-                let avail = (ui.available_width() - 4.0).max(100.0);
-                changed |= ui
-                    .add_sized(
-                        [avail, 18.0],
-                        egui::TextEdit::singleline(&mut replay.config.directory),
-                    )
-                    .changed();
-            });
+            changed |= draw_replay_settings_fields(&mut replay.config, ui);
         });
-
-        if !steam_deck {
-            crate::ui::controls::technical_separator(ui);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Edit Clip")
-                        .monospace()
-                        .size(11.0)
-                        .color(egui::Color32::from_rgb(170, 170, 170)),
-                );
-                if ui
-                    .add_enabled(
-                        replay.runtime.is_some()
-                            && !status.saving
-                            && status.seconds >= super::MIN_SCRUB_DURATION_SECS,
-                        egui::Button::new("Open Clip Trimmer (F5)"),
-                    )
-                    .clicked()
-                {
-                    replay.scrub_open_requested = true;
-                }
-            });
+        if !options.steam_deck {
+            draw_clip_trimmer_row(replay, ui, &status);
         }
     });
-
     changed
 }
 
+fn draw_replay_header(replay: &mut Replay, ui: &mut egui::Ui, streaming: bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        draw_toggle(replay, ui, streaming);
+        ui.add_space(16.0);
+        changed |= ui
+            .checkbox(
+                &mut replay.config.capture_overlays,
+                "Capture overlays in replay buffer (popup & OCR)",
+            )
+            .on_hover_text(
+                "Include active dictionary popups and OCR overlay boxes in replay recordings.\nIf 'Hide OCR boxes overlay' is enabled in OCR settings, only the dictionary popup is captured.\nWhen unchecked, replays record clean game video without any overlays.",
+            )
+            .changed();
+    });
+    changed
+}
+
+fn draw_replay_status_messages(replay: &Replay, ui: &mut egui::Ui, status: &Status) {
+    let exceeds_budget = replay.runtime.is_none()
+        && replay
+            .available_now
+            .is_some_and(|avail| replay.config.budget().saturating_add(SAFETY_RESERVE) >= avail);
+    if exceeds_budget {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Budget exceeds available RAM with the 512 MiB safety reserve.",
+        );
+    }
+    if !status.message.is_empty() {
+        ui.label(&status.message);
+    }
+    if replay.runtime.is_none()
+        && !replay.last_status.message.is_empty()
+        && replay.last_status.message != status.message
+    {
+        ui.label(&replay.last_status.message);
+    }
+    if status.saving {
+        ui.label("Saving…");
+    }
+}
+
+fn draw_replay_settings_fields(config: &mut ReplayConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    changed |= draw_replay_budget_row(config, ui);
+    changed |= draw_replay_device_row(config, ui);
+    changed |= draw_replay_folder_row(config, ui);
+    changed
+}
+
+fn draw_replay_budget_row(config: &mut ReplayConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    crate::ui::controls::two_columns(ui, |c1, c2| {
+        c1.horizontal(|ui| {
+            mono_field_label(ui, 180.0, "Maximum history (seconds):");
+            changed |= ui
+                .add(egui::DragValue::new(&mut config.history_seconds).clamp_range(1..=3600))
+                .changed();
+        });
+        c2.horizontal(|ui| {
+            mono_field_label(ui, 160.0, "RAM budget (MiB):");
+            changed |= ui
+                .add(egui::DragValue::new(&mut config.memory_mib).clamp_range(256..=32768))
+                .changed();
+        });
+    });
+    changed
+}
+
+fn draw_replay_device_row(config: &mut ReplayConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    crate::ui::controls::two_columns(ui, |c1, c2| {
+        c1.horizontal(|ui| {
+            mono_field_label(ui, 180.0, "Work queue RAM (MiB):");
+            changed |= ui
+                .add(egui::DragValue::new(&mut config.work_queue_mib).clamp_range(32..=8192))
+                .changed();
+        });
+        c2.horizontal(|ui| {
+            mono_field_label(ui, 160.0, "GPU render device:");
+            let avail = (ui.available_width() - 4.0).max(60.0);
+            changed |= ui
+                .add_sized(
+                    [avail, 18.0],
+                    egui::TextEdit::singleline(&mut config.render_device),
+                )
+                .changed();
+        });
+    });
+    changed
+}
+
+fn draw_replay_folder_row(config: &mut ReplayConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        mono_field_label(ui, 180.0, "Save folder:");
+        let avail = (ui.available_width() - 4.0).max(100.0);
+        changed |= ui
+            .add_sized(
+                [avail, 18.0],
+                egui::TextEdit::singleline(&mut config.directory),
+            )
+            .changed();
+    });
+    changed
+}
+
+fn draw_clip_trimmer_row(replay: &mut Replay, ui: &mut egui::Ui, status: &Status) {
+    crate::ui::controls::technical_separator(ui);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Edit Clip")
+                .monospace()
+                .size(11.0)
+                .color(egui::Color32::from_rgb(170, 170, 170)),
+        );
+        let can_open = replay.runtime.is_some()
+            && !status.saving
+            && status.seconds >= super::MIN_SCRUB_DURATION_SECS;
+        if ui
+            .add_enabled(can_open, egui::Button::new("Open Clip Trimmer (F5)"))
+            .clicked()
+        {
+            replay.scrub_open_requested = true;
+        }
+    });
+}
+
 pub fn draw_debug(replay: &Replay, ui: &mut egui::Ui) {
-    let available = replay.available_now;
+    draw_debug_memory(replay, ui);
+    let status = replay.status();
+    draw_debug_history_status(replay, ui, &status);
+    draw_debug_queue_and_timing(replay, ui, &status);
+    draw_debug_configuration(replay, ui, &status);
+}
+
+fn draw_debug_memory(replay: &Replay, ui: &mut egui::Ui) {
     if let Some(before) = replay.available_before {
         ui.label(format!("Available RAM before enabling: {}", gib(before)));
     }
-    if let Some(available) = available {
+    if let Some(available) = replay.available_now {
         ui.label(format!("Available RAM now: {}", gib(available)));
         if replay.runtime.is_none() {
             ui.label(format!(
@@ -216,7 +273,9 @@ pub fn draw_debug(replay: &Replay, ui: &mut egui::Ui) {
             ));
         }
     }
-    let status = replay.status();
+}
+
+fn draw_debug_history_status(replay: &Replay, ui: &mut egui::Ui, status: &Status) {
     ui.label(format!(
         "Clipboard clip / reservation: {}",
         gib(status.clipboard_bytes)
@@ -241,6 +300,9 @@ pub fn draw_debug(replay: &Replay, ui: &mut egui::Ui) {
         "Work queues + staging/encoder allowance: {}",
         gib(status.overhead)
     ));
+}
+
+fn draw_debug_queue_and_timing(replay: &Replay, ui: &mut egui::Ui, status: &Status) {
     if status.queue_slots > 0 {
         ui.label(format!(
             "Work queue: {} GPU + {} CPU frames waiting · {} slots per stage · {} reserved",
@@ -249,14 +311,30 @@ pub fn draw_debug(replay: &Replay, ui: &mut egui::Ui) {
             status.queue_slots,
             gib(status.queue_bytes)
         ));
-        ui.label(format!("Recording behind live: {:.2}s · dropped video total: {} (+{} since last update) · audio drop events: {}", status.backlog_ms as f64 / 1000., status.video_dropped, status.recent_video_drops, status.audio_dropped));
+        ui.label(format!(
+            "Recording behind live: {:.2}s · dropped video total: {} (+{} since last update) · audio drop events: {}",
+            status.backlog_ms as f64 / 1000.,
+            status.video_dropped,
+            status.recent_video_drops,
+            status.audio_dropped
+        ));
     }
     if status.conversion_threads > 0 {
-        ui.label(format!("Recording work per frame: conversion {:.2} ms ({} threads) · upload/encode {:.2} ms · frame interval {:.2} ms", status.conversion_ms, status.conversion_threads, status.hardware_ms, status.frame_interval_ms));
+        ui.label(format!(
+            "Recording work per frame: conversion {:.2} ms ({} threads) · upload/encode {:.2} ms · frame interval {:.2} ms",
+            status.conversion_ms,
+            status.conversion_threads,
+            status.hardware_ms,
+            status.frame_interval_ms
+        ));
     }
     if let Some((w, h)) = status.surface {
         ui.label(format!("Recording surface: {w} × {h} · {}", status.codec));
     }
+    draw_debug_bitrate_estimate(replay, ui, status);
+}
+
+fn draw_debug_bitrate_estimate(replay: &Replay, ui: &mut egui::Ui, status: &Status) {
     if status.seconds > 2. && !status.saving && status.bytes > 0 {
         let estimate =
             (status.bytes as f64 / status.seconds * replay.config.history_seconds as f64) as usize;
@@ -267,6 +345,9 @@ pub fn draw_debug(replay: &Replay, ui: &mut egui::Ui) {
             gib(status.overhead)
         ));
     }
+}
+
+fn draw_debug_configuration(replay: &Replay, ui: &mut egui::Ui, status: &Status) {
     if !status.message.is_empty() {
         ui.label(&status.message);
     }
@@ -278,30 +359,47 @@ pub fn draw_debug(replay: &Replay, ui: &mut egui::Ui) {
         "RAM budget: {} MiB · work queue budget: {} MiB",
         replay.config.memory_mib, replay.config.work_queue_mib
     ));
-    if replay.config.audio_filter.enabled {
-        if let Some(spec) = replay.config.audio_filter.build_filter_spec() {
-            ui.label(format!("Audio filter active: {}", spec));
-        }
+    if let Some(spec) = replay.config.audio_filter.build_filter_spec() {
+        ui.label(format!("Audio filter active: {}", spec));
     }
 }
 
 pub fn draw_audio_filter_contents(replay: &mut Replay, ui: &mut egui::Ui) -> bool {
-    let mut changed = false;
     let filter = &mut replay.config.audio_filter;
+    let mut changed = draw_audio_filter_header(filter, ui);
+    if !filter.enabled {
+        if changed {
+            replay.sync_audio_filter();
+        }
+        return changed;
+    }
+    changed |= draw_audio_filter_preset(filter, ui);
+    crate::ui::controls::technical_separator(ui);
+    crate::ui::controls::sub_heading(ui, "DSP Filter Stages:");
+    changed |= draw_denoiser_backend(filter, ui);
+    changed |= draw_denoiser_details(filter, ui);
+    changed |= draw_treble_bypass_row(filter, ui);
+    changed |= draw_hum_filter_row(filter, ui);
+    changed |= draw_crt_and_rumble_row(filter, ui);
+    changed |= draw_noise_gate_row(filter, ui);
+    draw_active_pipeline_label(filter, ui);
+    if changed {
+        replay.sync_audio_filter();
+    }
+    changed
+}
 
+fn draw_audio_filter_header(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
-        if ui
+        changed |= ui
             .checkbox(&mut filter.enabled, "Console Audio Noise Filter")
             .on_hover_text(
                 "Real-time zero-latency DSP filter applied to live audio and recordings.\n\
                  Eliminates console interference hum, power harmonics, and CRT whine\n\
                  without muffling high-frequency game audio.",
             )
-            .changed()
-        {
-            changed = true;
-        }
-
+            .changed();
         if !filter.enabled {
             ui.label(
                 egui::RichText::new("— Filter is disabled. Live audio passes through untouched.")
@@ -317,14 +415,18 @@ pub fn draw_audio_filter_contents(replay: &mut Replay, ui: &mut egui::Ui) -> boo
             });
         }
     });
+    changed
+}
 
-    if !filter.enabled {
-        if changed {
-            replay.sync_audio_filter();
-        }
-        return changed;
-    }
+fn preset_label(preset: FilterPreset) -> &'static str {
+    PRESET_OPTIONS
+        .iter()
+        .find_map(|&(kind, label)| (kind == preset).then_some(label))
+        .unwrap_or("Custom DSP Configuration")
+}
 
+fn draw_audio_filter_preset(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
     ui.add_space(3.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -333,39 +435,10 @@ pub fn draw_audio_filter_contents(replay: &mut Replay, ui: &mut egui::Ui) -> boo
                 .size(11.0)
                 .color(egui::Color32::from_rgb(170, 170, 170)),
         );
-        let current_label = match filter.preset {
-            FilterPreset::DreamcastNtsc => {
-                "Dreamcast / NTSC (FFmpeg afftdn + 60 Hz Notch + 15.7 kHz CRT)"
-            }
-            FilterPreset::ConsolePal => "PAL Console (FFmpeg afftdn + 50 Hz Notch + 15.6 kHz CRT)",
-            FilterPreset::MainsHum60 => "60 Hz Mains Hum (Single Notch Only)",
-            FilterPreset::VoiceChat => "Voice Chat / Mic (RNNoise Neural Network)",
-            FilterPreset::Custom => "Custom DSP Configuration",
-        };
-
         egui::ComboBox::from_id_source("audio_filter_preset")
-            .selected_text(current_label)
+            .selected_text(preset_label(filter.preset))
             .show_ui(ui, |ui| {
-                let presets = [
-                    (
-                        FilterPreset::DreamcastNtsc,
-                        "Dreamcast / NTSC (FFmpeg afftdn + 60 Hz Notch + 15.7 kHz CRT)",
-                    ),
-                    (
-                        FilterPreset::ConsolePal,
-                        "PAL Console (FFmpeg afftdn + 50 Hz Notch + 15.6 kHz CRT)",
-                    ),
-                    (
-                        FilterPreset::MainsHum60,
-                        "60 Hz Mains Hum (Single Notch Only)",
-                    ),
-                    (
-                        FilterPreset::VoiceChat,
-                        "Voice Chat / Mic (RNNoise Neural Network)",
-                    ),
-                    (FilterPreset::Custom, "Custom DSP Configuration"),
-                ];
-                for (preset, label) in presets {
+                for (preset, label) in PRESET_OPTIONS {
                     if ui
                         .selectable_value(&mut filter.preset, preset, label)
                         .changed()
@@ -376,298 +449,262 @@ pub fn draw_audio_filter_contents(replay: &mut Replay, ui: &mut egui::Ui) -> boo
                 }
             });
     });
+    changed
+}
 
-    crate::ui::controls::technical_separator(ui);
-    crate::ui::controls::sub_heading(ui, "DSP Filter Stages:");
+fn denoise_backend_label(backend: DenoiseBackend) -> &'static str {
+    match backend {
+        DenoiseBackend::Afftdn => "FFmpeg afftdn (Adaptive FFT - Recommended for Games)",
+        DenoiseBackend::Rnnoise => "RNNoise (Voice / Mic Only - Mutes Music)",
+        DenoiseBackend::Disabled => "Disabled (Pass-through)",
+    }
+}
 
-    // Realtime Denoising Backend
+fn draw_denoiser_backend(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label("Realtime Denoiser:");
-        let denoise_label = match filter.denoise_backend {
-            DenoiseBackend::Afftdn => "FFmpeg afftdn (Adaptive FFT - Recommended for Games)",
-            DenoiseBackend::Rnnoise => "RNNoise (Voice / Mic Only - Mutes Music)",
-            DenoiseBackend::Disabled => "Disabled (Pass-through)",
-        };
         egui::ComboBox::from_id_source("audio_filter_denoise_backend")
-            .selected_text(denoise_label)
+            .selected_text(denoise_backend_label(filter.denoise_backend))
             .show_ui(ui, |ui| {
-                let backends = [
-                    (
-                        DenoiseBackend::Afftdn,
-                        "FFmpeg afftdn (Adaptive FFT - Recommended for Games)",
-                    ),
-                    (
-                        DenoiseBackend::Rnnoise,
-                        "RNNoise (AI Voice / Mic Only - Mutes Game Music)",
-                    ),
-                    (DenoiseBackend::Disabled, "Disabled (Pass-through)"),
-                ];
-                for (backend, label) in backends {
-                    if ui
+                for (backend, label) in DENOISE_OPTIONS {
+                    changed |= ui
                         .selectable_value(&mut filter.denoise_backend, backend, label)
-                        .changed()
-                    {
-                        changed = true;
-                    }
+                        .changed();
                 }
             });
     });
+    changed
+}
 
-    if filter.denoise_backend == DenoiseBackend::Rnnoise {
-        ui.label(
-            egui::RichText::new(
-                "⚠ RNNoise is trained strictly to isolate human speech. It classifies \
-                 video game music, synthesizer tracks, and sound effects as noise and \
-                 will mute them. For console gaming, use FFmpeg afftdn.",
-            )
-            .small()
-            .color(egui::Color32::from_rgb(230, 160, 40)),
-        );
+fn draw_denoiser_details(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    match filter.denoise_backend {
+        DenoiseBackend::Rnnoise => {
+            ui.label(
+                egui::RichText::new(
+                    "⚠ RNNoise is trained strictly to isolate human speech. It classifies \
+                     video game music, synthesizer tracks, and sound effects as noise and \
+                     will mute them. For console gaming, use FFmpeg afftdn.",
+                )
+                .small()
+                .color(egui::Color32::from_rgb(230, 160, 40)),
+            );
+            false
+        }
+        DenoiseBackend::Afftdn => {
+            ui.add_space(2.0);
+            let mut changed = draw_afftdn_primary_sliders(filter, ui);
+            changed |= draw_afftdn_secondary_controls(filter, ui);
+            changed
+        }
+        DenoiseBackend::Disabled => false,
     }
+}
 
-    if filter.denoise_backend == DenoiseBackend::Afftdn {
-        ui.add_space(2.0);
-        crate::ui::controls::two_columns(ui, |c1, c2| {
-            let slider = egui::Slider::new(&mut filter.denoise_reduction_db, 6.0..=40.0)
-                .step_by(0.5)
-                .suffix(" dB");
-            if crate::ui::controls::slider_item(
-                c1,
-                "Noise Reduction:",
-                slider,
-                Some(
-                    "Amount of spectral noise floor reduction (afftdn).\n\
-                     12-20 dB is recommended for transparent filtering without phase smearing.\n\
-                     Values above 25 dB can cause underwater sound.",
-                ),
-            )
-            .changed()
-            {
-                changed = true;
-            }
+fn draw_afftdn_primary_sliders(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    crate::ui::controls::two_columns(ui, |c1, c2| {
+        let reduction = egui::Slider::new(&mut filter.denoise_reduction_db, 6.0..=40.0)
+            .step_by(0.5)
+            .suffix(" dB");
+        changed |= crate::ui::controls::slider_item(
+            c1,
+            "Noise Reduction:",
+            reduction,
+            Some(
+                "Amount of spectral noise floor reduction (afftdn).\n\
+                 12-20 dB is recommended for transparent filtering without phase smearing.\n\
+                 Values above 25 dB can cause underwater sound.",
+            ),
+        )
+        .changed();
 
-            let slider = egui::Slider::new(&mut filter.denoise_noise_floor_db, -70.0..=-25.0)
-                .step_by(0.5)
-                .suffix(" dBFS");
-            if crate::ui::controls::slider_item(
-                c2,
-                "Noise Floor:",
-                slider,
-                Some(
-                    "Expected background noise floor level.\n\
-                     Setting this to -45 to -40 dBFS matches console AV cable ground buzz,\n\
-                     allowing modest noise reduction (15-20 dB) to completely eliminate buzz\n\
-                     without requiring aggressive reduction that causes artifacts.",
-                ),
-            )
-            .changed()
-            {
-                changed = true;
-            }
+        let floor = egui::Slider::new(&mut filter.denoise_noise_floor_db, -70.0..=-25.0)
+            .step_by(0.5)
+            .suffix(" dBFS");
+        changed |= crate::ui::controls::slider_item(
+            c2,
+            "Noise Floor:",
+            floor,
+            Some(
+                "Expected background noise floor level.\n\
+                 Setting this to -45 to -40 dBFS matches console AV cable ground buzz,\n\
+                 allowing modest noise reduction (15-20 dB) to completely eliminate buzz\n\
+                 without requiring aggressive reduction that causes artifacts.",
+            ),
+        )
+        .changed();
+    });
+    changed
+}
+
+fn draw_afftdn_secondary_controls(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    crate::ui::controls::two_columns(ui, |c1, c2| {
+        let slider = egui::Slider::new(&mut filter.denoise_gain_smooth, 0..=10).suffix(" bins");
+        changed |= crate::ui::controls::slider_item(
+            c1,
+            "Smoothing:",
+            slider,
+            Some(
+                "FFT bin gain smoothing radius (default 0).\n\
+                 Set to 0 for pure point-wise filtering without bin smearing.\n\
+                 Values > 0 smear gain across neighboring bins.",
+            ),
+        )
+        .changed();
+
+        c2.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut filter.denoise_track_noise, "Track Bright-Scene Surges")
+                .on_hover_text(
+                    "Dynamically tracks fluctuating noise levels in real time.\n\
+                     Adapts when bright video scenes draw higher current through\n\
+                     shared video ground cables and cause the buzz to intensify.",
+                )
+                .changed();
         });
+    });
+    changed
+}
 
-        crate::ui::controls::two_columns(ui, |c1, c2| {
-            let slider = egui::Slider::new(&mut filter.denoise_gain_smooth, 0..=10).suffix(" bins");
-            if crate::ui::controls::slider_item(
-                c1,
-                "Smoothing:",
-                slider,
-                Some(
-                    "FFT bin gain smoothing radius (default 0).\n\
-                     Set to 0 for pure point-wise filtering without bin smearing.\n\
-                     Values > 0 smear gain across neighboring bins.",
-                ),
-            )
-            .changed()
-            {
-                changed = true;
-            }
-
-            c2.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut filter.denoise_track_noise, "Track Bright-Scene Surges")
-                    .on_hover_text(
-                        "Dynamically tracks fluctuating noise levels in real time.\n\
-                         Adapts when bright video scenes draw higher current through\n\
-                         shared video ground cables and cause the buzz to intensify.",
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-        });
+fn draw_treble_bypass_row(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    if filter.denoise_backend == DenoiseBackend::Disabled {
+        return false;
     }
-
-    // High-Frequency Retention / Treble Bypass
-    if filter.denoise_backend != DenoiseBackend::Disabled {
-        ui.horizontal(|ui| {
-            if ui
-                .checkbox(
-                    &mut filter.treble_bypass,
-                    "Retain High Frequencies (Treble Bypass)",
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui
+            .checkbox(
+                &mut filter.treble_bypass,
+                "Retain High Frequencies (Treble Bypass)",
+            )
+            .on_hover_text(
+                "Protects high frequencies above the crossover from being muffled by the denoiser.\n\
+                 Uses a 4th-order Linkwitz-Riley (LR4) crossover with exact 0.00 dB magnitude summing.\n\
+                 Keeps game music, cymbals, sound effects, and treble crisp and bright\n\
+                 while eliminating low/mid buzzing hum. Prevents underwater/muffled sound.",
+            )
+            .changed();
+        if filter.treble_bypass {
+            ui.label("Crossover:");
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut filter.treble_crossover_hz, 1500.0..=8000.0)
+                        .suffix(" Hz"),
                 )
                 .on_hover_text(
-                    "Protects high frequencies above the crossover from being muffled by the denoiser.\n\
-                     Uses a 4th-order Linkwitz-Riley (LR4) crossover with exact 0.00 dB magnitude summing.\n\
-                     Keeps game music, cymbals, sound effects, and treble crisp and bright\n\
-                     while eliminating low/mid buzzing hum. Prevents underwater/muffled sound.",
+                    "Frequencies above this cutoff completely bypass the denoiser and remain 100% untouched.",
                 )
-                .changed()
-            {
-                changed = true;
-            }
+                .changed();
+        }
+    });
+    changed
+}
 
-            if filter.treble_bypass {
-                ui.label("Crossover:");
-                if ui
-                    .add(
-                        egui::Slider::new(&mut filter.treble_crossover_hz, 1500.0..=8000.0)
-                            .suffix(" Hz"),
-                    )
-                    .on_hover_text("Frequencies above this cutoff completely bypass the denoiser and remain 100% untouched.")
-                    .changed()
-                {
-                    changed = true;
-                }
-            }
-        });
+fn hum_filter_label(mode: HumFilterMode) -> &'static str {
+    match mode {
+        HumFilterMode::HarmonicNotch60Hz => {
+            "Harmonic Buzz Filter (59.94 Hz NTSC / Dreamcast Harmonics to 1.5 kHz)"
+        }
+        HumFilterMode::HarmonicNotch50Hz => {
+            "Harmonic Buzz Filter (50.00 Hz PAL Harmonics to 1.5 kHz)"
+        }
+        HumFilterMode::SingleNotch60Hz => "Single 60 Hz Notch (Sub-bass hum only)",
+        HumFilterMode::SingleNotch50Hz => "Single 50 Hz Notch (Sub-bass hum only)",
+        HumFilterMode::Custom => "Custom Frequency Notch",
+        HumFilterMode::Disabled => "Disabled",
     }
+}
 
-    // Hum & Ground Return Buzz Notches
+fn draw_hum_filter_row(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label("Hum / Buzz Notch:");
-        let hum_label = match filter.hum_filter {
-            HumFilterMode::HarmonicNotch60Hz => {
-                "Harmonic Buzz Filter (59.94 Hz NTSC / Dreamcast Harmonics to 1.5 kHz)"
-            }
-            HumFilterMode::HarmonicNotch50Hz => {
-                "Harmonic Buzz Filter (50.00 Hz PAL Harmonics to 1.5 kHz)"
-            }
-            HumFilterMode::SingleNotch60Hz => "Single 60 Hz Notch (Sub-bass hum only)",
-            HumFilterMode::SingleNotch50Hz => "Single 50 Hz Notch (Sub-bass hum only)",
-            HumFilterMode::Custom => "Custom Frequency Notch",
-            HumFilterMode::Disabled => "Disabled",
-        };
         egui::ComboBox::from_id_source("audio_filter_hum_mode")
-            .selected_text(hum_label)
+            .selected_text(hum_filter_label(filter.hum_filter))
             .show_ui(ui, |ui| {
-                let modes = [
-                    (
-                        HumFilterMode::HarmonicNotch60Hz,
-                        "Harmonic Buzz Filter (59.94 Hz NTSC / Dreamcast Harmonics to 1.5 kHz - 24 surgical notches)",
-                    ),
-                    (
-                        HumFilterMode::HarmonicNotch50Hz,
-                        "Harmonic Buzz Filter (50.00 Hz PAL Harmonics to 1.5 kHz - 30 surgical notches)",
-                    ),
-                    (
-                        HumFilterMode::SingleNotch60Hz,
-                        "Single 60 Hz Notch (Sub-bass hum only)",
-                    ),
-                    (
-                        HumFilterMode::SingleNotch50Hz,
-                        "Single 50 Hz Notch (Sub-bass hum only)",
-                    ),
-                    (HumFilterMode::Custom, "Custom Frequency Notch"),
-                    (HumFilterMode::Disabled, "Disabled"),
-                ];
-                for (mode, label) in modes {
-                    if ui
+                for (mode, label) in HUM_MODE_OPTIONS {
+                    changed |= ui
                         .selectable_value(&mut filter.hum_filter, mode, label)
-                        .changed()
-                    {
-                        changed = true;
-                    }
+                        .changed();
                 }
             });
-
         if filter.hum_filter == HumFilterMode::Custom {
             ui.label("Freq:");
-            if ui
+            changed |= ui
                 .add(
                     egui::DragValue::new(&mut filter.hum_freq)
                         .speed(0.1)
                         .clamp_range(20.0..=200.0)
                         .suffix(" Hz"),
                 )
-                .changed()
-            {
-                changed = true;
-            }
+                .changed();
         }
     });
+    changed
+}
 
-    // CRT Flyback notch filter & 40 Hz Subsonic Rumble HPF side-by-side
+fn draw_crt_and_rumble_row(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
     crate::ui::controls::two_columns(ui, |c1, c2| {
         c1.horizontal(|ui| {
-            if ui
+            changed |= ui
                 .checkbox(&mut filter.crt_notch, "15 kHz CRT Line Whine Notch")
                 .on_hover_text(
                     "Eliminates horizontal scanline whine (15.734 kHz NTSC / 15.625 kHz PAL)\n\
                      with a narrow high-Q biquad notch filter.\n\
                      Leaves all surrounding high-frequency game audio intact.",
                 )
-                .changed()
-            {
-                changed = true;
-            }
+                .changed();
             if filter.crt_notch && filter.preset == FilterPreset::Custom {
                 ui.label("Center Freq:");
-                if ui
+                changed |= ui
                     .add(
                         egui::DragValue::new(&mut filter.crt_freq)
                             .speed(1.0)
                             .clamp_range(10000.0..=20000.0)
                             .suffix(" Hz"),
                     )
-                    .changed()
-                {
-                    changed = true;
-                }
+                    .changed();
             }
         });
-
         c2.horizontal(|ui| {
-            if ui
+            changed |= ui
                 .checkbox(&mut filter.rumble_filter, "40 Hz Subsonic Rumble Filter")
                 .on_hover_text(
                     "Cuts ultra-low sub-bass rumble (< 40 Hz) caused by capture card DC offset\n\
                      and power supply line interference.",
                 )
-                .changed()
-            {
-                changed = true;
-            }
+                .changed();
         });
     });
+    changed
+}
 
-    // Dynamic Downward Expander / Noise Gate
+fn draw_noise_gate_row(filter: &mut AudioFilterConfig, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
-        if ui
+        changed |= ui
             .checkbox(&mut filter.gate, "Dynamic Noise Gate (Downward Expander)")
             .on_hover_text(
                 "Silences residual background hiss during loading screens and pauses\n\
                  with smooth 5ms attack and 80ms release (no abrupt clicking).",
             )
-            .changed()
-        {
-            changed = true;
-        }
-
+            .changed();
         if filter.gate {
             ui.label("Threshold:");
-            if ui
+            changed |= ui
                 .add(
                     egui::Slider::new(&mut filter.gate_threshold_db, -70.0..=-30.0).suffix(" dBFS"),
                 )
-                .changed()
-            {
-                changed = true;
-            }
+                .changed();
         }
     });
+    changed
+}
 
+fn draw_active_pipeline_label(filter: &AudioFilterConfig, ui: &mut egui::Ui) {
     if let Some(spec) = filter.build_filter_spec() {
         ui.add_space(2.0);
         ui.label(
@@ -677,9 +714,4 @@ pub fn draw_audio_filter_contents(replay: &mut Replay, ui: &mut egui::Ui) -> boo
                 .color(egui::Color32::from_rgb(180, 180, 180)),
         );
     }
-
-    if changed {
-        replay.sync_audio_filter();
-    }
-    changed
 }

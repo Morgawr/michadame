@@ -1,6 +1,42 @@
 use ffmpeg_next::Packet;
 use std::{collections::VecDeque, sync::Arc};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipWindow {
+    pub seconds: u32,
+    pub requested_end: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioClipRequest {
+    pub window: ClipWindow,
+    pub preroll_us: i64,
+}
+
+pub struct AudioClip {
+    pub packets: Vec<Arc<Encoded>>,
+    pub start: i64,
+    pub end: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrimRange {
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeWindow {
+    start: i64,
+    end: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyframeAnchor {
+    index: usize,
+    start: i64,
+}
+
 #[derive(Clone)]
 pub struct Encoded {
     pub packet: Packet,
@@ -54,16 +90,7 @@ impl History {
     }
     pub fn push(&mut self, packet: Encoded, limit: usize) {
         if packet.video {
-            // With B-frames disabled, packets arrive in presentation order. Hold
-            // the previous picture until this one, without re-encoding duplicates.
-            // Copy-on-write leaves snapshots already owned by a save unchanged.
-            if let Some(previous) = self.packets.iter_mut().rev().find(|p| p.video) {
-                if packet.start > previous.start {
-                    let previous = Arc::make_mut(previous);
-                    previous.end = packet.start;
-                    previous.packet.set_duration(previous.end - previous.start);
-                }
-            }
+            self.extend_previous_video_duration(packet.start);
             self.video_end = self.video_end.max(packet.end);
             self.video_count += 1;
         } else {
@@ -73,6 +100,21 @@ impl History {
         self.bytes += packet.bytes;
         self.packets.push_back(Arc::new(packet));
         self.trim(limit);
+    }
+
+    fn extend_previous_video_duration(&mut self, next_start: i64) {
+        // With B-frames disabled, packets arrive in presentation order. Hold
+        // the previous picture until this one, without re-encoding duplicates.
+        // Copy-on-write leaves snapshots already owned by a save unchanged.
+        let Some(previous) = self.packets.iter_mut().rev().find(|p| p.video) else {
+            return;
+        };
+        if next_start <= previous.start {
+            return;
+        }
+        let previous = Arc::make_mut(previous);
+        previous.end = next_start;
+        previous.packet.set_duration(previous.end - previous.start);
     }
     pub fn clear(&mut self) {
         self.packets.clear();
@@ -134,66 +176,65 @@ impl History {
             .map(|(end, p)| (end - p.start).max(0) as f64 / 1e6)
             .unwrap_or(0.)
     }
-    pub fn clip(&self, seconds: u32, requested_end: i64) -> Option<Vec<Arc<Encoded>>> {
-        let end = self.end()?.min(requested_end);
-        let target = end - seconds as i64 * 1_000_000;
-        // Reverse-scan from the tail to locate the earliest keyframe in `[target, end)`
+    pub fn clip(&self, window: ClipWindow) -> Option<Vec<Arc<Encoded>>> {
+        let end = self.end()?.min(window.requested_end);
+        let target = end - window.seconds as i64 * 1_000_000;
+        let anchor = self.earliest_keyframe_in_window(TimeWindow { start: target, end })?;
+        let scan_start_idx = self.audio_backscan_start(anchor);
+        let packets = collect_window_packets(
+            self.packets.range(scan_start_idx..),
+            TimeWindow {
+                start: anchor.start,
+                end,
+            },
+        );
+        has_decodable_tracks(&packets).then_some(packets)
+    }
+
+    fn earliest_keyframe_in_window(&self, window: TimeWindow) -> Option<KeyframeAnchor> {
+        // Reverse-scan from the tail to locate the earliest keyframe in `[start, end)`
         // without traversing minutes of older GOP packets at the front of the ring.
-        let mut earliest_key: Option<(usize, i64)> = None;
-        for (idx, p) in self.packets.iter().enumerate().rev() {
-            if p.key {
-                if p.start < target {
-                    break;
-                }
-                if p.start < end {
-                    earliest_key = Some((idx, p.start));
-                }
+        let mut earliest: Option<KeyframeAnchor> = None;
+        for (index, packet) in self.packets.iter().enumerate().rev() {
+            if !packet.key {
+                continue;
+            }
+            if packet.start < window.start {
+                break;
+            }
+            if packet.start < window.end {
+                earliest = Some(KeyframeAnchor {
+                    index,
+                    start: packet.start,
+                });
             }
         }
-        let (key_idx, start) = earliest_key?;
+        earliest
+    }
 
+    fn audio_backscan_start(&self, anchor: KeyframeAnchor) -> usize {
         // Audio and video packets are appended independently, so a few audio packets with
-        // `p.start >= start` may reside just before `key_idx`. Step back only until both
-        // tracks are safely earlier than `start`.
-        let mut scan_start_idx = key_idx;
+        // `p.start >= anchor.start` may reside just before `anchor.index`. Step back only
+        // until both tracks are safely earlier than `anchor.start`.
+        let mut scan_start_idx = anchor.index;
         let mut seen_video_before = false;
         let mut seen_audio_before = false;
-        for idx in (0..key_idx).rev() {
+        for idx in (0..anchor.index).rev() {
             let p = &self.packets[idx];
-            if p.start >= start {
+            if p.start >= anchor.start {
                 scan_start_idx = idx;
             } else if p.video {
                 seen_video_before = true;
-            } else if p.start + 1_000_000 < start {
+            } else if p.start + 1_000_000 < anchor.start {
                 seen_audio_before = true;
             }
             if seen_video_before && seen_audio_before {
                 break;
             }
         }
-
-        let packets: Vec<_> = self
-            .packets
-            .range(scan_start_idx..)
-            .filter(|p| p.start >= start && p.start < end && (p.video || p.end <= end))
-            .map(|p| {
-                if p.video && p.end > end {
-                    // A keypress can occur within a held picture. Retain its
-                    // dependencies and shorten only this export's last duration.
-                    let mut clipped = p.as_ref().clone();
-                    clipped.end = end;
-                    clipped.packet.set_duration(end - clipped.start);
-                    Arc::new(clipped)
-                } else {
-                    p.clone()
-                }
-            })
-            .collect();
-        if !packets.iter().any(|p| !p.video) || !packets.iter().any(|p| p.key) {
-            return None;
-        }
-        Some(packets)
+        scan_start_idx
     }
+
     /// Minimum buffered replay duration (5 seconds) required to open the scrub player.
     pub const MIN_SCRUB_DURATION_US: i64 = 5_000_000;
 
@@ -206,68 +247,69 @@ impl History {
         if end - start < Self::MIN_SCRUB_DURATION_US {
             return None;
         }
-        let packets: Vec<_> = self
-            .packets
-            .iter()
-            .filter(|p| p.start >= start && p.start < end && (p.video || p.end <= end))
-            .map(|p| {
-                if p.video && p.end > end {
-                    let mut clipped = p.as_ref().clone();
-                    clipped.end = end;
-                    clipped.packet.set_duration(end - clipped.start);
-                    Arc::new(clipped)
-                } else {
-                    p.clone()
-                }
-            })
-            .collect();
-        if !packets.iter().any(|p| !p.video) || !packets.iter().any(|p| p.key) {
-            return None;
-        }
-        Some(packets)
+        let packets = collect_window_packets(self.packets.iter(), TimeWindow { start, end });
+        has_decodable_tracks(&packets).then_some(packets)
     }
+
     /// Audio packets covering `[end - seconds, end]`, plus `preroll_us` of earlier
-    /// packets so a decoder can settle before the requested start. Returns the
-    /// packets and the requested (clamped) `(start, end)` interval.
-    pub fn audio_clip(
-        &self,
-        seconds: u32,
-        requested_end: i64,
-        preroll_us: i64,
-    ) -> Option<(Vec<Arc<Encoded>>, i64, i64)> {
+    /// packets so a decoder can settle before the requested start.
+    pub fn audio_clip(&self, request: AudioClipRequest) -> Option<AudioClip> {
         if self.audio_count == 0 {
             return None;
         }
-        let end = self.audio_end.min(requested_end);
-        let target = end - seconds as i64 * 1_000_000;
+        let end = self.audio_end.min(request.window.requested_end);
+        let start = end - request.window.seconds as i64 * 1_000_000;
         let packets: Vec<_> = self
             .packets
             .iter()
-            .filter(|p| !p.video && p.end > target - preroll_us && p.start < end)
+            .filter(|p| !p.video && p.end > start - request.preroll_us && p.start < end)
             .cloned()
             .collect();
-        if !packets.iter().any(|p| p.end > target) {
-            return None;
-        }
-        Some((packets, target, end))
+        packets.iter().any(|p| p.end > start).then_some(AudioClip {
+            packets,
+            start,
+            end,
+        })
     }
 }
 
-/// Trims a snapshot of encoded packets to `[rel_start_secs, rel_end_secs]` relative to the
-/// snapshot's initial keyframe timestamp. Starts at the latest keyframe at or before
-/// `rel_start_secs` so the trimmed clip is immediately decodable without re-encoding.
-pub fn trim_packets(
-    packets: &[Arc<Encoded>],
-    rel_start_secs: f64,
-    rel_end_secs: f64,
-) -> Option<Vec<Arc<Encoded>>> {
+fn clamp_packet_end(packet: &Arc<Encoded>, end: i64) -> Arc<Encoded> {
+    if packet.video && packet.end > end {
+        // A keypress can occur within a held picture. Retain its
+        // dependencies and shorten only this export's last duration.
+        let mut clipped = packet.as_ref().clone();
+        clipped.end = end;
+        clipped.packet.set_duration(end - clipped.start);
+        Arc::new(clipped)
+    } else {
+        packet.clone()
+    }
+}
+
+fn collect_window_packets<'a>(
+    packets: impl Iterator<Item = &'a Arc<Encoded>>,
+    window: TimeWindow,
+) -> Vec<Arc<Encoded>> {
+    packets
+        .filter(|p| {
+            p.start >= window.start && p.start < window.end && (p.video || p.end <= window.end)
+        })
+        .map(|p| clamp_packet_end(p, window.end))
+        .collect()
+}
+
+fn has_decodable_tracks(packets: &[Arc<Encoded>]) -> bool {
+    packets.iter().any(|p| !p.video) && packets.iter().any(|p| p.key)
+}
+
+fn resolve_trim_window(packets: &[Arc<Encoded>], range: TrimRange) -> Option<TimeWindow> {
     let base_start = packets.iter().filter(|p| p.key).map(|p| p.start).min()?;
     let snapshot_end = packets.iter().map(|p| p.end).max()?;
     if snapshot_end <= base_start {
         return None;
     }
-    let lo_secs = rel_start_secs.min(rel_end_secs).max(0.0);
-    let hi_secs = rel_end_secs.max(rel_start_secs).max(0.0);
+    let lo_secs = range.start_secs.min(range.end_secs).max(0.0);
+    let hi_secs = range.end_secs.max(range.start_secs).max(0.0);
     let target_start = base_start + (lo_secs * 1_000_000.0).round() as i64;
     let raw_end =
         (base_start + (hi_secs * 1_000_000.0).round() as i64).clamp(base_start + 1, snapshot_end);
@@ -278,32 +320,24 @@ pub fn trim_packets(
         .or_else(|| packets.iter().find(|p| p.key && p.start < raw_end))?
         .start;
     let end = raw_end.max(start + 50_000).min(snapshot_end);
-    let mut trimmed: Vec<_> = packets
-        .iter()
-        .filter(|p| p.start >= start && p.start < end && (p.video || p.end <= end))
-        .map(|p| {
-            if p.video && p.end > end {
-                let mut clipped = p.as_ref().clone();
-                clipped.end = end;
-                clipped.packet.set_duration(end - clipped.start);
-                Arc::new(clipped)
-            } else {
-                p.clone()
-            }
-        })
-        .collect();
+    Some(TimeWindow { start, end })
+}
+
+/// Trims a snapshot of encoded packets to `[start_secs, end_secs]` relative to the
+/// snapshot's initial keyframe timestamp. Starts at the latest keyframe at or before
+/// `start_secs` so the trimmed clip is immediately decodable without re-encoding.
+pub fn trim_packets(packets: &[Arc<Encoded>], range: TrimRange) -> Option<Vec<Arc<Encoded>>> {
+    let window = resolve_trim_window(packets, range)?;
+    let mut trimmed = collect_window_packets(packets.iter(), window);
     if !trimmed.iter().any(|p| !p.video) {
         if let Some(audio_pkt) = packets
             .iter()
-            .find(|p| !p.video && p.end > start && p.start < end)
+            .find(|p| !p.video && p.end > window.start && p.start < window.end)
         {
             trimmed.push(audio_pkt.clone());
         }
     }
-    if !trimmed.iter().any(|p| !p.video) || !trimmed.iter().any(|p| p.key) {
-        return None;
-    }
-    Some(trimmed)
+    has_decodable_tracks(&trimmed).then_some(trimmed)
 }
 
 #[cfg(test)]
@@ -351,7 +385,12 @@ mod tests {
             h.push(packet(t, t % 2 == 0, true, 10), 100000);
             h.push(packet(t, false, false, 10), 100000);
         }
-        let clip = h.clip(5, 10_000_000).unwrap();
+        let clip = h
+            .clip(ClipWindow {
+                seconds: 5,
+                requested_end: 10_000_000,
+            })
+            .unwrap();
         assert!(clip[0].key);
         assert_eq!(clip[0].start, 6_000_000);
         assert!(clip.iter().all(|p| p.end <= 10_000_000));
@@ -363,33 +402,68 @@ mod tests {
         for t in 0..20 {
             h.push(packet(t, false, false, 10), 100000);
         }
-        let (clip, start, end) = h.audio_clip(5, 20_000_000, 1_000_000).unwrap();
+        let AudioClip {
+            packets: clip,
+            start,
+            end,
+        } = h
+            .audio_clip(AudioClipRequest {
+                window: ClipWindow {
+                    seconds: 5,
+                    requested_end: 20_000_000,
+                },
+                preroll_us: 1_000_000,
+            })
+            .unwrap();
         assert_eq!((start, end), (15_000_000, 20_000_000));
         assert!(clip.iter().all(|p| !p.video));
         // One preroll packet ending exactly at the start, then five within the range.
         assert_eq!(clip.first().unwrap().start, 14_000_000);
         assert_eq!(clip.last().unwrap().start, 19_000_000);
         assert_eq!(clip.len(), 6);
-        assert!(History::new(10).audio_clip(5, 1, 0).is_none());
+        assert!(History::new(10)
+            .audio_clip(AudioClipRequest {
+                window: ClipWindow {
+                    seconds: 5,
+                    requested_end: 1,
+                },
+                preroll_us: 0,
+            })
+            .is_none());
     }
     #[test]
     fn audio_absence_cannot_produce_successful_clip() {
         let mut h = History::new(10);
         h.push(packet(0, true, true, 10), 10000);
-        assert!(h.clip(10, 1_000_000).is_none());
+        assert!(h
+            .clip(ClipWindow {
+                seconds: 10,
+                requested_end: 1_000_000,
+            })
+            .is_none());
     }
     #[test]
     fn gap_holds_previous_picture_and_preserves_history_and_existing_save() {
         let mut history = History::new(30);
         history.push(packet(0, true, true, 10), 100000);
         history.push(packet(0, false, false, 10), 100000);
-        let prior_save = history.clip(10, 1_000_000).unwrap();
+        let prior_save = history
+            .clip(ClipWindow {
+                seconds: 10,
+                requested_end: 1_000_000,
+            })
+            .unwrap();
         for t in 1..5 {
             history.push(packet(t, false, false, 10), 100000);
         }
         // No video at t=1..3, much longer than both former reset thresholds.
         history.push(packet(4, true, true, 10), 100000);
-        let recovered = history.clip(10, 5_000_000).unwrap();
+        let recovered = history
+            .clip(ClipWindow {
+                seconds: 10,
+                requested_end: 5_000_000,
+            })
+            .unwrap();
         assert_eq!(recovered[0].start, 0, "Pre-gap history was lost");
         assert_eq!(recovered[0].end, 4_000_000);
         assert_eq!(recovered[0].packet.duration(), 4_000_000);
@@ -404,7 +478,12 @@ mod tests {
             "An in-flight save was mutated"
         );
         // Save request made inside the missing interval still produces a valid clip.
-        let during_gap = history.clip(10, 2_500_000).unwrap();
+        let during_gap = history
+            .clip(ClipWindow {
+                seconds: 10,
+                requested_end: 2_500_000,
+            })
+            .unwrap();
         assert!(during_gap[0].key);
         assert_eq!(during_gap[0].packet.duration(), 2_500_000);
         assert!(during_gap.iter().all(|p| p.end <= 2_500_000));
@@ -438,12 +517,26 @@ mod tests {
         assert_eq!(snap.iter().map(|p| p.end).max().unwrap(), 10_000_000);
 
         // Default full duration trim [0..10]
-        let full = trim_packets(&snap, 0.0, 10.0).unwrap();
+        let full = trim_packets(
+            &snap,
+            TrimRange {
+                start_secs: 0.0,
+                end_secs: 10.0,
+            },
+        )
+        .unwrap();
         assert_eq!(full[0].start, 0);
         assert_eq!(full.iter().map(|p| p.end).max().unwrap(), 10_000_000);
 
         // Custom markers [4.5..8.0] snaps start back to keyframe at 4s and ends at 8s
-        let cut = trim_packets(&snap, 4.5, 8.0).unwrap();
+        let cut = trim_packets(
+            &snap,
+            TrimRange {
+                start_secs: 4.5,
+                end_secs: 8.0,
+            },
+        )
+        .unwrap();
         assert!(cut[0].key);
         assert_eq!(cut[0].start, 4_000_000);
         assert_eq!(cut.iter().map(|p| p.end).max().unwrap(), 8_000_000);
@@ -534,7 +627,10 @@ mod tests {
             (25, epoch + 90_500_000), // Mid-ring clip
             (1, epoch + 10_100_000),  // Too short / edge clip
         ] {
-            let actual = h.clip(secs, req_end);
+            let actual = h.clip(ClipWindow {
+                seconds: secs,
+                requested_end: req_end,
+            });
             let expected = forward_clip_reference(&h, secs, req_end);
             assert_eq!(
                 actual.is_some(),

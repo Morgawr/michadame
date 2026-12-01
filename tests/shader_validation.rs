@@ -19,116 +19,114 @@ fn vtuber_shaders_dir() -> PathBuf {
         .join("shaders")
 }
 
-fn validate_shaders_in_dir(shaders_dir: &Path, validator_bin: &str) -> Result<usize, String> {
+fn ensure_validator_available(validator_bin: &str) -> Result<(), String> {
     match Command::new(validator_bin).arg("--version").output() {
-        Ok(output) if output.status.success() => {}
+        Ok(output) if output.status.success() => Ok(()),
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
-            return Err(format!(
+            Err(format!(
                 "glslangValidator ('{validator_bin}') is required for shader validation, \
                  but '--version' exited with status {}: {stdout} {stderr}",
                 output.status
-            ));
+            ))
         }
-        Err(err) => {
-            return Err(format!(
-                "glslangValidator ('{validator_bin}') is required for shader validation, \
-                 but failed to launch: {err}"
-            ));
-        }
+        Err(err) => Err(format!(
+            "glslangValidator ('{validator_bin}') is required for shader validation, \
+             but failed to launch: {err}"
+        )),
     }
+}
 
-    let entries = std::fs::read_dir(shaders_dir).map_err(|err| {
+fn sorted_dir_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|err| {
         format!(
             "Failed to read shaders directory '{}': {err}",
-            shaders_dir.display()
+            dir.display()
         )
     })?;
-
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| {
-            format!(
-                "Failed to read directory entry in '{}': {err}",
-                shaders_dir.display()
-            )
-        })?;
-        paths.push(entry.path());
-    }
+    let mut paths: Vec<PathBuf> = entries
+        .map(|entry| {
+            entry.map(|e| e.path()).map_err(|err| {
+                format!(
+                    "Failed to read directory entry in '{}': {err}",
+                    dir.display()
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
     paths.sort();
+    Ok(paths)
+}
 
-    let mut failed_shaders = Vec::new();
-    let mut total_count = 0;
-
-    for path in paths {
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("<invalid-utf8>");
-
-        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("glsl") {
-            failed_shaders.push(format!(
-                "Unexpected non-.glsl file in shaders directory: {file_name}"
-            ));
-            continue;
-        }
-
-        let stage = if file_name.starts_with("cs_") {
-            "comp"
-        } else if file_name.starts_with("fs_") {
-            "frag"
-        } else if file_name.starts_with("vs_") {
-            "vert"
-        } else {
-            failed_shaders.push(format!(
-                "Unknown shader stage for file {file_name} (expected cs_, fs_, or vs_ prefix)"
-            ));
-            continue;
-        };
-
-        total_count += 1;
-
-        let output = match Command::new(validator_bin)
-            .arg("-S")
-            .arg(stage)
-            .arg(&path)
-            .output()
-        {
-            Ok(output) => output,
-            Err(err) => {
-                failed_shaders.push(format!(
-                    "Failed to execute {validator_bin} for {file_name}: {err}"
-                ));
-                continue;
-            }
-        };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            failed_shaders.push(format!(
-                "Shader {file_name} failed to compile:\n{stdout}\n{stderr}"
-            ));
-        }
+fn shader_stage_for_name(file_name: &str) -> Option<&'static str> {
+    if file_name.starts_with("cs_") {
+        Some("comp")
+    } else if file_name.starts_with("fs_") {
+        Some("frag")
+    } else if file_name.starts_with("vs_") {
+        Some("vert")
+    } else {
+        None
     }
+}
 
-    if !failed_shaders.is_empty() {
+fn validate_single_shader(path: &Path, validator_bin: &str) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("<invalid-utf8>");
+    if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("glsl") {
         return Err(format!(
-            "{} shaders failed validation:\n\n{}",
-            failed_shaders.len(),
-            failed_shaders.join("\n\n")
+            "Unexpected non-.glsl file in shaders directory: {file_name}"
         ));
     }
+    let stage = shader_stage_for_name(file_name).ok_or_else(|| {
+        format!("Unknown shader stage for file {file_name} (expected cs_, fs_, or vs_ prefix)")
+    })?;
+    let output = Command::new(validator_bin)
+        .args(["-S", stage])
+        .arg(path)
+        .output()
+        .map_err(|err| format!("Failed to execute {validator_bin} for {file_name}: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "Shader {file_name} failed to compile:\n{stdout}\n{stderr}"
+        ));
+    }
+    Ok(())
+}
 
-    if total_count == 0 {
+fn validate_shaders_in_dir(shaders_dir: &Path, validator_bin: &str) -> Result<usize, String> {
+    ensure_validator_available(validator_bin)?;
+    let paths = sorted_dir_paths(shaders_dir)?;
+    let mut validated = 0usize;
+    let failed: Vec<String> = paths
+        .iter()
+        .filter_map(|path| match validate_single_shader(path, validator_bin) {
+            Ok(()) => {
+                validated += 1;
+                None
+            }
+            Err(err) => Some(err),
+        })
+        .collect();
+    if !failed.is_empty() {
+        return Err(format!(
+            "{} shaders failed validation:\n\n{}",
+            failed.len(),
+            failed.join("\n\n")
+        ));
+    }
+    if validated == 0 {
         return Err(format!(
             "No .glsl shaders were found in '{}'",
             shaders_dir.display()
         ));
     }
-
-    Ok(total_count)
+    Ok(validated)
 }
 
 #[test]
@@ -136,17 +134,10 @@ fn test_glsl_shaders_compile() {
     let dir = shaders_dir();
     let total_count =
         validate_shaders_in_dir(&dir, "glslangValidator").expect("Shader validation failed");
-
-    println!(
-        "glslangValidator successfully validated {} shaders.",
-        total_count
-    );
-
     assert!(
         total_count >= EXPECTED_MIN_SHADERS,
         "Expected at least {EXPECTED_MIN_SHADERS} validated shaders, found {total_count}"
     );
-
     let vtuber_dir = vtuber_shaders_dir();
     let vtuber_count = validate_shaders_in_dir(&vtuber_dir, "glslangValidator")
         .expect("VTuber shader validation failed");

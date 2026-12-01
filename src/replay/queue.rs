@@ -101,10 +101,6 @@ impl WorkQueue {
             generation,
         )
     }
-    #[allow(dead_code)]
-    pub fn has_buffer(&self, generation: u64) -> bool {
-        self.generation.load(Ordering::Acquire) == generation && !self.free.is_empty()
-    }
     pub fn submit(
         &self,
         frame: VideoFrame,
@@ -117,7 +113,7 @@ impl WorkQueue {
     pub fn recycle(&self, _generation: u64, rgba: SharedFrameBytes) {
         drop(rgba);
     }
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn recycle_raw(&self, generation: u64, rgba: Vec<u8>) {
         if self.generation.load(Ordering::Acquire) == generation {
             let _ = self.free_tx.try_send(rgba);
@@ -136,7 +132,7 @@ impl WorkQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replay::config::{Rate, ReplayConfig};
+    use crate::replay::config::{FrameSize, Rate, ReplayConfig};
 
     fn setup() -> (WorkQueue, PoolRequest, AtomicU64) {
         let queue = WorkQueue::new();
@@ -160,7 +156,7 @@ mod tests {
     fn frame(queue: &WorkQueue, generation: u64, tick: u8) -> VideoFrame {
         let mut rgba = queue.buffer(generation).unwrap();
         rgba.fill(tick);
-        let rate = Rate::new(60, 1);
+        let rate = Rate::from_fps(60);
         VideoFrame {
             rgba: queue.share_buffer(generation, rgba),
             width: 2,
@@ -276,16 +272,34 @@ mod tests {
     #[test]
     fn queue_memory_scales_with_resolution_and_never_consumes_entire_history_budget() {
         let config = ReplayConfig::default();
-        assert_eq!(config.queue_plan(1920, 1080).unwrap().slots, 32);
-        assert_eq!(config.queue_plan(3840, 2160).unwrap().slots, 8);
+        assert_eq!(
+            config
+                .queue_plan(FrameSize {
+                    width: 1920,
+                    height: 1080
+                })
+                .unwrap()
+                .slots,
+            32
+        );
+        assert_eq!(
+            config
+                .queue_plan(FrameSize {
+                    width: 3840,
+                    height: 2160
+                })
+                .unwrap()
+                .slots,
+            8
+        );
         for budget in [256, 512, 1024, 4096, 32768] {
             let config = ReplayConfig {
                 memory_mib: budget,
                 work_queue_mib: 8192,
                 ..Default::default()
             };
-            for (w, h) in [(640, 480), (1920, 1080), (3840, 2160), (7680, 4320)] {
-                if let Some(plan) = config.queue_plan(w, h) {
+            for (width, height) in [(640, 480), (1920, 1080), (3840, 2160), (7680, 4320)] {
+                if let Some(plan) = config.queue_plan(FrameSize { width, height }) {
                     assert!(plan.slots >= 2 && plan.slots <= MAX_WORK_FRAMES);
                     assert_eq!(plan.queue_bytes, 2 * plan.slots * plan.frame_bytes);
                     assert!(plan.queue_bytes <= config.budget() / 2);
@@ -293,7 +307,17 @@ mod tests {
                 }
             }
         }
-        assert!(config.queue_plan(0, 1080).is_none());
-        assert!(config.queue_plan(u32::MAX, u32::MAX).is_none());
+        assert!(config
+            .queue_plan(FrameSize {
+                width: 0,
+                height: 1080
+            })
+            .is_none());
+        assert!(config
+            .queue_plan(FrameSize {
+                width: u32::MAX,
+                height: u32::MAX
+            })
+            .is_none());
     }
 }

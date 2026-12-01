@@ -1,5 +1,11 @@
-use super::lens::{build_line_text_and_spans, estimate_line_char_em, is_dot_leader_char};
-use super::models::{CenterRotatedBox, Geometry, ParsedLine, TextLayoutWord, WritingDirection};
+use super::lens::{
+    build_line_text_and_spans, estimate_line_char_em, is_dot_leader_char, line_axis_range,
+    LineEmSpec, LineSpanSpec, NormalizedBox,
+};
+use super::models::{
+    CenterRotatedBox, Geometry, ImageSize, ParsedLine, ScaleDimensions, TextLayoutWord,
+    WritingDirection,
+};
 use crossbeam_channel::Sender;
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -15,9 +21,6 @@ pub const CIPD_RESOLVE_URL: &str =
     "https://chrome-infra-packages.appspot.com/prpc/cipd.Repository/ResolveVersion";
 pub const CIPD_DESCRIBE_URL: &str =
     "https://chrome-infra-packages.appspot.com/prpc/cipd.Repository/DescribeInstance";
-#[allow(dead_code)]
-pub const CIPD_DOWNLOAD_URL: &str =
-    "https://chrome-infra-packages.appspot.com/dl/chromium/third_party/screen-ai/linux/+/latest";
 
 pub const DEFAULT_MAX_DIMENSION: u32 = 2048;
 
@@ -30,6 +33,69 @@ pub static SCREEN_AI_READY_PINNED: AtomicBool = AtomicBool::new(false);
 
 const SCREEN_AI_INSTALL_CACHE_TTL: Duration = Duration::from_secs(2);
 static SCREEN_AI_INSTALL_CACHE: OnceLock<Mutex<Option<(PathBuf, Instant, bool)>>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum ModelListSource {
+    FilesListOcr,
+    ManifestJson,
+}
+
+impl ModelListSource {
+    fn label(self) -> &'static str {
+        match self {
+            ModelListSource::FilesListOcr => "files_list_ocr.txt",
+            ModelListSource::ManifestJson => "manifest.json",
+        }
+    }
+}
+
+struct DownloadStreamSpec {
+    version: String,
+    total_bytes: u64,
+}
+
+struct StagingActivationSpec {
+    versions_dir: PathBuf,
+    staging_dir: PathBuf,
+    final_dir: PathBuf,
+    final_name: String,
+    seq: u64,
+}
+
+/// Normalized bounding box together with the original rotation angle reported by Screen AI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormalizedRotatedBox {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub angle_deg: f32,
+}
+
+impl NormalizedRotatedBox {
+    fn as_normalized_box(self) -> NormalizedBox {
+        NormalizedBox {
+            center_x: self.center_x,
+            center_y: self.center_y,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BgraXSample {
+    x0_off: usize,
+    x1_off: usize,
+    wx: u32,
+}
+
+#[derive(Clone, Copy)]
+struct BgraBilinearRow {
+    row0_off: usize,
+    row1_off: usize,
+    wy: u32,
+}
 
 fn screen_ai_install_cache() -> &'static Mutex<Option<(PathBuf, Instant, bool)>> {
     SCREEN_AI_INSTALL_CACHE.get_or_init(|| Mutex::new(None))
@@ -88,25 +154,29 @@ pub fn resolve_screen_ai_directory() -> PathBuf {
     }
 }
 
+fn parse_single_normal_segment(raw: &str) -> Option<&Path> {
+    let ver_id = raw.trim();
+    if ver_id.is_empty() {
+        return None;
+    }
+    let rel = Path::new(ver_id);
+    let is_single_normal = rel.components().count() == 1
+        && rel.components().all(|c| matches!(c, Component::Normal(_)));
+    is_single_normal.then_some(rel)
+}
+
 /// Resolves the active versioned directory inside `dir` (via `active_version` -> `versions/<id>`),
 /// falling back to `dir` itself for legacy flat layouts or when `dir` is already a version directory.
 pub fn resolve_active_version_dir(dir: &Path) -> PathBuf {
     let active_marker = dir.join("active_version");
-    if let Ok(raw) = std::fs::read_to_string(&active_marker) {
-        let ver_id = raw.trim();
-        if !ver_id.is_empty() {
-            let rel = Path::new(ver_id);
-            if rel.components().count() == 1
-                && rel.components().all(|c| matches!(c, Component::Normal(_)))
-            {
-                let version_dir = dir.join("versions").join(rel);
-                if version_dir.is_dir() {
-                    return version_dir;
-                }
-            }
-        }
-    }
-    dir.to_path_buf()
+    let resolved = std::fs::read_to_string(&active_marker)
+        .ok()
+        .and_then(|raw| {
+            let rel = parse_single_normal_segment(&raw)?;
+            let version_dir = dir.join("versions").join(rel);
+            version_dir.is_dir().then_some(version_dir)
+        });
+    resolved.unwrap_or_else(|| dir.to_path_buf())
 }
 
 fn resolve_model_file_path_in_concrete_dir(dir: &Path, rel_path: &str) -> Option<PathBuf> {
@@ -115,20 +185,15 @@ fn resolve_model_file_path_in_concrete_dir(dir: &Path, rel_path: &str) -> Option
         return None;
     }
     let rel = Path::new(trimmed);
-    for comp in rel.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return None;
-        }
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
     }
     let direct = dir.join(rel);
     if direct.is_file() {
         return Some(direct);
     }
     let nested = dir.join("resources").join(rel);
-    if nested.is_file() {
-        return Some(nested);
-    }
-    None
+    nested.is_file().then_some(nested)
 }
 
 /// Resolves a relative model file path inside `screen_ai_dir`, checking the active version
@@ -144,10 +209,7 @@ pub fn resolve_model_file_path(dir: &Path, rel_path: &str) -> Option<PathBuf> {
     None
 }
 
-/// Validates that a concrete Screen AI directory contains a valid ELF `libchromescreenai.so`
-/// and a non-empty `files_list_ocr.txt` (plus optional `manifest.json`) whose listed files
-/// all exist on disk and are non-empty.
-pub fn validate_staged_screen_ai_dir(dir: &Path) -> Result<(), String> {
+fn validate_screen_ai_shared_library(dir: &Path) -> Result<(), String> {
     let so_path =
         resolve_model_file_path_in_concrete_dir(dir, "libchromescreenai.so").ok_or_else(|| {
             format!(
@@ -177,7 +239,33 @@ pub fn validate_staged_screen_ai_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+    Ok(())
+}
 
+fn validate_non_empty_listed_file(
+    dir: &Path,
+    rel_name: &str,
+    source: ModelListSource,
+) -> Result<(), String> {
+    let label = source.label();
+    let resolved = resolve_model_file_path_in_concrete_dir(dir, rel_name).ok_or_else(|| {
+        format!(
+            "File '{rel_name}' listed in {label} is missing in {}",
+            dir.display()
+        )
+    })?;
+    let file_len = std::fs::metadata(&resolved)
+        .map_err(|e| format!("Failed to stat model file {}: {e}", resolved.display()))?
+        .len();
+    if file_len == 0 {
+        return Err(format!(
+            "File '{rel_name}' listed in {label} is empty (0 bytes)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_files_list_ocr(dir: &Path) -> Result<(), String> {
     let list_path =
         resolve_model_file_path_in_concrete_dir(dir, "files_list_ocr.txt").ok_or_else(|| {
             format!(
@@ -188,28 +276,13 @@ pub fn validate_staged_screen_ai_dir(dir: &Path) -> Result<(), String> {
     let list_content = std::fs::read_to_string(&list_path)
         .map_err(|e| format!("Failed to read {}: {e}", list_path.display()))?;
     let mut listed_count = 0usize;
-    for raw_line in list_content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in list_content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         listed_count += 1;
-        let resolved = resolve_model_file_path_in_concrete_dir(dir, line).ok_or_else(|| {
-            format!(
-                "Model file '{}' listed in files_list_ocr.txt is missing in {}",
-                line,
-                dir.display()
-            )
-        })?;
-        let file_len = std::fs::metadata(&resolved)
-            .map_err(|e| format!("Failed to stat model file {}: {e}", resolved.display()))?
-            .len();
-        if file_len == 0 {
-            return Err(format!(
-                "Model file '{}' listed in files_list_ocr.txt is empty (0 bytes)",
-                line
-            ));
-        }
+        validate_non_empty_listed_file(dir, line, ModelListSource::FilesListOcr)?;
     }
     if listed_count == 0 {
         return Err(format!(
@@ -217,52 +290,47 @@ pub fn validate_staged_screen_ai_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
-
-    // If a manifest.json exists in the extracted directory, validate its listed files as well
-    if let Some(manifest_path) = resolve_model_file_path_in_concrete_dir(dir, "manifest.json") {
-        let manifest_raw = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
-        let manifest_val: serde_json::Value = serde_json::from_str(&manifest_raw)
-            .map_err(|e| format!("Invalid JSON in {}: {e}", manifest_path.display()))?;
-        if let Some(files_arr) = manifest_val.get("files").and_then(|v| v.as_array()) {
-            for item in files_arr {
-                let rel_opt = item.as_str().or_else(|| {
-                    item.as_object()
-                        .and_then(|o| o.get("name").or_else(|| o.get("path")))
-                        .and_then(|v| v.as_str())
-                });
-                if let Some(rel_name) = rel_opt {
-                    let clean = rel_name
-                        .trim_start_matches("./")
-                        .trim_start_matches('/')
-                        .strip_prefix("resources/")
-                        .unwrap_or(rel_name);
-                    if clean.is_empty() || clean.starts_with(".cipdpkg") {
-                        continue;
-                    }
-                    let resolved =
-                        resolve_model_file_path_in_concrete_dir(dir, clean).ok_or_else(|| {
-                            format!(
-                                "File '{}' listed in manifest.json is missing in {}",
-                                clean,
-                                dir.display()
-                            )
-                        })?;
-                    let len = std::fs::metadata(&resolved)
-                        .map_err(|e| format!("Failed to stat {}: {e}", resolved.display()))?
-                        .len();
-                    if len == 0 {
-                        return Err(format!(
-                            "File '{}' listed in manifest.json is empty (0 bytes)",
-                            clean
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
     Ok(())
+}
+
+fn extract_manifest_file_name(item: &serde_json::Value) -> Option<&str> {
+    let rel_name = item.as_str().or_else(|| {
+        item.as_object()
+            .and_then(|o| o.get("name").or_else(|| o.get("path")))
+            .and_then(|v| v.as_str())
+    })?;
+    let clean = rel_name
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .strip_prefix("resources/")
+        .unwrap_or(rel_name);
+    (!clean.is_empty() && !clean.starts_with(".cipdpkg")).then_some(clean)
+}
+
+fn validate_optional_manifest_json(dir: &Path) -> Result<(), String> {
+    let Some(manifest_path) = resolve_model_file_path_in_concrete_dir(dir, "manifest.json") else {
+        return Ok(());
+    };
+    let manifest_raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
+    let manifest_val: serde_json::Value = serde_json::from_str(&manifest_raw)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", manifest_path.display()))?;
+    let Some(files_arr) = manifest_val.get("files").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    for clean in files_arr.iter().filter_map(extract_manifest_file_name) {
+        validate_non_empty_listed_file(dir, clean, ModelListSource::ManifestJson)?;
+    }
+    Ok(())
+}
+
+/// Validates that a concrete Screen AI directory contains a valid ELF `libchromescreenai.so`
+/// and a non-empty `files_list_ocr.txt` (plus optional `manifest.json`) whose listed files
+/// all exist on disk and are non-empty.
+pub fn validate_staged_screen_ai_dir(dir: &Path) -> Result<(), String> {
+    validate_screen_ai_shared_library(dir)?;
+    validate_files_list_ocr(dir)?;
+    validate_optional_manifest_json(dir)
 }
 
 fn is_screen_ai_installed_uncached(dir: &Path) -> bool {
@@ -276,16 +344,18 @@ fn is_screen_ai_installed_uncached(dir: &Path) -> bool {
     false
 }
 
+fn lookup_cached_install_status(dir: &Path, now: Instant) -> Option<bool> {
+    let guard = screen_ai_install_cache().lock().ok()?;
+    let (cached_dir, checked_at, result) = guard.as_ref()?;
+    let fresh = cached_dir == dir
+        && now.saturating_duration_since(*checked_at) < SCREEN_AI_INSTALL_CACHE_TTL;
+    fresh.then_some(*result)
+}
+
 fn is_screen_ai_installed_cached(dir: &Path) -> bool {
     let now = Instant::now();
-    if let Ok(guard) = screen_ai_install_cache().lock() {
-        if let Some((ref cached_dir, checked_at, result)) = *guard {
-            if cached_dir == dir
-                && now.saturating_duration_since(checked_at) < SCREEN_AI_INSTALL_CACHE_TTL
-            {
-                return result;
-            }
-        }
+    if let Some(result) = lookup_cached_install_status(dir, now) {
+        return result;
     }
     let installed = is_screen_ai_installed_uncached(dir);
     if let Ok(mut guard) = screen_ai_install_cache().lock() {
@@ -379,7 +449,7 @@ fn write_file_atomically(path: &Path, content: &[u8]) -> Result<(), String> {
 }
 
 /// Saves `ScreenAiMetadata` to `dir/metadata.json` (and the active version directory if distinct).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn save_installed_metadata(dir: &Path, meta: &ScreenAiMetadata) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Failed to create Screen AI directory: {e}"))?;
@@ -413,6 +483,35 @@ pub fn strip_prpc_xssi_prefix(raw: &str) -> &str {
     }
 }
 
+fn parse_single_cipd_version_tag(tag_obj: &serde_json::Value) -> Option<String> {
+    let key_is_version = tag_obj.get("key").and_then(|k| k.as_str()) == Some("version");
+    if key_is_version {
+        if let Some(val) = tag_obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    tag_obj
+        .get("tag")
+        .and_then(|t| t.as_str())
+        .and_then(|s| s.strip_prefix("version:"))
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_cipd_version_from_describe(describe_body: &str) -> Option<String> {
+    let desc_json: serde_json::Value =
+        serde_json::from_str(strip_prpc_xssi_prefix(describe_body)).ok()?;
+    desc_json
+        .get("tags")?
+        .as_array()?
+        .iter()
+        .find_map(parse_single_cipd_version_tag)
+}
+
 /// Parses the JSON bodies from `ResolveVersion` and `DescribeInstance` into `ScreenAiMetadata`.
 pub fn parse_cipd_version_responses(
     resolve_body: &str,
@@ -421,7 +520,6 @@ pub fn parse_cipd_version_responses(
     let resolve_json: serde_json::Value =
         serde_json::from_str(strip_prpc_xssi_prefix(resolve_body))
             .map_err(|e| format!("Failed to parse CIPD ResolveVersion JSON: {e}"))?;
-
     let hex_digest = resolve_json
         .get("instance")
         .and_then(|i| i.get("hexDigest"))
@@ -430,55 +528,23 @@ pub fn parse_cipd_version_responses(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing instance.hexDigest in CIPD ResolveVersion response".to_string())?
         .to_string();
-
-    let mut version = None;
-    if let Some(desc_raw) = describe_body {
-        if let Ok(desc_json) =
-            serde_json::from_str::<serde_json::Value>(strip_prpc_xssi_prefix(desc_raw))
-        {
-            if let Some(tags) = desc_json.get("tags").and_then(|t| t.as_array()) {
-                for tag_obj in tags {
-                    if tag_obj.get("key").and_then(|k| k.as_str()) == Some("version") {
-                        if let Some(val) = tag_obj.get("value").and_then(|v| v.as_str()) {
-                            if !val.is_empty() {
-                                version = Some(val.to_string());
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(tag_str) = tag_obj.get("tag").and_then(|t| t.as_str()) {
-                        if let Some(val) = tag_str.strip_prefix("version:") {
-                            if !val.is_empty() {
-                                version = Some(val.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let resolved_version = version.unwrap_or_else(|| {
-        let short_len = hex_digest.len().min(12);
-        hex_digest[..short_len].to_string()
-    });
-
+    let version = describe_body
+        .and_then(extract_cipd_version_from_describe)
+        .unwrap_or_else(|| hex_digest[..hex_digest.len().min(12)].to_string());
     Ok(ScreenAiMetadata {
-        version: resolved_version,
+        version,
         instance_digest: hex_digest,
     })
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for chunk in bytes.chunks_exact(2) {
-        let hi = (chunk[0] as char).to_digit(16)?;
-        let lo = (chunk[1] as char).to_digit(16)?;
+    for &[hi_b, lo_b] in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = (hi_b as char).to_digit(16)?;
+        let lo = (lo_b as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
@@ -541,6 +607,21 @@ pub fn build_cipd_instance_download_url(meta: &ScreenAiMetadata) -> Result<Strin
     ))
 }
 
+fn post_cipd_json(
+    agent: &ureq::Agent,
+    url: &str,
+    payload: &serde_json::Value,
+) -> Result<String, String> {
+    agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .send_string(&payload.to_string())
+        .map_err(|e| format!("CIPD request to {url} failed: {e}"))?
+        .into_string()
+        .map_err(|e| format!("Failed to read CIPD response from {url}: {e}"))
+}
+
 /// Queries CIPD pRPC endpoints to resolve the latest `chromium/third_party/screen-ai/linux` version.
 pub fn check_remote_screen_ai_version() -> Result<ScreenAiMetadata, String> {
     let agent = ureq::AgentBuilder::new()
@@ -548,25 +629,12 @@ pub fn check_remote_screen_ai_version() -> Result<ScreenAiMetadata, String> {
         .timeout_read(Duration::from_secs(15))
         .timeout_write(Duration::from_secs(10))
         .build();
-
     let resolve_req = serde_json::json!({
         "package": CIPD_PACKAGE,
         "version": "latest"
     });
-
-    let resolve_resp = agent
-        .post(CIPD_RESOLVE_URL)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json")
-        .send_string(&resolve_req.to_string())
-        .map_err(|e| format!("CIPD ResolveVersion request failed: {e}"))?;
-
-    let resolve_body = resolve_resp
-        .into_string()
-        .map_err(|e| format!("Failed to read CIPD ResolveVersion response: {e}"))?;
-
+    let resolve_body = post_cipd_json(&agent, CIPD_RESOLVE_URL, &resolve_req)?;
     let partial = parse_cipd_version_responses(&resolve_body, None)?;
-
     let describe_req = serde_json::json!({
         "package": CIPD_PACKAGE,
         "instance": {
@@ -575,15 +643,7 @@ pub fn check_remote_screen_ai_version() -> Result<ScreenAiMetadata, String> {
         },
         "describeTags": true
     });
-
-    let describe_body = agent
-        .post(CIPD_DESCRIBE_URL)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json")
-        .send_string(&describe_req.to_string())
-        .ok()
-        .and_then(|r| r.into_string().ok());
-
+    let describe_body = post_cipd_json(&agent, CIPD_DESCRIBE_URL, &describe_req).ok();
     parse_cipd_version_responses(&resolve_body, describe_body.as_deref())
 }
 
@@ -632,21 +692,112 @@ impl StagingCleanupGuard {
     }
 }
 
+fn remove_dir_if_empty(dir: &Path) {
+    let is_empty = dir
+        .read_dir()
+        .ok()
+        .is_some_and(|mut it| it.next().is_none());
+    if is_empty {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 impl Drop for StagingCleanupGuard {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_dir_all(&self.staging_dir);
-            if let Some(versions_dir) = self.staging_dir.parent() {
-                if versions_dir
-                    .read_dir()
-                    .ok()
-                    .is_some_and(|mut it| it.next().is_none())
-                {
-                    let _ = std::fs::remove_dir(versions_dir);
-                }
-            }
+        if self.committed {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.staging_dir);
+        if let Some(versions_dir) = self.staging_dir.parent() {
+            remove_dir_if_empty(versions_dir);
         }
     }
+}
+
+fn report_download_progress<F: Fn(String, f32)>(
+    downloaded: u64,
+    spec: &DownloadStreamSpec,
+    progress_cb: &F,
+) {
+    let frac = (downloaded as f32 / spec.total_bytes.max(1) as f32).clamp(0.0, 1.0);
+    let mb_done = downloaded as f32 / (1024.0 * 1024.0);
+    let mb_total = spec.total_bytes as f32 / (1024.0 * 1024.0);
+    progress_cb(
+        format!(
+            "Downloading Chrome Screen AI ({})... {:.1} / {:.1} MB",
+            spec.version, mb_done, mb_total
+        ),
+        0.05 + 0.70 * frac,
+    );
+}
+
+fn stream_download_to_file<R, F>(
+    reader: &mut R,
+    out_file: &mut std::fs::File,
+    spec: &DownloadStreamSpec,
+    progress_cb: &F,
+) -> Result<(), String>
+where
+    R: Read,
+    F: Fn(String, f32),
+{
+    let mut buf = [0u8; 65536];
+    let mut downloaded: u64 = 0;
+    let mut last_report: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Error reading Chrome Screen AI download stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out_file
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Error writing temporary zip file: {e}"))?;
+        downloaded += n as u64;
+        if downloaded - last_report >= 512 * 1024 || downloaded >= spec.total_bytes {
+            last_report = downloaded;
+            report_download_progress(downloaded, spec, progress_cb);
+        }
+    }
+    out_file
+        .flush()
+        .map_err(|e| format!("Failed to flush temporary zip file: {e}"))
+}
+
+fn download_archive_to_temp_file<F>(
+    meta: &ScreenAiMetadata,
+    tmp_zip_path: &Path,
+    progress_cb: &F,
+) -> Result<(), String>
+where
+    F: Fn(String, f32),
+{
+    let download_url = build_cipd_instance_download_url(meta)?;
+    progress_cb(
+        format!("Downloading Chrome Screen AI ({})...", meta.version),
+        0.05,
+    );
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .get(&download_url)
+        .call()
+        .map_err(|e| format!("Failed to download Chrome Screen AI package: {e}"))?;
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(78_000_000);
+    let mut out_file = std::fs::File::create(tmp_zip_path)
+        .map_err(|e| format!("Failed to create temporary zip file: {e}"))?;
+    let mut reader = resp.into_reader();
+    let spec = DownloadStreamSpec {
+        version: meta.version.clone(),
+        total_bytes,
+    };
+    stream_download_to_file(&mut reader, &mut out_file, &spec, progress_cb)
 }
 
 /// Downloads and installs the resolved Chrome Screen AI Linux package from CIPD into `target_dir`
@@ -660,96 +811,78 @@ where
 {
     std::fs::create_dir_all(target_dir)
         .map_err(|e| format!("Failed to create directory {}: {e}", target_dir.display()))?;
-
     progress_cb(
         "Checking latest Chrome Screen AI version...".to_string(),
         0.02,
     );
     let meta = check_remote_screen_ai_version()?;
-    let download_url = build_cipd_instance_download_url(&meta)?;
-
-    progress_cb(
-        format!("Downloading Chrome Screen AI ({})...", meta.version),
-        0.05,
-    );
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(120))
-        .build();
-
-    let resp = agent
-        .get(&download_url)
-        .call()
-        .map_err(|e| format!("Failed to download Chrome Screen AI package: {e}"))?;
-
-    let total_bytes = resp
-        .header("Content-Length")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(78_000_000);
-
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_zip_path = target_dir.join(format!(
         ".screen_ai_download_{}_{}.zip.tmp",
         std::process::id(),
         seq
     ));
-    let download_res = (|| -> Result<(), String> {
-        let mut out_file = std::fs::File::create(&tmp_zip_path)
-            .map_err(|e| format!("Failed to create temporary zip file: {e}"))?;
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; 65536];
-        let mut downloaded: u64 = 0;
-        let mut last_report: u64 = 0;
-
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("Error reading Chrome Screen AI download stream: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            out_file
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Error writing temporary zip file: {e}"))?;
-            downloaded += n as u64;
-
-            if downloaded - last_report >= 512 * 1024 || downloaded >= total_bytes {
-                last_report = downloaded;
-                let frac = (downloaded as f32 / total_bytes.max(1) as f32).clamp(0.0, 1.0);
-                let mb_done = downloaded as f32 / (1024.0 * 1024.0);
-                let mb_total = total_bytes as f32 / (1024.0 * 1024.0);
-                progress_cb(
-                    format!(
-                        "Downloading Chrome Screen AI ({})... {:.1} / {:.1} MB",
-                        meta.version, mb_done, mb_total
-                    ),
-                    0.05 + 0.70 * frac,
-                );
-            }
-        }
-        out_file
-            .flush()
-            .map_err(|e| format!("Failed to flush temporary zip file: {e}"))?;
-        Ok(())
-    })();
-
-    if let Err(e) = download_res {
+    if let Err(e) = download_archive_to_temp_file(&meta, &tmp_zip_path, &progress_cb) {
         let _ = std::fs::remove_file(&tmp_zip_path);
         return Err(e);
     }
-
     progress_cb(
         "Extracting Chrome Screen AI model files...".to_string(),
         0.76,
     );
-
     let install_result = install_screen_ai_archive(&tmp_zip_path, target_dir, &meta, &progress_cb);
     let _ = std::fs::remove_file(&tmp_zip_path);
     install_result?;
-
     progress_cb("Chrome Screen AI local model ready.".to_string(), 1.0);
     Ok(meta)
+}
+
+fn resolve_safe_archive_rel_path(raw_name: &str) -> Result<Option<&Path>, String> {
+    if raw_name.starts_with(".cipdpkg/") || raw_name == ".cipdpkg" {
+        return Ok(None);
+    }
+    let rel_str = raw_name.strip_prefix("resources/").unwrap_or(raw_name);
+    if rel_str.is_empty() {
+        return Ok(None);
+    }
+    let rel_path = Path::new(rel_str);
+    if !rel_path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!(
+            "Refusing to extract unsafe archive entry path: '{raw_name}'"
+        ));
+    }
+    Ok(Some(rel_path))
+}
+
+fn set_so_executable_if_needed(out_path: &Path) {
+    #[cfg(unix)]
+    if out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".so"))
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn write_zip_file_entry<R: Read>(entry: &mut R, out_path: &Path) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
+    }
+    let mut out_file = std::fs::File::create(out_path)
+        .map_err(|e| format!("Failed to create file {}: {e}", out_path.display()))?;
+    std::io::copy(entry, &mut out_file)
+        .map_err(|e| format!("Failed to extract {}: {e}", out_path.display()))?;
+    out_file
+        .flush()
+        .map_err(|e| format!("Failed to flush {}: {e}", out_path.display()))?;
+    set_so_executable_if_needed(out_path);
+    Ok(())
 }
 
 fn extract_zip_into_staging_dir<F>(
@@ -764,79 +897,118 @@ where
         .map_err(|e| format!("Failed to open downloaded zip archive: {e}"))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("Failed to read Chrome Screen AI zip archive: {e}"))?;
-
     let total_entries = archive.len().max(1);
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed to read zip entry #{i}: {e}"))?;
         let raw_name = entry.name().to_string();
-
-        // Skip CIPD internal metadata files under .cipdpkg/
-        if raw_name.starts_with(".cipdpkg/") || raw_name == ".cipdpkg" {
+        let Some(rel_path) = resolve_safe_archive_rel_path(&raw_name)? else {
             continue;
-        }
-
-        // Strip leading "resources/" prefix so model files sit directly in staging_dir
-        let rel_str = raw_name
-            .strip_prefix("resources/")
-            .unwrap_or(raw_name.as_str());
-        if rel_str.is_empty() {
-            continue;
-        }
-
-        let rel_path = Path::new(rel_str);
-        if !rel_path
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return Err(format!(
-                "Refusing to extract unsafe archive entry path: '{raw_name}'"
-            ));
-        }
-
+        };
         let out_path = staging_dir.join(rel_path);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)
                 .map_err(|e| format!("Failed to create directory {}: {e}", out_path.display()))?;
             continue;
         }
-
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
-        }
-
-        let mut out_file = std::fs::File::create(&out_path)
-            .map_err(|e| format!("Failed to create file {}: {e}", out_path.display()))?;
-        std::io::copy(&mut entry, &mut out_file)
-            .map_err(|e| format!("Failed to extract {}: {e}", out_path.display()))?;
-        out_file
-            .flush()
-            .map_err(|e| format!("Failed to flush {}: {e}", out_path.display()))?;
-
-        #[cfg(unix)]
-        if out_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".so"))
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755));
-        }
-
-        let frac = (i + 1) as f32 / total_entries as f32;
-        progress_cb(
-            format!(
-                "Extracting Chrome Screen AI model files ({}/{})...",
-                i + 1,
-                total_entries
-            ),
-            0.76 + 0.22 * frac,
-        );
+        write_zip_file_entry(&mut entry, &out_path)?;
+        let done = i + 1;
+        let msg = format!("Extracting Chrome Screen AI model files ({done}/{total_entries})...");
+        progress_cb(msg, 0.76 + 0.22 * (done as f32 / total_entries as f32));
     }
-
     validate_staged_screen_ai_dir(staging_dir)
+}
+
+fn create_staging_dir(versions_dir: &Path, version_id: &str, seq: u64) -> Result<PathBuf, String> {
+    let staging_dir = versions_dir.join(format!(
+        ".staging-{}-{}-{}",
+        version_id,
+        std::process::id(),
+        seq
+    ));
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "Failed to create staging dir {}: {e}",
+            staging_dir.display()
+        )
+    })?;
+    Ok(staging_dir)
+}
+
+fn write_staged_metadata_files(
+    staging_dir: &Path,
+    meta: &ScreenAiMetadata,
+) -> Result<String, String> {
+    let meta_json = serde_json::to_string_pretty(meta)
+        .map_err(|e| format!("Failed to serialize Screen AI metadata: {e}"))?;
+    std::fs::write(staging_dir.join("metadata.json"), &meta_json)
+        .map_err(|e| format!("Failed to write staged metadata.json: {e}"))?;
+    let cipd_version_json = serde_json::json!({
+        "package_name": CIPD_PACKAGE,
+        "instance_id": meta.instance_digest,
+        "version": meta.version,
+    });
+    let cipd_version_str = serde_json::to_string_pretty(&cipd_version_json)
+        .map_err(|e| format!("Failed to serialize .cipd_version: {e}"))?;
+    std::fs::write(staging_dir.join(".cipd_version"), cipd_version_str)
+        .map_err(|e| format!("Failed to write staged .cipd_version: {e}"))?;
+    Ok(meta_json)
+}
+
+fn resolve_final_version_dir(versions_dir: &Path, version_id: &str, seq: u64) -> (PathBuf, String) {
+    let candidate = versions_dir.join(version_id);
+    let final_dir = if active_pinned_runtime_dir()
+        .as_deref()
+        .is_some_and(|pinned| pinned == candidate.as_path())
+    {
+        versions_dir.join(format!("{version_id}-r{seq}"))
+    } else {
+        candidate
+    };
+    let final_name = final_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(version_id)
+        .to_string();
+    (final_dir, final_name)
+}
+
+fn activate_staged_dir_atomically(spec: &StagingActivationSpec) -> Result<(), String> {
+    let backup_dir = if spec.final_dir.exists() {
+        let bak = spec.versions_dir.join(format!(
+            ".backup-{}-{}-{}",
+            spec.final_name,
+            std::process::id(),
+            spec.seq
+        ));
+        let _ = std::fs::remove_dir_all(&bak);
+        std::fs::rename(&spec.final_dir, &bak).map_err(|e| {
+            format!(
+                "Failed to move existing version dir {} aside: {e}",
+                spec.final_dir.display()
+            )
+        })?;
+        Some(bak)
+    } else {
+        None
+    };
+    if let Err(e) = std::fs::rename(&spec.staging_dir, &spec.final_dir) {
+        if let Some(ref bak) = backup_dir {
+            let _ = std::fs::rename(bak, &spec.final_dir);
+        }
+        return Err(format!(
+            "Failed to atomically activate staged Screen AI directory {}: {e}",
+            spec.final_dir.display()
+        ));
+    }
+    if let Some(bak) = backup_dir {
+        let _ = std::fs::remove_dir_all(bak);
+    }
+    Ok(())
 }
 
 /// Extracts a Chrome Screen AI ZIP archive into a staged versioned subdirectory under `target_dir`,
@@ -855,107 +1027,27 @@ where
     let versions_dir = target_dir.join("versions");
     std::fs::create_dir_all(&versions_dir)
         .map_err(|e| format!("Failed to create {}: {e}", versions_dir.display()))?;
-
     let version_id = sanitize_version_dir_name(meta);
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_dir = versions_dir.join(format!(
-        ".staging-{}-{}-{}",
-        version_id,
-        std::process::id(),
-        seq
-    ));
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-    }
-    std::fs::create_dir_all(&staging_dir).map_err(|e| {
-        format!(
-            "Failed to create staging dir {}: {e}",
-            staging_dir.display()
-        )
-    })?;
-
+    let staging_dir = create_staging_dir(&versions_dir, &version_id, seq)?;
     let mut guard = StagingCleanupGuard::new(staging_dir.clone());
-
     extract_zip_into_staging_dir(zip_path, &staging_dir, progress_cb)?;
-
-    let meta_json = serde_json::to_string_pretty(meta)
-        .map_err(|e| format!("Failed to serialize Screen AI metadata: {e}"))?;
-    std::fs::write(staging_dir.join("metadata.json"), &meta_json)
-        .map_err(|e| format!("Failed to write staged metadata.json: {e}"))?;
-
-    let cipd_version_json = serde_json::json!({
-        "package_name": CIPD_PACKAGE,
-        "instance_id": meta.instance_digest,
-        "version": meta.version,
-    });
-    let cipd_version_str = serde_json::to_string_pretty(&cipd_version_json)
-        .map_err(|e| format!("Failed to serialize .cipd_version: {e}"))?;
-    std::fs::write(staging_dir.join(".cipd_version"), cipd_version_str)
-        .map_err(|e| format!("Failed to write staged .cipd_version: {e}"))?;
-
-    let final_version_dir = versions_dir.join(&version_id);
-
-    // If the exact same version_id directory is currently the pinned runtime directory,
-    // keep that directory intact and use a distinct suffixed version directory.
-    let final_version_dir = if active_pinned_runtime_dir()
-        .as_deref()
-        .is_some_and(|pinned| pinned == final_version_dir.as_path())
-    {
-        versions_dir.join(format!("{version_id}-r{seq}"))
-    } else {
-        final_version_dir
+    let meta_json = write_staged_metadata_files(&staging_dir, meta)?;
+    let (final_dir, final_name) = resolve_final_version_dir(&versions_dir, &version_id, seq);
+    let activation = StagingActivationSpec {
+        versions_dir,
+        staging_dir,
+        final_dir: final_dir.clone(),
+        final_name: final_name.clone(),
+        seq,
     };
-    let final_version_name = final_version_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&version_id)
-        .to_string();
-
-    let backup_dir = if final_version_dir.exists() {
-        let bak = versions_dir.join(format!(
-            ".backup-{}-{}-{}",
-            final_version_name,
-            std::process::id(),
-            seq
-        ));
-        let _ = std::fs::remove_dir_all(&bak);
-        std::fs::rename(&final_version_dir, &bak).map_err(|e| {
-            format!(
-                "Failed to move existing version dir {} aside: {e}",
-                final_version_dir.display()
-            )
-        })?;
-        Some(bak)
-    } else {
-        None
-    };
-
-    if let Err(e) = std::fs::rename(&staging_dir, &final_version_dir) {
-        if let Some(ref bak) = backup_dir {
-            let _ = std::fs::rename(bak, &final_version_dir);
-        }
-        return Err(format!(
-            "Failed to atomically activate staged Screen AI directory {}: {e}",
-            final_version_dir.display()
-        ));
-    }
-
+    activate_staged_dir_atomically(&activation)?;
     guard.commit();
-    if let Some(bak) = backup_dir {
-        let _ = std::fs::remove_dir_all(bak);
-    }
-
-    write_file_atomically(
-        &target_dir.join("active_version"),
-        final_version_name.as_bytes(),
-    )?;
+    write_file_atomically(&target_dir.join("active_version"), final_name.as_bytes())?;
     write_file_atomically(&target_dir.join("metadata.json"), meta_json.as_bytes())?;
-
-    // Only update ACTIVE_MODEL_DIR if no native runtime is currently pinned in this process.
-    update_active_model_dir_if_unpinned(&final_version_dir);
+    update_active_model_dir_if_unpinned(&final_dir);
     invalidate_screen_ai_install_cache();
-
-    Ok(final_version_dir)
+    Ok(final_dir)
 }
 
 #[cfg(test)]
@@ -1135,7 +1227,7 @@ pub fn active_runtime_model_dir() -> PathBuf {
 }
 
 /// Returns the metadata of the Screen AI version currently loaded/pinned in this process, if any.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn active_loaded_screen_ai_metadata() -> Option<ScreenAiMetadata> {
     pinned_runtime_state_lock()
         .read()
@@ -1211,7 +1303,7 @@ pub fn pin_runtime_to_installed_version(model_dir: &Path) -> Result<ActiveRuntim
 }
 
 /// Clears the pinned runtime state (used to simulate process restart in tests).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn reset_pinned_runtime_state() {
     SCREEN_AI_READY_PINNED.store(false, Ordering::Release);
     invalidate_screen_ai_install_cache();
@@ -1220,18 +1312,24 @@ pub fn reset_pinned_runtime_state() {
     }
 }
 
-extern "C" fn get_file_content_size_cb(relative_file_path: *const c_char) -> u32 {
+fn resolve_callback_file_path(relative_file_path: *const c_char) -> Option<PathBuf> {
     if relative_file_path.is_null() {
-        return 0;
+        return None;
     }
-    let Ok(rel_str) = unsafe { CStr::from_ptr(relative_file_path) }.to_str() else {
-        return 0;
-    };
+    let rel_str = unsafe { CStr::from_ptr(relative_file_path) }
+        .to_str()
+        .ok()?;
     let dir = active_runtime_model_dir();
-    let Some(full_path) = resolve_model_file_path_in_concrete_dir(&dir, rel_str)
-        .or_else(|| resolve_model_file_path(&dir, rel_str))
-    else {
-        tracing::warn!("Screen AI requested missing model file size: {}", rel_str);
+    let found = resolve_model_file_path_in_concrete_dir(&dir, rel_str)
+        .or_else(|| resolve_model_file_path(&dir, rel_str));
+    if found.is_none() {
+        tracing::warn!("Screen AI requested missing model file: {}", rel_str);
+    }
+    found
+}
+
+extern "C" fn get_file_content_size_cb(relative_file_path: *const c_char) -> u32 {
+    let Some(full_path) = resolve_callback_file_path(relative_file_path) else {
         return 0;
     };
     std::fs::metadata(full_path)
@@ -1244,20 +1342,10 @@ extern "C" fn get_file_content_cb(
     buffer_size: u32,
     content_buffer: *mut u8,
 ) {
-    if relative_file_path.is_null() || content_buffer.is_null() || buffer_size == 0 {
+    if content_buffer.is_null() || buffer_size == 0 {
         return;
     }
-    let Ok(rel_str) = unsafe { CStr::from_ptr(relative_file_path) }.to_str() else {
-        return;
-    };
-    let dir = active_runtime_model_dir();
-    let Some(full_path) = resolve_model_file_path_in_concrete_dir(&dir, rel_str)
-        .or_else(|| resolve_model_file_path(&dir, rel_str))
-    else {
-        tracing::warn!(
-            "Screen AI requested missing model file content: {}",
-            rel_str
-        );
+    let Some(full_path) = resolve_callback_file_path(relative_file_path) else {
         return;
     };
     let Ok(mut file) = std::fs::File::open(&full_path) else {
@@ -1276,7 +1364,7 @@ extern "C" fn get_file_content_cb(
     }
     // SAFETY: `content_buffer` is non-null and points to at least `buffer_size` writable bytes
     // allocated by `libchromescreenai.so` following `get_file_content_size_cb`, and `file_size <= buffer_size`.
-    let dst = unsafe { std::slice::from_raw_parts_mut(content_buffer as *mut u8, file_size) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(content_buffer, file_size) };
     if let Err(e) = file.read_exact(dst) {
         tracing::warn!(
             "Failed to read Screen AI model file {}: {}",
@@ -1314,88 +1402,97 @@ fn runtime_mutex() -> &'static Mutex<Option<ScreenAiLibrary>> {
     SCREEN_AI_RUNTIME.get_or_init(|| Mutex::new(None))
 }
 
+unsafe fn open_screen_ai_shared_lib(so_path: &Path) -> Result<libloading::Library, String> {
+    #[cfg(unix)]
+    {
+        libloading::os::unix::Library::open(Some(so_path), libc::RTLD_LAZY | libc::RTLD_LOCAL)
+            .map(Into::into)
+            .map_err(|e| format!("Failed to load {}: {e}", so_path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        libloading::Library::new(so_path)
+            .map_err(|e| format!("Failed to load {}: {e}", so_path.display()))
+    }
+}
+
+fn resolve_screen_ai_so_path(pinned_dir: &Path) -> Result<PathBuf, String> {
+    resolve_model_file_path_in_concrete_dir(pinned_dir, "libchromescreenai.so")
+        .or_else(|| resolve_model_file_path(pinned_dir, "libchromescreenai.so"))
+        .ok_or_else(|| {
+            format!(
+                "Chrome Screen AI library not found in {}",
+                pinned_dir.display()
+            )
+        })
+}
+
+fn load_screen_ai_library(pinned_dir: &Path) -> Result<ScreenAiLibrary, String> {
+    let so_path = resolve_screen_ai_so_path(pinned_dir)?;
+    unsafe {
+        let lib = open_screen_ai_shared_lib(&so_path)?;
+        let set_file_content_functions: SetFileContentFunctionsFn = *lib
+            .get(b"SetFileContentFunctions\0")
+            .map_err(|e| format!("Missing SetFileContentFunctions symbol: {e}"))?;
+        let init_ocr_using_callback: InitOCRUsingCallbackFn =
+            *lib.get(b"InitOCRUsingCallback\0")
+                .map_err(|e| format!("Missing InitOCRUsingCallback symbol: {e}"))?;
+        let set_ocr_light_mode: Option<SetOCRLightModeFn> =
+            lib.get(b"SetOCRLightMode\0").ok().map(|s| *s);
+        let get_max_image_dimension: Option<GetMaxImageDimensionFn> =
+            lib.get(b"GetMaxImageDimension\0").ok().map(|s| *s);
+        let perform_ocr: PerformOCRFn = *lib
+            .get(b"PerformOCR\0")
+            .map_err(|e| format!("Missing PerformOCR symbol: {e}"))?;
+        let free_char_array: FreeLibraryAllocatedCharArrayFn = *lib
+            .get(b"FreeLibraryAllocatedCharArray\0")
+            .map_err(|e| format!("Missing FreeLibraryAllocatedCharArray symbol: {e}"))?;
+        Ok(ScreenAiLibrary {
+            _lib: lib,
+            set_file_content_functions,
+            init_ocr_using_callback,
+            set_ocr_light_mode,
+            get_max_image_dimension,
+            perform_ocr,
+            free_char_array,
+            initialized: false,
+            max_dimension: DEFAULT_MAX_DIMENSION,
+        })
+    }
+}
+
+fn initialize_screen_ai_library(runtime: &mut ScreenAiLibrary) -> Result<(), String> {
+    if runtime.initialized {
+        return Ok(());
+    }
+    unsafe {
+        (runtime.set_file_content_functions)(get_file_content_size_cb, get_file_content_cb);
+        if let Some(set_light) = runtime.set_ocr_light_mode {
+            set_light(false);
+        }
+        if !(runtime.init_ocr_using_callback)() {
+            return Err("Chrome Screen AI InitOCRUsingCallback() returned false".to_string());
+        }
+        let queried = runtime.get_max_image_dimension.map(|get_max| get_max());
+        if let Some(d) = queried.filter(|&d| d >= 256) {
+            runtime.max_dimension = d;
+        }
+        runtime.initialized = true;
+    }
+    Ok(())
+}
+
 fn ensure_runtime_loaded_and_initialized(
     guard: &mut Option<ScreenAiLibrary>,
     model_dir: &Path,
 ) -> Result<u32, String> {
     let pin = pin_runtime_to_installed_version(model_dir)?;
-    let pinned_dir = &pin.runtime_dir;
-
     if guard.is_none() {
-        let so_path = resolve_model_file_path_in_concrete_dir(pinned_dir, "libchromescreenai.so")
-            .or_else(|| resolve_model_file_path(pinned_dir, "libchromescreenai.so"))
-            .ok_or_else(|| {
-                format!(
-                    "Chrome Screen AI library not found in {}",
-                    pinned_dir.display()
-                )
-            })?;
-
-        unsafe {
-            #[cfg(unix)]
-            let lib: libloading::Library = libloading::os::unix::Library::open(
-                Some(&so_path),
-                libc::RTLD_LAZY | libc::RTLD_LOCAL,
-            )
-            .map_err(|e| format!("Failed to load {}: {e}", so_path.display()))?
-            .into();
-
-            #[cfg(not(unix))]
-            let lib = libloading::Library::new(&so_path)
-                .map_err(|e| format!("Failed to load {}: {e}", so_path.display()))?;
-
-            let set_file_content_functions: SetFileContentFunctionsFn = *lib
-                .get(b"SetFileContentFunctions\0")
-                .map_err(|e| format!("Missing SetFileContentFunctions symbol: {e}"))?;
-            let init_ocr_using_callback: InitOCRUsingCallbackFn = *lib
-                .get(b"InitOCRUsingCallback\0")
-                .map_err(|e| format!("Missing InitOCRUsingCallback symbol: {e}"))?;
-            let set_ocr_light_mode: Option<SetOCRLightModeFn> =
-                lib.get(b"SetOCRLightMode\0").ok().map(|s| *s);
-            let get_max_image_dimension: Option<GetMaxImageDimensionFn> =
-                lib.get(b"GetMaxImageDimension\0").ok().map(|s| *s);
-            let perform_ocr: PerformOCRFn = *lib
-                .get(b"PerformOCR\0")
-                .map_err(|e| format!("Missing PerformOCR symbol: {e}"))?;
-            let free_char_array: FreeLibraryAllocatedCharArrayFn = *lib
-                .get(b"FreeLibraryAllocatedCharArray\0")
-                .map_err(|e| format!("Missing FreeLibraryAllocatedCharArray symbol: {e}"))?;
-
-            *guard = Some(ScreenAiLibrary {
-                _lib: lib,
-                set_file_content_functions,
-                init_ocr_using_callback,
-                set_ocr_light_mode,
-                get_max_image_dimension,
-                perform_ocr,
-                free_char_array,
-                initialized: false,
-                max_dimension: DEFAULT_MAX_DIMENSION,
-            });
-        }
+        *guard = Some(load_screen_ai_library(&pin.runtime_dir)?);
     }
-
     let runtime = guard.as_mut().unwrap();
-    if !runtime.initialized {
-        unsafe {
-            (runtime.set_file_content_functions)(get_file_content_size_cb, get_file_content_cb);
-            if let Some(set_light) = runtime.set_ocr_light_mode {
-                set_light(false);
-            }
-            if !(runtime.init_ocr_using_callback)() {
-                return Err("Chrome Screen AI InitOCRUsingCallback() returned false".to_string());
-            }
-            if let Some(get_max) = runtime.get_max_image_dimension {
-                let d = get_max();
-                if d >= 256 {
-                    runtime.max_dimension = d;
-                }
-            }
-            runtime.initialized = true;
-        }
-    }
+    initialize_screen_ai_library(runtime)?;
     SCREEN_AI_READY_PINNED.store(true, Ordering::Release);
-
     Ok(runtime.max_dimension)
 }
 
@@ -1410,18 +1507,12 @@ pub fn warmup_screen_ai(model_dir: &Path) -> Result<u32, String> {
     ensure_runtime_loaded_and_initialized(&mut guard, model_dir)
 }
 
-/// Executes local OCR on a top-down `BGRA_8888` image buffer using `libchromescreenai.so`.
-pub fn execute_screen_ai_ocr_bgra(
-    model_dir: &Path,
-    bgra: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Vec<ParsedLine>, String> {
-    if width == 0 || height == 0 {
+fn validate_bgra_buffer(bgra: &[u8], size: ImageSize) -> Result<(), String> {
+    if size.is_empty() {
         return Err("Invalid image dimensions for Screen AI OCR".to_string());
     }
-    let expected_len = (width as usize)
-        .checked_mul(height as usize)
+    let expected_len = (size.width as usize)
+        .checked_mul(size.height as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| "Image dimensions overflow".to_string())?;
     if bgra.len() < expected_len {
@@ -1431,61 +1522,66 @@ pub fn execute_screen_ai_ocr_bgra(
             expected_len
         ));
     }
+    Ok(())
+}
 
+fn run_native_perform_ocr(runtime: &ScreenAiLibrary, bgra: &[u8], size: ImageSize) -> Vec<u8> {
+    let row_bytes = (size.width as usize) * 4;
+    let fake_pixel_ref = FakeSkPixelRef {
+        vtable_ptr: DUMMY_VTABLE.as_ptr() as *const *const c_void,
+        refcount: 1,
+        _pad: 0,
+        f_width: size.width as i32,
+        f_height: size.height as i32,
+        f_pixels: bgra.as_ptr() as *const c_void,
+        f_row_bytes: row_bytes,
+        _extra: [0u8; 64],
+    };
+    let bitmap = SkBitmap {
+        f_pixel_ref: &fake_pixel_ref as *const FakeSkPixelRef,
+        f_pixmap: SkPixmap {
+            f_pixels: bgra.as_ptr() as *const c_void,
+            f_row_bytes: row_bytes,
+            f_info: SkImageInfo {
+                f_color_space: std::ptr::null(),
+                f_color_type: SK_COLOR_TYPE_BGRA_8888,
+                f_alpha_type: SK_ALPHA_TYPE_PREMUL,
+                f_width: size.width as i32,
+                f_height: size.height as i32,
+            },
+        },
+        f_flags: 0,
+    };
+    let mut output_len: u32 = 0;
+    unsafe {
+        let out_ptr = (runtime.perform_ocr)(&bitmap as *const SkBitmap, &mut output_len);
+        if out_ptr.is_null() {
+            return Vec::new();
+        }
+        let bytes = std::slice::from_raw_parts(out_ptr as *const u8, output_len as usize).to_vec();
+        (runtime.free_char_array)(out_ptr);
+        bytes
+    }
+}
+
+/// Executes local OCR on a top-down `BGRA_8888` image buffer using `libchromescreenai.so`.
+pub fn execute_screen_ai_ocr_bgra(
+    model_dir: &Path,
+    bgra: &[u8],
+    size: ImageSize,
+) -> Result<Vec<ParsedLine>, String> {
+    validate_bgra_buffer(bgra, size)?;
     let proto_bytes = {
         let mut guard = runtime_mutex()
             .lock()
             .map_err(|_| "Screen AI mutex poisoned".to_string())?;
         ensure_runtime_loaded_and_initialized(&mut guard, model_dir)?;
-        let runtime = guard.as_ref().unwrap();
-
-        let row_bytes = (width as usize) * 4;
-        let fake_pixel_ref = FakeSkPixelRef {
-            vtable_ptr: DUMMY_VTABLE.as_ptr() as *const *const c_void,
-            refcount: 1,
-            _pad: 0,
-            f_width: width as i32,
-            f_height: height as i32,
-            f_pixels: bgra.as_ptr() as *const c_void,
-            f_row_bytes: row_bytes,
-            _extra: [0u8; 64],
-        };
-
-        let bitmap = SkBitmap {
-            f_pixel_ref: &fake_pixel_ref as *const FakeSkPixelRef,
-            f_pixmap: SkPixmap {
-                f_pixels: bgra.as_ptr() as *const c_void,
-                f_row_bytes: row_bytes,
-                f_info: SkImageInfo {
-                    f_color_space: std::ptr::null(),
-                    f_color_type: SK_COLOR_TYPE_BGRA_8888,
-                    f_alpha_type: SK_ALPHA_TYPE_PREMUL,
-                    f_width: width as i32,
-                    f_height: height as i32,
-                },
-            },
-            f_flags: 0,
-        };
-
-        let mut output_len: u32 = 0;
-        unsafe {
-            let out_ptr = (runtime.perform_ocr)(&bitmap as *const SkBitmap, &mut output_len);
-            if out_ptr.is_null() {
-                Vec::new()
-            } else {
-                let bytes =
-                    std::slice::from_raw_parts(out_ptr as *const u8, output_len as usize).to_vec();
-                (runtime.free_char_array)(out_ptr);
-                bytes
-            }
-        }
+        run_native_perform_ocr(guard.as_ref().unwrap(), bgra, size)
     };
-
     if proto_bytes.is_empty() {
         return Ok(Vec::new());
     }
-
-    parse_visual_annotation_to_lines(&proto_bytes, width, height)
+    parse_visual_annotation_to_lines(&proto_bytes, size)
 }
 
 // ============================================================================
@@ -1494,162 +1590,182 @@ pub fn execute_screen_ai_ocr_bgra(
 
 /// Computes target dimensions for Chrome Screen AI OCR, preserving aspect ratio and
 /// clamping the maximum dimension to `max_dim` (typically `2048`).
-pub fn calculate_screen_ai_target_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
-    if width == 0 || height == 0 {
-        return (0, 0);
+pub fn calculate_screen_ai_target_dimensions(size: ImageSize, max_dim: u32) -> ImageSize {
+    if size.is_empty() {
+        return ImageSize {
+            width: 0,
+            height: 0,
+        };
     }
     let limit = max_dim.max(1);
-    if width <= limit && height <= limit {
-        return (width, height);
+    if size.width <= limit && size.height <= limit {
+        return size;
     }
-    let scale = (limit as f32 / width as f32).min(limit as f32 / height as f32);
-    let target_w = ((width as f32 * scale).round() as u32).max(1);
-    let target_h = ((height as f32 * scale).round() as u32).max(1);
-    (target_w, target_h)
+    let scale = (limit as f32 / size.width as f32).min(limit as f32 / size.height as f32);
+    ImageSize {
+        width: ((size.width as f32 * scale).round() as u32).max(1),
+        height: ((size.height as f32 * scale).round() as u32).max(1),
+    }
+}
+
+fn flip_gl_rgba_to_bgra_same_size(raw_rgba: &[u8], size: ImageSize, out_bgra: &mut [u8]) {
+    let w = size.width as usize;
+    let h = size.height as usize;
+    let row_bytes = w * 4;
+    for dst_y in 0..h {
+        let src_y = h - 1 - dst_y;
+        let src_row = &raw_rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
+        let dst_row = &mut out_bgra[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst_px[0] = src_px[2]; // B
+            dst_px[1] = src_px[1]; // G
+            dst_px[2] = src_px[0]; // R
+            dst_px[3] = 255; // A (opaque)
+        }
+    }
+}
+
+fn downscale_gl_rgba_to_bgra_2x2(raw_rgba: &[u8], dims: ScaleDimensions, out_bgra: &mut [u8]) {
+    let src_stride = (dims.src.width as usize) * 4;
+    let dst_stride = (dims.dst.width as usize) * 4;
+    let src_h = dims.src.height as usize;
+    for dst_y in 0..dims.dst.height as usize {
+        let gl_y0 = src_h - 1 - dst_y * 2;
+        let gl_y1 = gl_y0 - 1;
+        let row0 = &raw_rgba[gl_y0 * src_stride..(gl_y0 + 1) * src_stride];
+        let row1 = &raw_rgba[gl_y1 * src_stride..(gl_y1 + 1) * src_stride];
+        let dst_row = &mut out_bgra[dst_y * dst_stride..(dst_y + 1) * dst_stride];
+        for (dst_x, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x0 = dst_x * 8;
+            let r =
+                (row0[x0] as u32 + row0[x0 + 4] as u32 + row1[x0] as u32 + row1[x0 + 4] as u32 + 2)
+                    >> 2;
+            let g = (row0[x0 + 1] as u32
+                + row0[x0 + 5] as u32
+                + row1[x0 + 1] as u32
+                + row1[x0 + 5] as u32
+                + 2)
+                >> 2;
+            let b = (row0[x0 + 2] as u32
+                + row0[x0 + 6] as u32
+                + row1[x0 + 2] as u32
+                + row1[x0 + 6] as u32
+                + 2)
+                >> 2;
+            *dst_px = [b as u8, g as u8, r as u8, 255];
+        }
+    }
+}
+
+fn build_bgra_bilinear_x_samples(dims: ScaleDimensions) -> Vec<BgraXSample> {
+    let src_w = dims.src.width as usize;
+    let dst_w = dims.dst.width as usize;
+    let max_x_fp = ((src_w.saturating_sub(1)) as i64) * 256;
+    (0..dst_w)
+        .map(|dst_x| {
+            let coord_fp = (((dst_x as i64 * 2 + 1) * src_w as i64 * 128) / dst_w as i64 - 128)
+                .clamp(0, max_x_fp) as usize;
+            let x0 = coord_fp >> 8;
+            let x1 = (x0 + 1).min(src_w - 1);
+            BgraXSample {
+                x0_off: x0 * 4,
+                x1_off: x1 * 4,
+                wx: (coord_fp & 0xFF) as u32,
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn blend_channel_q16(raw_rgba: &[u8], offs: [usize; 4], weights: [u32; 4], ch: usize) -> u8 {
+    let sum = raw_rgba[offs[0] + ch] as u32 * weights[0]
+        + raw_rgba[offs[1] + ch] as u32 * weights[1]
+        + raw_rgba[offs[2] + ch] as u32 * weights[2]
+        + raw_rgba[offs[3] + ch] as u32 * weights[3];
+    ((sum + 32768) >> 16) as u8
+}
+
+fn bilinear_sample_bgra_row(
+    raw_rgba: &[u8],
+    x_samples: &[BgraXSample],
+    row: BgraBilinearRow,
+    dst_row: &mut [u8],
+) {
+    let inv_wy = 256 - row.wy;
+    for (&sample, dst_px) in x_samples
+        .iter()
+        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let inv_wx = 256 - sample.wx;
+        let weights = [
+            inv_wx * inv_wy,
+            sample.wx * inv_wy,
+            inv_wx * row.wy,
+            sample.wx * row.wy,
+        ];
+        let offs = [
+            row.row0_off + sample.x0_off,
+            row.row0_off + sample.x1_off,
+            row.row1_off + sample.x0_off,
+            row.row1_off + sample.x1_off,
+        ];
+        let r = blend_channel_q16(raw_rgba, offs, weights, 0);
+        let g = blend_channel_q16(raw_rgba, offs, weights, 1);
+        let b = blend_channel_q16(raw_rgba, offs, weights, 2);
+        *dst_px = [b, g, r, 255];
+    }
+}
+
+fn bilinear_scale_gl_rgba_to_bgra(raw_rgba: &[u8], dims: ScaleDimensions, out_bgra: &mut [u8]) {
+    let x_samples = build_bgra_bilinear_x_samples(dims);
+    let src_h = dims.src.height as usize;
+    let dst_h = dims.dst.height as usize;
+    let src_stride = (dims.src.width as usize) * 4;
+    let dst_stride = (dims.dst.width as usize) * 4;
+    let max_y_fp = ((src_h.saturating_sub(1)) as i64) * 256;
+    for dst_y in 0..dst_h {
+        let coord_y_fp = (((dst_y as i64 * 2 + 1) * src_h as i64 * 128) / dst_h as i64 - 128)
+            .clamp(0, max_y_fp) as usize;
+        let top_y0 = coord_y_fp >> 8;
+        let top_y1 = (top_y0 + 1).min(src_h - 1);
+        let row = BgraBilinearRow {
+            row0_off: (src_h - 1 - top_y0) * src_stride,
+            row1_off: (src_h - 1 - top_y1) * src_stride,
+            wy: (coord_y_fp & 0xFF) as u32,
+        };
+        let dst_row = &mut out_bgra[dst_y * dst_stride..(dst_y + 1) * dst_stride];
+        bilinear_sample_bgra_row(raw_rgba, &x_samples, row, dst_row);
+    }
 }
 
 /// Single-pass vertical flip (from OpenGL bottom-left origin to top-left origin),
 /// downscale, and `RGBA_8888` -> `BGRA_8888` conversion.
 pub fn convert_and_scale_gl_rgba_to_bgra(
     raw_rgba: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
+    dims: ScaleDimensions,
     out_bgra: &mut Vec<u8>,
 ) {
-    let expected_src = (src_w as usize) * (src_h as usize) * 4;
-    let total_dst = (dst_w as usize) * (dst_h as usize) * 4;
     out_bgra.clear();
-    if raw_rgba.len() < expected_src || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    if dims.src.is_empty() || dims.dst.is_empty() {
         return;
     }
+    let expected_src = (dims.src.width as usize) * (dims.src.height as usize) * 4;
+    if raw_rgba.len() < expected_src {
+        return;
+    }
+    let total_dst = (dims.dst.width as usize) * (dims.dst.height as usize) * 4;
     out_bgra.resize(total_dst, 0);
-
-    let src_w_usize = src_w as usize;
-    let src_h_usize = src_h as usize;
-    let dst_w_usize = dst_w as usize;
-    let dst_h_usize = dst_h as usize;
-
-    if src_w_usize == dst_w_usize && src_h_usize == dst_h_usize {
-        let row_bytes = src_w_usize * 4;
-        for dst_y in 0..dst_h_usize {
-            let src_y = src_h_usize - 1 - dst_y;
-            let src_row = &raw_rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
-            let dst_row = &mut out_bgra[dst_y * row_bytes..(dst_y + 1) * row_bytes];
-            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                dst_px[0] = src_px[2]; // B
-                dst_px[1] = src_px[1]; // G
-                dst_px[2] = src_px[0]; // R
-                dst_px[3] = 255; // A (opaque)
-            }
-        }
-        return;
-    }
-
-    // Fast 2x2 integer box downscaler when halving both axes (e.g. 4096x2048 -> 2048x1024).
-    if src_w_usize == dst_w_usize * 2 && src_h_usize == dst_h_usize * 2 {
-        let src_stride = src_w_usize * 4;
-        let dst_stride = dst_w_usize * 4;
-        for dst_y in 0..dst_h_usize {
-            let top_y0 = dst_y * 2;
-            let gl_y0 = src_h_usize - 1 - top_y0;
-            let gl_y1 = gl_y0 - 1;
-            let row0 = &raw_rgba[gl_y0 * src_stride..(gl_y0 + 1) * src_stride];
-            let row1 = &raw_rgba[gl_y1 * src_stride..(gl_y1 + 1) * src_stride];
-            let dst_row = &mut out_bgra[dst_y * dst_stride..(dst_y + 1) * dst_stride];
-
-            for (dst_x, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
-                let x0 = dst_x * 8;
-                let r = (row0[x0] as u32
-                    + row0[x0 + 4] as u32
-                    + row1[x0] as u32
-                    + row1[x0 + 4] as u32
-                    + 2)
-                    >> 2;
-                let g = (row0[x0 + 1] as u32
-                    + row0[x0 + 5] as u32
-                    + row1[x0 + 1] as u32
-                    + row1[x0 + 5] as u32
-                    + 2)
-                    >> 2;
-                let b = (row0[x0 + 2] as u32
-                    + row0[x0 + 6] as u32
-                    + row1[x0 + 2] as u32
-                    + row1[x0 + 6] as u32
-                    + 2)
-                    >> 2;
-                dst_px[0] = b as u8;
-                dst_px[1] = g as u8;
-                dst_px[2] = r as u8;
-                dst_px[3] = 255;
-            }
-        }
-        return;
-    }
-
-    // Precompute horizontal 24.8 fixed-point bilinear sample offsets & weights once per frame.
-    let src_stride = src_w_usize * 4;
-    let dst_stride = dst_w_usize * 4;
-    let max_x_fp = ((src_w_usize.saturating_sub(1)) as i64) * 256;
-    let mut x_samples: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w_usize);
-    for dst_x in 0..dst_w_usize {
-        let coord_fp = (((dst_x as i64 * 2 + 1) * src_w_usize as i64 * 128) / dst_w_usize as i64
-            - 128)
-            .clamp(0, max_x_fp) as usize;
-        let x0 = coord_fp >> 8;
-        let wx = (coord_fp & 0xFF) as u32;
-        let x1 = (x0 + 1).min(src_w_usize - 1);
-        x_samples.push((x0 * 4, x1 * 4, wx));
-    }
-
-    let max_y_fp = ((src_h_usize.saturating_sub(1)) as i64) * 256;
-    for dst_y in 0..dst_h_usize {
-        let coord_y_fp = (((dst_y as i64 * 2 + 1) * src_h_usize as i64 * 128) / dst_h_usize as i64
-            - 128)
-            .clamp(0, max_y_fp) as usize;
-        let top_y0 = coord_y_fp >> 8;
-        let wy = (coord_y_fp & 0xFF) as u32;
-        let top_y1 = (top_y0 + 1).min(src_h_usize - 1);
-        let inv_wy = 256 - wy;
-
-        let gl_y0 = src_h_usize - 1 - top_y0;
-        let gl_y1 = src_h_usize - 1 - top_y1;
-        let row0 = &raw_rgba[gl_y0 * src_stride..(gl_y0 + 1) * src_stride];
-        let row1 = &raw_rgba[gl_y1 * src_stride..(gl_y1 + 1) * src_stride];
-        let dst_row = &mut out_bgra[dst_y * dst_stride..(dst_y + 1) * dst_stride];
-
-        for (&(x0_off, x1_off, wx), dst_px) in x_samples.iter().zip(dst_row.chunks_exact_mut(4)) {
-            let inv_wx = 256 - wx;
-            let w00 = inv_wx * inv_wy;
-            let w10 = wx * inv_wy;
-            let w01 = inv_wx * wy;
-            let w11 = wx * wy;
-
-            let r = (row0[x0_off] as u32 * w00
-                + row0[x1_off] as u32 * w10
-                + row1[x0_off] as u32 * w01
-                + row1[x1_off] as u32 * w11
-                + 32768)
-                >> 16;
-            let g = (row0[x0_off + 1] as u32 * w00
-                + row0[x1_off + 1] as u32 * w10
-                + row1[x0_off + 1] as u32 * w01
-                + row1[x1_off + 1] as u32 * w11
-                + 32768)
-                >> 16;
-            let b = (row0[x0_off + 2] as u32 * w00
-                + row0[x1_off + 2] as u32 * w10
-                + row1[x0_off + 2] as u32 * w01
-                + row1[x1_off + 2] as u32 * w11
-                + 32768)
-                >> 16;
-
-            dst_px[0] = b as u8;
-            dst_px[1] = g as u8;
-            dst_px[2] = r as u8;
-            dst_px[3] = 255;
-        }
+    if dims.src == dims.dst {
+        flip_gl_rgba_to_bgra_same_size(raw_rgba, dims.src, out_bgra);
+    } else if dims.src.width == dims.dst.width * 2 && dims.src.height == dims.dst.height * 2 {
+        downscale_gl_rgba_to_bgra_2x2(raw_rgba, dims, out_bgra);
+    } else {
+        bilinear_scale_gl_rgba_to_bgra(raw_rgba, dims, out_bgra);
     }
 }
 
@@ -1747,50 +1863,51 @@ pub fn screen_ai_direction_to_writing_direction(dir: i32) -> WritingDirection {
 }
 
 /// Converts a `ScreenAiRect` (top-left `(x, y)` before clockwise rotation by `angle` degrees)
-/// into normalized `(center_x, center_y, screen_width, screen_height, angle_deg)` in `[0.0, 1.0]`.
+/// into a normalized bounding box in `[0.0, 1.0]` together with `angle_deg`.
 pub fn rect_to_normalized_box(
     rect: &ScreenAiRect,
-    img_w: u32,
-    img_h: u32,
-) -> Option<(f32, f32, f32, f32, f32)> {
-    if rect.width <= 0 || rect.height <= 0 || img_w == 0 || img_h == 0 {
+    img_size: ImageSize,
+) -> Option<NormalizedRotatedBox> {
+    if rect.width <= 0 || rect.height <= 0 || img_size.is_empty() {
         return None;
     }
-
     let w_px = rect.width as f32;
     let h_px = rect.height as f32;
     let theta = rect.angle.to_radians();
     let cos_t = theta.cos();
     let sin_t = theta.sin();
-
     let cx_px = rect.x as f32 + 0.5 * w_px * cos_t - 0.5 * h_px * sin_t;
     let cy_px = rect.y as f32 + 0.5 * w_px * sin_t + 0.5 * h_px * cos_t;
-
     let screen_w_px = (w_px * cos_t.abs() + h_px * sin_t.abs()).max(1.0);
     let screen_h_px = (w_px * sin_t.abs() + h_px * cos_t.abs()).max(1.0);
-
-    let cx = cx_px / img_w as f32;
-    let cy = cy_px / img_h as f32;
-    let w = screen_w_px / img_w as f32;
-    let h = screen_h_px / img_h as f32;
-
-    Some((cx, cy, w, h, rect.angle))
+    Some(NormalizedRotatedBox {
+        center_x: cx_px / img_size.width as f32,
+        center_y: cy_px / img_size.height as f32,
+        width: screen_w_px / img_size.width as f32,
+        height: screen_h_px / img_size.height as f32,
+        angle_deg: rect.angle,
+    })
 }
 
-fn normalized_box_to_geometry(cx: f32, cy: f32, w: f32, h: f32) -> Geometry {
+fn normalized_box_to_geometry(bounds: NormalizedBox) -> Geometry {
     Geometry {
         bounding_box: Some(CenterRotatedBox {
-            center_x: cx,
-            center_y: cy,
-            width: w,
-            height: h,
+            center_x: bounds.center_x,
+            center_y: bounds.center_y,
+            width: bounds.width,
+            height: bounds.height,
             rotation_z: 0.0,
             coordinate_type: 0,
         }),
     }
 }
 
-fn union_normalized_boxes(boxes: &[(f32, f32, f32, f32)]) -> Option<(f32, f32, f32, f32)> {
+fn rect_opt_to_geometry(rect: Option<&ScreenAiRect>, img_size: ImageSize) -> Option<Geometry> {
+    rect.and_then(|r| rect_to_normalized_box(r, img_size))
+        .map(|b| normalized_box_to_geometry(b.as_normalized_box()))
+}
+
+fn union_normalized_boxes(boxes: &[NormalizedBox]) -> Option<NormalizedBox> {
     if boxes.is_empty() {
         return None;
     }
@@ -1798,299 +1915,308 @@ fn union_normalized_boxes(boxes: &[(f32, f32, f32, f32)]) -> Option<(f32, f32, f
     let mut min_y = f32::MAX;
     let mut max_x = f32::MIN;
     let mut max_y = f32::MIN;
-    for &(cx, cy, w, h) in boxes {
-        min_x = min_x.min(cx - 0.5 * w);
-        max_x = max_x.max(cx + 0.5 * w);
-        min_y = min_y.min(cy - 0.5 * h);
-        max_y = max_y.max(cy + 0.5 * h);
+    for b in boxes {
+        min_x = min_x.min(b.center_x - 0.5 * b.width);
+        max_x = max_x.max(b.center_x + 0.5 * b.width);
+        min_y = min_y.min(b.center_y - 0.5 * b.height);
+        max_y = max_y.max(b.center_y + 0.5 * b.height);
     }
     if max_x <= min_x || max_y <= min_y {
         return None;
     }
-    let uw = max_x - min_x;
-    let uh = max_y - min_y;
-    Some((min_x + 0.5 * uw, min_y + 0.5 * uh, uw, uh))
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    Some(NormalizedBox {
+        center_x: min_x + 0.5 * width,
+        center_y: min_y + 0.5 * height,
+        width,
+        height,
+    })
+}
+
+fn word_separator_after(word: &ScreenAiWordBox, is_last_word: bool) -> Option<String> {
+    let has_ws_box = word
+        .whitespace_bounding_box
+        .as_ref()
+        .is_some_and(|r| r.width > 0 && r.height > 0);
+    (!is_last_word && (word.has_space_after || has_ws_box)).then(|| " ".to_string())
+}
+
+fn collect_dot_leader_symbol_run(
+    symbols: &[&ScreenAiSymbolBox],
+    start_idx: usize,
+    fallback_rect: Option<&ScreenAiRect>,
+    img_size: ImageSize,
+) -> (TextLayoutWord, usize) {
+    let mut dot_text = String::new();
+    let mut dot_boxes = Vec::new();
+    let mut idx = start_idx;
+    while idx < symbols.len() && symbols[idx].utf8_string.chars().all(is_dot_leader_char) {
+        let cur_sym = symbols[idx];
+        dot_text.push_str(&cur_sym.utf8_string);
+        if let Some(norm) = cur_sym
+            .bounding_box
+            .as_ref()
+            .and_then(|r| rect_to_normalized_box(r, img_size))
+        {
+            dot_boxes.push(norm.as_normalized_box());
+        }
+        idx += 1;
+    }
+    let geometry = union_normalized_boxes(&dot_boxes)
+        .or_else(|| {
+            fallback_rect
+                .and_then(|r| rect_to_normalized_box(r, img_size))
+                .map(NormalizedRotatedBox::as_normalized_box)
+        })
+        .map(normalized_box_to_geometry);
+    let item = TextLayoutWord {
+        id: None,
+        plain_text: dot_text,
+        text_separator: None,
+        geometry,
+    };
+    (item, idx)
+}
+
+fn append_non_empty_symbols(
+    symbols: &[&ScreenAiSymbolBox],
+    fallback_rect: Option<&ScreenAiRect>,
+    img_size: ImageSize,
+    out: &mut Vec<TextLayoutWord>,
+) {
+    let mut s_idx = 0;
+    while s_idx < symbols.len() {
+        let sym = symbols[s_idx];
+        if sym.utf8_string.chars().all(is_dot_leader_char) {
+            let (item, next_idx) =
+                collect_dot_leader_symbol_run(symbols, s_idx, fallback_rect, img_size);
+            out.push(item);
+            s_idx = next_idx;
+        } else {
+            out.push(TextLayoutWord {
+                id: None,
+                plain_text: sym.utf8_string.clone(),
+                text_separator: None,
+                geometry: rect_opt_to_geometry(sym.bounding_box.as_ref(), img_size),
+            });
+            s_idx += 1;
+        }
+    }
+}
+
+fn append_word_symbol_items(
+    word: &ScreenAiWordBox,
+    sep_after: Option<String>,
+    img_size: ImageSize,
+    out: &mut Vec<TextLayoutWord>,
+) {
+    let non_empty_symbols: Vec<&ScreenAiSymbolBox> = word
+        .symbols
+        .iter()
+        .filter(|s| !s.utf8_string.is_empty())
+        .collect();
+    if non_empty_symbols.is_empty() {
+        if !word.utf8_string.is_empty() {
+            out.push(TextLayoutWord {
+                id: None,
+                plain_text: word.utf8_string.clone(),
+                text_separator: sep_after,
+                geometry: rect_opt_to_geometry(word.bounding_box.as_ref(), img_size),
+            });
+        }
+        return;
+    }
+    let start_len = out.len();
+    append_non_empty_symbols(
+        &non_empty_symbols,
+        word.bounding_box.as_ref(),
+        img_size,
+        out,
+    );
+    if out.len() > start_len {
+        out.last_mut().unwrap().text_separator = sep_after;
+    }
 }
 
 /// Converts a `ScreenAiLineBox`'s words and symbols into `Vec<TextLayoutWord>` with screen-space
 /// normalized bounding boxes so [`estimate_line_char_em`] and [`build_line_text_and_spans`] produce
 /// exact per-character spans and dot-leader normalizations.
-fn build_layout_words_for_line(
-    line: &ScreenAiLineBox,
-    img_w: u32,
-    img_h: u32,
-) -> Vec<TextLayoutWord> {
+fn build_layout_words_for_line(line: &ScreenAiLineBox, img_size: ImageSize) -> Vec<TextLayoutWord> {
     let mut out = Vec::new();
-
     if line.words.is_empty() {
         if !line.utf8_string.is_empty() {
-            let geom = line
-                .bounding_box
-                .as_ref()
-                .and_then(|r| rect_to_normalized_box(r, img_w, img_h))
-                .map(|(cx, cy, w, h, _)| normalized_box_to_geometry(cx, cy, w, h));
             out.push(TextLayoutWord {
                 id: None,
                 plain_text: line.utf8_string.clone(),
                 text_separator: None,
-                geometry: geom,
+                geometry: rect_opt_to_geometry(line.bounding_box.as_ref(), img_size),
             });
         }
         return out;
     }
-
     for (w_idx, word) in line.words.iter().enumerate() {
-        let is_last_word = w_idx + 1 == line.words.len();
-        let has_ws_box = word
-            .whitespace_bounding_box
-            .as_ref()
-            .is_some_and(|r| r.width > 0 && r.height > 0);
-        let sep_after = if !is_last_word && (word.has_space_after || has_ws_box) {
-            Some(" ".to_string())
-        } else {
-            None
-        };
-
-        let non_empty_symbols: Vec<&ScreenAiSymbolBox> = word
-            .symbols
-            .iter()
-            .filter(|s| !s.utf8_string.is_empty())
-            .collect();
-
-        if non_empty_symbols.is_empty() {
-            if word.utf8_string.is_empty() {
-                continue;
-            }
-            let geom = word
-                .bounding_box
-                .as_ref()
-                .and_then(|r| rect_to_normalized_box(r, img_w, img_h))
-                .map(|(cx, cy, w, h, _)| normalized_box_to_geometry(cx, cy, w, h));
-            out.push(TextLayoutWord {
-                id: None,
-                plain_text: word.utf8_string.clone(),
-                text_separator: sep_after,
-                geometry: geom,
-            });
-            continue;
-        }
-
-        // Emit per-symbol TextLayoutWords, grouping consecutive dot-leader symbols inside the word
-        // so `normalize_dot_leader_word` can collapse multi-cell ellipsis runs accurately.
-        let start_out_len = out.len();
-        let mut s_idx = 0;
-        while s_idx < non_empty_symbols.len() {
-            let sym = non_empty_symbols[s_idx];
-            let is_dot = sym.utf8_string.chars().all(is_dot_leader_char);
-
-            if is_dot {
-                let mut dot_text = String::new();
-                let mut dot_boxes = Vec::new();
-                while s_idx < non_empty_symbols.len()
-                    && non_empty_symbols[s_idx]
-                        .utf8_string
-                        .chars()
-                        .all(is_dot_leader_char)
-                {
-                    let cur_sym = non_empty_symbols[s_idx];
-                    dot_text.push_str(&cur_sym.utf8_string);
-                    if let Some((cx, cy, w, h, _)) = cur_sym
-                        .bounding_box
-                        .as_ref()
-                        .and_then(|r| rect_to_normalized_box(r, img_w, img_h))
-                    {
-                        dot_boxes.push((cx, cy, w, h));
-                    }
-                    s_idx += 1;
-                }
-                let geom = union_normalized_boxes(&dot_boxes)
-                    .or_else(|| {
-                        word.bounding_box
-                            .as_ref()
-                            .and_then(|r| rect_to_normalized_box(r, img_w, img_h))
-                            .map(|(cx, cy, w, h, _)| (cx, cy, w, h))
-                    })
-                    .map(|(cx, cy, w, h)| normalized_box_to_geometry(cx, cy, w, h));
-                out.push(TextLayoutWord {
-                    id: None,
-                    plain_text: dot_text,
-                    text_separator: None,
-                    geometry: geom,
-                });
-            } else {
-                let geom = sym
-                    .bounding_box
-                    .as_ref()
-                    .and_then(|r| rect_to_normalized_box(r, img_w, img_h))
-                    .map(|(cx, cy, w, h, _)| normalized_box_to_geometry(cx, cy, w, h));
-                out.push(TextLayoutWord {
-                    id: None,
-                    plain_text: sym.utf8_string.clone(),
-                    text_separator: None,
-                    geometry: geom,
-                });
-                s_idx += 1;
-            }
-        }
-
-        if out.len() > start_out_len {
-            if let Some(last_emitted) = out.last_mut() {
-                last_emitted.text_separator = sep_after;
-            }
-        }
+        let sep_after = word_separator_after(word, w_idx + 1 == line.words.len());
+        append_word_symbol_items(word, sep_after, img_size, &mut out);
     }
-
     out
+}
+
+fn resolve_screen_ai_line_box(
+    line: &ScreenAiLineBox,
+    img_size: ImageSize,
+) -> Option<NormalizedRotatedBox> {
+    if let Some(direct) = line
+        .bounding_box
+        .as_ref()
+        .and_then(|r| rect_to_normalized_box(r, img_size))
+    {
+        return Some(direct);
+    }
+    let word_boxes: Vec<NormalizedRotatedBox> = line
+        .words
+        .iter()
+        .filter_map(|w| rect_to_normalized_box(w.bounding_box.as_ref()?, img_size))
+        .collect();
+    let plain_boxes: Vec<NormalizedBox> =
+        word_boxes.iter().map(|b| b.as_normalized_box()).collect();
+    let merged = union_normalized_boxes(&plain_boxes)?;
+    let avg_angle = if word_boxes.is_empty() {
+        0.0
+    } else {
+        word_boxes.iter().map(|b| b.angle_deg).sum::<f32>() / word_boxes.len() as f32
+    };
+    Some(NormalizedRotatedBox {
+        center_x: merged.center_x,
+        center_y: merged.center_y,
+        width: merged.width,
+        height: merged.height,
+        angle_deg: avg_angle,
+    })
+}
+
+fn determine_screen_ai_writing_direction(
+    line: &ScreenAiLineBox,
+    resolved: &NormalizedRotatedBox,
+    layout_words: &[TextLayoutWord],
+) -> WritingDirection {
+    let line_dir = screen_ai_direction_to_writing_direction(line.direction);
+    let words_vertical = !line.words.is_empty()
+        && line
+            .words
+            .iter()
+            .filter(|w| screen_ai_direction_to_writing_direction(w.direction).is_vertical())
+            .count()
+            * 2
+            >= line.words.len();
+    let abs_angle = resolved.angle_deg.abs();
+    let is_rotated_vert = abs_angle > 45.0 && abs_angle < 135.0;
+    let raw_char_count: usize = layout_words
+        .iter()
+        .map(|w| w.plain_text.chars().count())
+        .sum();
+    if line_dir.is_vertical()
+        || words_vertical
+        || is_rotated_vert
+        || (resolved.height > 1.8 * resolved.width && raw_char_count >= 2)
+    {
+        WritingDirection::TopToBottom
+    } else {
+        line_dir
+    }
+}
+
+fn build_screen_ai_line_text_and_spans(
+    layout_words: &[TextLayoutWord],
+    bounds: NormalizedBox,
+    img_size: ImageSize,
+    is_vertical: bool,
+) -> (String, Vec<(f32, f32)>) {
+    let char_em = estimate_line_char_em(
+        layout_words,
+        &LineEmSpec {
+            line_w: bounds.width,
+            line_h: bounds.height,
+            img_size,
+            is_vertical,
+            is_rotated_vert: false,
+        },
+    );
+    build_line_text_and_spans(
+        layout_words,
+        &LineSpanSpec {
+            range: line_axis_range(bounds, is_vertical),
+            char_em,
+            is_vertical,
+            is_rotated_vert: false,
+        },
+    )
+}
+
+fn parse_single_screen_ai_line(
+    line: &ScreenAiLineBox,
+    paragraph_idx: usize,
+    img_size: ImageSize,
+) -> Option<ParsedLine> {
+    let layout_words = build_layout_words_for_line(line, img_size);
+    if layout_words.is_empty() {
+        return None;
+    }
+    let resolved = resolve_screen_ai_line_box(line, img_size)?;
+    let writing_direction = determine_screen_ai_writing_direction(line, &resolved, &layout_words);
+    let bounds = NormalizedBox {
+        center_x: resolved.center_x.clamp(0.0, 1.0),
+        center_y: resolved.center_y.clamp(0.0, 1.0),
+        width: resolved.width.clamp(0.001, 1.0),
+        height: resolved.height.clamp(0.001, 1.0),
+    };
+    let (text, char_spans) = build_screen_ai_line_text_and_spans(
+        &layout_words,
+        bounds,
+        img_size,
+        writing_direction.is_vertical(),
+    );
+    if text.is_empty() {
+        return None;
+    }
+    Some(ParsedLine {
+        text,
+        center_x: bounds.center_x,
+        center_y: bounds.center_y,
+        width: bounds.width,
+        height: bounds.height,
+        paragraph_idx,
+        writing_direction,
+        char_spans,
+    })
 }
 
 /// Decodes a serialized `chrome_screen_ai.VisualAnnotation` protobuf into `Vec<ParsedLine>`.
 pub fn parse_visual_annotation_to_lines(
     proto_bytes: &[u8],
-    width: u32,
-    height: u32,
+    img_size: ImageSize,
 ) -> Result<Vec<ParsedLine>, String> {
-    if proto_bytes.is_empty() || width == 0 || height == 0 {
+    if proto_bytes.is_empty() || img_size.is_empty() {
         return Ok(Vec::new());
     }
-
     let annotation = VisualAnnotation::decode(proto_bytes)
         .map_err(|e| format!("Failed to decode Chrome Screen AI VisualAnnotation protobuf: {e}"))?;
-
-    let mut parsed_lines = Vec::new();
     let mut paragraph_keys: Vec<(i32, i32)> = Vec::new();
-
+    let mut parsed_lines = Vec::new();
     for line in &annotation.lines {
         let p_key = (line.block_id, line.paragraph_id);
-        let p_idx = match paragraph_keys.iter().position(|&k| k == p_key) {
-            Some(idx) => idx,
-            None => {
+        let p_idx = paragraph_keys
+            .iter()
+            .position(|&k| k == p_key)
+            .unwrap_or_else(|| {
                 let idx = paragraph_keys.len();
                 paragraph_keys.push(p_key);
                 idx
-            }
-        };
-
-        let layout_words = build_layout_words_for_line(line, width, height);
-        if layout_words.is_empty() {
-            continue;
+            });
+        if let Some(parsed) = parse_single_screen_ai_line(line, p_idx, img_size) {
+            parsed_lines.push(parsed);
         }
-
-        // Resolve line bounding box from line.bounding_box or union of word boxes
-        let mut resolved_box = line
-            .bounding_box
-            .as_ref()
-            .and_then(|r| rect_to_normalized_box(r, width, height));
-
-        if resolved_box.is_none() {
-            let mut word_boxes = Vec::new();
-            let mut angle_sum = 0.0f32;
-            let mut angle_cnt = 0usize;
-            for w in &line.words {
-                if let Some((cx, cy, bw, bh, ang)) = w
-                    .bounding_box
-                    .as_ref()
-                    .and_then(|r| rect_to_normalized_box(r, width, height))
-                {
-                    word_boxes.push((cx, cy, bw, bh));
-                    angle_sum += ang;
-                    angle_cnt += 1;
-                }
-            }
-            if let Some((cx, cy, uw, uh)) = union_normalized_boxes(&word_boxes) {
-                let avg_ang = if angle_cnt > 0 {
-                    angle_sum / angle_cnt as f32
-                } else {
-                    0.0
-                };
-                resolved_box = Some((cx, cy, uw, uh, avg_ang));
-            }
-        }
-
-        let Some((cx, cy, w, h, angle_deg)) = resolved_box else {
-            continue;
-        };
-
-        let line_dir = screen_ai_direction_to_writing_direction(line.direction);
-        let words_vertical = !line.words.is_empty()
-            && line
-                .words
-                .iter()
-                .filter(|w| screen_ai_direction_to_writing_direction(w.direction).is_vertical())
-                .count()
-                * 2
-                >= line.words.len();
-        let abs_angle = angle_deg.abs();
-        let is_rotated_vert = abs_angle > 45.0 && abs_angle < 135.0;
-        let raw_char_count: usize = layout_words
-            .iter()
-            .map(|w| w.plain_text.chars().count())
-            .sum();
-
-        let writing_direction = if line_dir.is_vertical()
-            || words_vertical
-            || is_rotated_vert
-            || (h > 1.8 * w && raw_char_count >= 2)
-        {
-            WritingDirection::TopToBottom
-        } else {
-            line_dir
-        };
-
-        let is_vertical = writing_direction.is_vertical();
-        let cx_clamped = cx.clamp(0.0, 1.0);
-        let cy_clamped = cy.clamp(0.0, 1.0);
-        let w_clamped = w.clamp(0.001, 1.0);
-        let h_clamped = h.clamp(0.001, 1.0);
-
-        // `rect_to_normalized_box` already projects rotated boxes onto screen axes (w = horizontal,
-        // h = vertical), so pass `is_rotated_vert = false` to avoid double-swapping dimensions.
-        let char_em = estimate_line_char_em(
-            &layout_words,
-            w_clamped,
-            h_clamped,
-            width,
-            height,
-            is_vertical,
-            false,
-        );
-
-        let (line_min, line_max) = if is_vertical {
-            (
-                (cy_clamped - h_clamped * 0.5).clamp(0.0, 1.0),
-                (cy_clamped + h_clamped * 0.5).clamp(0.0, 1.0),
-            )
-        } else {
-            (
-                (cx_clamped - w_clamped * 0.5).clamp(0.0, 1.0),
-                (cx_clamped + w_clamped * 0.5).clamp(0.0, 1.0),
-            )
-        };
-
-        let (line_text, char_spans) = build_line_text_and_spans(
-            &layout_words,
-            line_min,
-            line_max,
-            char_em,
-            is_vertical,
-            false,
-        );
-
-        if line_text.is_empty() {
-            continue;
-        }
-
-        parsed_lines.push(ParsedLine {
-            text: line_text,
-            center_x: cx_clamped,
-            center_y: cy_clamped,
-            width: w_clamped,
-            height: h_clamped,
-            paragraph_idx: p_idx,
-            writing_direction,
-            char_spans,
-        });
     }
-
     Ok(parsed_lines)
 }
 
@@ -2125,18 +2251,22 @@ mod tests {
 
     #[test]
     fn test_calculate_screen_ai_target_dimensions() {
-        assert_eq!(calculate_screen_ai_target_dimensions(0, 1080, 2048), (0, 0));
+        let size = |width, height| ImageSize { width, height };
         assert_eq!(
-            calculate_screen_ai_target_dimensions(1920, 1080, 2048),
-            (1920, 1080)
+            calculate_screen_ai_target_dimensions(size(0, 1080), 2048),
+            size(0, 0)
         );
         assert_eq!(
-            calculate_screen_ai_target_dimensions(3840, 2160, 2048),
-            (2048, 1152)
+            calculate_screen_ai_target_dimensions(size(1920, 1080), 2048),
+            size(1920, 1080)
         );
         assert_eq!(
-            calculate_screen_ai_target_dimensions(1200, 2400, 2048),
-            (1024, 2048)
+            calculate_screen_ai_target_dimensions(size(3840, 2160), 2048),
+            size(2048, 1152)
+        );
+        assert_eq!(
+            calculate_screen_ai_target_dimensions(size(1200, 2400), 2048),
+            size(1024, 2048)
         );
     }
 
@@ -2150,7 +2280,15 @@ mod tests {
             0, 0, 255, 255, 255, 255, 0, 255, // top row
         ];
         let mut out_bgra = Vec::new();
-        convert_and_scale_gl_rgba_to_bgra(&raw_rgba, 2, 2, 2, 2, &mut out_bgra);
+        let sz = ImageSize {
+            width: 2,
+            height: 2,
+        };
+        convert_and_scale_gl_rgba_to_bgra(
+            &raw_rgba,
+            ScaleDimensions { src: sz, dst: sz },
+            &mut out_bgra,
+        );
 
         // Top row in output should be GL row 1 in BGRA order:
         // blue -> [255, 0, 0, 255], yellow -> [0, 255, 255, 255]
@@ -2175,11 +2313,18 @@ mod tests {
             height: 40,
             angle: 0.0,
         };
-        let (cx, cy, w, h, _) = rect_to_normalized_box(&h_rect, 1000, 500).unwrap();
-        assert!((cx - 0.20).abs() < 1e-5);
-        assert!((cy - 0.14).abs() < 1e-5);
-        assert!((w - 0.20).abs() < 1e-5);
-        assert!((h - 0.08).abs() < 1e-5);
+        let hb = rect_to_normalized_box(
+            &h_rect,
+            ImageSize {
+                width: 1000,
+                height: 500,
+            },
+        )
+        .unwrap();
+        assert!((hb.center_x - 0.20).abs() < 1e-5);
+        assert!((hb.center_y - 0.14).abs() < 1e-5);
+        assert!((hb.width - 0.20).abs() < 1e-5);
+        assert!((hb.height - 0.08).abs() < 1e-5);
 
         // Vertical rect rotated 90 degrees clockwise at (298, 55) with w=325 (vertical length),
         // h=47 (horizontal column thickness) on 400x600 image
@@ -2190,11 +2335,18 @@ mod tests {
             height: 47,
             angle: 90.0,
         };
-        let (vcx, vcy, vw, vh, _) = rect_to_normalized_box(&v_rect, 400, 600).unwrap();
-        assert!((vcx - 274.5 / 400.0).abs() < 1e-4);
-        assert!((vcy - 217.5 / 600.0).abs() < 1e-4);
-        assert!((vw - 47.0 / 400.0).abs() < 1e-4);
-        assert!((vh - 325.0 / 600.0).abs() < 1e-4);
+        let vb = rect_to_normalized_box(
+            &v_rect,
+            ImageSize {
+                width: 400,
+                height: 600,
+            },
+        )
+        .unwrap();
+        assert!((vb.center_x - 274.5 / 400.0).abs() < 1e-4);
+        assert!((vb.center_y - 217.5 / 600.0).abs() < 1e-4);
+        assert!((vb.width - 47.0 / 400.0).abs() < 1e-4);
+        assert!((vb.height - 325.0 / 600.0).abs() < 1e-4);
     }
 
     #[test]
@@ -2268,7 +2420,14 @@ mod tests {
         let mut buf = Vec::new();
         annotation.encode(&mut buf).unwrap();
 
-        let lines = parse_visual_annotation_to_lines(&buf, 1000, 500).unwrap();
+        let lines = parse_visual_annotation_to_lines(
+            &buf,
+            ImageSize {
+                width: 1000,
+                height: 500,
+            },
+        )
+        .unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].writing_direction, WritingDirection::LeftToRight);
         assert_eq!(lines[0].text, "……テスト");
@@ -2343,7 +2502,14 @@ mod tests {
         let mut buf = Vec::new();
         annotation.encode(&mut buf).unwrap();
 
-        let lines = parse_visual_annotation_to_lines(&buf, 400, 600).unwrap();
+        let lines = parse_visual_annotation_to_lines(
+            &buf,
+            ImageSize {
+                width: 400,
+                height: 600,
+            },
+        )
+        .unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].writing_direction, WritingDirection::TopToBottom);
         assert_eq!(lines[1].writing_direction, WritingDirection::TopToBottom);
@@ -2687,8 +2853,15 @@ mod tests {
             bgra.push(255);
         }
 
-        let lines = execute_screen_ai_ocr_bgra(&model_dir, &bgra, w, h)
-            .expect("Failed to execute Screen AI OCR");
+        let lines = execute_screen_ai_ocr_bgra(
+            &model_dir,
+            &bgra,
+            ImageSize {
+                width: w,
+                height: h,
+            },
+        )
+        .expect("Failed to execute Screen AI OCR");
         assert!(
             !lines.is_empty(),
             "Expected local Screen AI OCR to detect text"
@@ -2777,7 +2950,20 @@ mod tests {
         }
 
         let mut out_2x2 = Vec::new();
-        convert_and_scale_gl_rgba_to_bgra(&gl_4x4, 4, 4, 2, 2, &mut out_2x2);
+        convert_and_scale_gl_rgba_to_bgra(
+            &gl_4x4,
+            ScaleDimensions {
+                src: ImageSize {
+                    width: 4,
+                    height: 4,
+                },
+                dst: ImageSize {
+                    width: 2,
+                    height: 2,
+                },
+            },
+            &mut out_2x2,
+        );
         assert_eq!(out_2x2.len(), 2 * 2 * 4);
         // Top-left pixel (idx 0..4) in BGRA = [150, 100, 50, 255]
         assert_eq!(&out_2x2[0..4], &[150, 100, 50, 255]);
@@ -2786,13 +2972,26 @@ mod tests {
 
         // 2. Non-power-of-two >2048p fixed-point bilinear downscale (e.g. 6x6 -> 4x4, and 3840x2160 -> 2048x1152 uniform check)
         let mut gl_uniform = vec![0u8; 60 * 36 * 4];
-        for px in gl_uniform.chunks_exact_mut(4) {
-            px.copy_from_slice(&[33, 77, 199, 255]);
+        for px in gl_uniform.as_chunks_mut::<4>().0 {
+            *px = [33, 77, 199, 255];
         }
         let mut out_scaled = Vec::new();
-        convert_and_scale_gl_rgba_to_bgra(&gl_uniform, 60, 36, 32, 19, &mut out_scaled);
+        convert_and_scale_gl_rgba_to_bgra(
+            &gl_uniform,
+            ScaleDimensions {
+                src: ImageSize {
+                    width: 60,
+                    height: 36,
+                },
+                dst: ImageSize {
+                    width: 32,
+                    height: 19,
+                },
+            },
+            &mut out_scaled,
+        );
         assert_eq!(out_scaled.len(), 32 * 19 * 4);
-        for px in out_scaled.chunks_exact(4) {
+        for px in out_scaled.as_chunks::<4>().0 {
             assert_eq!(px, &[199, 77, 33, 255]);
         }
     }

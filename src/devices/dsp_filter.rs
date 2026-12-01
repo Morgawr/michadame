@@ -2,6 +2,14 @@ use anyhow::{Context, Result};
 use ff::{format, frame};
 use ffmpeg_next as ff;
 use std::collections::VecDeque;
+use std::ffi::CStr;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BiquadSpec {
+    pub freq_hz: f32,
+    pub q: f32,
+    pub sample_rate_hz: f32,
+}
 
 #[derive(Clone, Debug)]
 pub struct Biquad {
@@ -15,9 +23,10 @@ pub struct Biquad {
 }
 
 impl Biquad {
-    pub fn notch(f0: f32, q: f32, fs: f32) -> Self {
-        let w0 = 2.0 * std::f32::consts::PI * (f0 / fs).clamp(0.0001, 0.499);
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
+    pub fn notch(spec: BiquadSpec) -> Self {
+        let w0 =
+            2.0 * std::f32::consts::PI * (spec.freq_hz / spec.sample_rate_hz).clamp(0.0001, 0.499);
+        let alpha = w0.sin() / (2.0 * spec.q.max(0.1));
         let cos_w0 = w0.cos();
 
         let b0 = 1.0;
@@ -38,9 +47,10 @@ impl Biquad {
         }
     }
 
-    pub fn highpass(f0: f32, q: f32, fs: f32) -> Self {
-        let w0 = 2.0 * std::f32::consts::PI * (f0 / fs).clamp(0.0001, 0.499);
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
+    pub fn highpass(spec: BiquadSpec) -> Self {
+        let w0 =
+            2.0 * std::f32::consts::PI * (spec.freq_hz / spec.sample_rate_hz).clamp(0.0001, 0.499);
+        let alpha = w0.sin() / (2.0 * spec.q.max(0.1));
         let cos_w0 = w0.cos();
 
         let b0 = (1.0 + cos_w0) * 0.5;
@@ -61,9 +71,10 @@ impl Biquad {
         }
     }
 
-    pub fn lowpass(f0: f32, q: f32, fs: f32) -> Self {
-        let w0 = 2.0 * std::f32::consts::PI * (f0 / fs).clamp(0.0001, 0.499);
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
+    pub fn lowpass(spec: BiquadSpec) -> Self {
+        let w0 =
+            2.0 * std::f32::consts::PI * (spec.freq_hz / spec.sample_rate_hz).clamp(0.0001, 0.499);
+        let alpha = w0.sin() / (2.0 * spec.q.max(0.1));
         let cos_w0 = w0.cos();
 
         let b0 = (1.0 - cos_w0) * 0.5;
@@ -124,19 +135,27 @@ pub struct Lr4Crossover {
 
 impl Lr4Crossover {
     pub fn new(fc: f32, fs: f32) -> Self {
-        let q = 1.0 / std::f32::consts::SQRT_2; // 0.70710677
+        let spec = BiquadSpec {
+            freq_hz: fc,
+            q: 1.0 / std::f32::consts::SQRT_2,
+            sample_rate_hz: fs,
+        };
         Self {
-            lp1: Biquad::lowpass(fc, q, fs),
-            lp2: Biquad::lowpass(fc, q, fs),
-            hp1: Biquad::highpass(fc, q, fs),
-            hp2: Biquad::highpass(fc, q, fs),
+            lp1: Biquad::lowpass(spec),
+            lp2: Biquad::lowpass(spec),
+            hp1: Biquad::highpass(spec),
+            hp2: Biquad::highpass(spec),
         }
     }
 
     pub fn update_crossover(&mut self, fc: f32, fs: f32) {
-        let q = 1.0 / std::f32::consts::SQRT_2;
-        let lp = Biquad::lowpass(fc, q, fs);
-        let hp = Biquad::highpass(fc, q, fs);
+        let spec = BiquadSpec {
+            freq_hz: fc,
+            q: 1.0 / std::f32::consts::SQRT_2,
+            sample_rate_hz: fs,
+        };
+        let lp = Biquad::lowpass(spec);
+        let hp = Biquad::highpass(spec);
         self.lp1.update_coeffs_from(&lp);
         self.lp2.update_coeffs_from(&lp);
         self.hp1.update_coeffs_from(&hp);
@@ -158,6 +177,15 @@ impl Lr4Crossover {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct DownwardExpanderConfig {
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub sample_rate_hz: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct DownwardExpander {
     threshold_linear: f32,
@@ -168,17 +196,18 @@ pub struct DownwardExpander {
 }
 
 impl DownwardExpander {
-    pub fn new(threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32, fs: f32) -> Self {
-        let threshold_linear = 10.0f32.powf(threshold_db.clamp(-80.0, -10.0) / 20.0);
-        let attack_sec = (attack_ms.max(0.5) * 0.001).max(1.0 / fs);
-        let release_sec = (release_ms.max(1.0) * 0.001).max(1.0 / fs);
+    pub fn new(config: DownwardExpanderConfig) -> Self {
+        let fs = config.sample_rate_hz;
+        let threshold_linear = 10.0f32.powf(config.threshold_db.clamp(-80.0, -10.0) / 20.0);
+        let attack_sec = (config.attack_ms.max(0.5) * 0.001).max(1.0 / fs);
+        let release_sec = (config.release_ms.max(1.0) * 0.001).max(1.0 / fs);
 
         let attack_coeff = (-1.0 / (attack_sec * fs)).exp();
         let release_coeff = (-1.0 / (release_sec * fs)).exp();
 
         Self {
             threshold_linear,
-            ratio: ratio.clamp(1.5, 16.0),
+            ratio: config.ratio.clamp(1.5, 16.0),
             attack_coeff,
             release_coeff,
             env: [0.0; 2],
@@ -226,9 +255,15 @@ impl DownwardExpander {
 const DEFAULT_DSP_BUFFER_FRAMES: usize = 2048;
 const DEFAULT_DSP_CHANNELS: usize = 2;
 
+#[derive(Clone, Copy, Debug)]
+struct DspBufferGeometry {
+    buffer_size: usize,
+    channels: usize,
+}
+
 #[inline]
-fn dsp_fifo_capacity(buffer_size: usize, channels: usize) -> usize {
-    buffer_size.max(DEFAULT_DSP_BUFFER_FRAMES) * channels.max(DEFAULT_DSP_CHANNELS) * 4
+fn dsp_fifo_capacity(geom: DspBufferGeometry) -> usize {
+    geom.buffer_size.max(DEFAULT_DSP_BUFFER_FRAMES) * geom.channels.max(DEFAULT_DSP_CHANNELS) * 4
 }
 
 #[inline]
@@ -268,7 +303,11 @@ impl RnnoiseStream {
     }
 
     pub fn with_buffer_size(buffer_size: usize) -> Self {
-        let cap = dsp_fifo_capacity(buffer_size, DEFAULT_DSP_CHANNELS).max(Self::FRAME_SIZE * 4);
+        let cap = dsp_fifo_capacity(DspBufferGeometry {
+            buffer_size,
+            channels: DEFAULT_DSP_CHANNELS,
+        })
+        .max(Self::FRAME_SIZE * 4);
         let mut stream = Self {
             left: nnnoiseless::DenoiseState::new(),
             right: nnnoiseless::DenoiseState::new(),
@@ -296,25 +335,24 @@ impl RnnoiseStream {
         self.prime();
     }
 
-    pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
-        if channels == 0 || samples.is_empty() {
+    fn enqueue_interleaved(&mut self, samples: &[f32], channels: usize) {
+        if channels == 1 {
+            self.in_l.extend(
+                samples
+                    .iter()
+                    .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0)),
+            );
             return;
         }
-
-        if channels == 1 {
-            for &s in samples.iter() {
-                let scaled = (s * 32767.0).clamp(-32768.0, 32767.0);
-                self.in_l.push_back(scaled);
-            }
-        } else {
-            for frame in samples.chunks_exact(channels) {
-                let s_l = (frame[0] * 32767.0).clamp(-32768.0, 32767.0);
-                let s_r = (frame[1] * 32767.0).clamp(-32768.0, 32767.0);
-                self.in_l.push_back(s_l);
-                self.in_r.push_back(s_r);
-            }
+        for frame in samples.chunks_exact(channels) {
+            self.in_l
+                .push_back((frame[0] * 32767.0).clamp(-32768.0, 32767.0));
+            self.in_r
+                .push_back((frame[1] * 32767.0).clamp(-32768.0, 32767.0));
         }
+    }
 
+    fn process_queued_frames(&mut self, channels: usize) {
         let mut block_in_l = [0.0f32; Self::FRAME_SIZE];
         let mut block_in_r = [0.0f32; Self::FRAME_SIZE];
         let mut block_out_l = [0.0f32; Self::FRAME_SIZE];
@@ -322,33 +360,56 @@ impl RnnoiseStream {
 
         while self.in_l.len() >= Self::FRAME_SIZE {
             pop_deque_slice(&mut self.in_l, &mut block_in_l);
-            if channels > 1 {
-                pop_deque_slice(&mut self.in_r, &mut block_in_r);
-            }
-
             self.left.process_frame(&mut block_out_l, &block_in_l);
             self.out_l.extend(&block_out_l);
 
             if channels > 1 {
+                pop_deque_slice(&mut self.in_r, &mut block_in_r);
                 self.right.process_frame(&mut block_out_r, &block_in_r);
                 self.out_r.extend(&block_out_r);
             }
         }
+    }
 
+    fn dequeue_interleaved(&mut self, samples: &mut [f32], channels: usize) {
         if channels == 1 {
             for s in samples.iter_mut() {
                 let val = self.out_l.pop_front().unwrap_or(0.0);
                 *s = (val / 32767.0).clamp(-1.0, 1.0);
             }
-        } else {
-            for frame in samples.chunks_exact_mut(channels) {
-                let l = self.out_l.pop_front().unwrap_or(0.0);
-                let r = self.out_r.pop_front().unwrap_or(0.0);
-                frame[0] = (l / 32767.0).clamp(-1.0, 1.0);
-                frame[1] = (r / 32767.0).clamp(-1.0, 1.0);
-            }
+            return;
+        }
+        for frame in samples.chunks_exact_mut(channels) {
+            let l = self.out_l.pop_front().unwrap_or(0.0);
+            let r = self.out_r.pop_front().unwrap_or(0.0);
+            frame[0] = (l / 32767.0).clamp(-1.0, 1.0);
+            frame[1] = (r / 32767.0).clamp(-1.0, 1.0);
         }
     }
+
+    pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
+        if channels == 0 || samples.is_empty() {
+            return;
+        }
+        self.enqueue_interleaved(samples, channels);
+        self.process_queued_frames(channels);
+        self.dequeue_interleaved(samples, channels);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AfftdnParams {
+    pub sample_rate: u32,
+    pub nr_db: f32,
+    pub nf_db: f32,
+    pub track_noise: bool,
+    pub gain_smooth: u32,
+}
+
+struct AfftdnGraphHandles {
+    graph: ff::filter::Graph,
+    in_ctx: *mut ff::sys::AVFilterContext,
+    out_ctx: *mut ff::sys::AVFilterContext,
 }
 
 pub struct FfmpegAfftdnStream {
@@ -357,11 +418,7 @@ pub struct FfmpegAfftdnStream {
     out_ctx: *mut ff::sys::AVFilterContext,
     in_frame: frame::Audio,
     out_frame: frame::Audio,
-    sample_rate: u32,
-    nr_db: f32,
-    nf_db: f32,
-    track_noise: bool,
-    gain_smooth: u32,
+    params: AfftdnParams,
     pts: i64,
     frame_size: usize,
     buffer_size: usize,
@@ -389,32 +446,19 @@ impl FfmpegAfftdnStream {
     }
 
     #[cfg(test)]
-    pub fn new(
-        sample_rate: u32,
-        nr_db: f32,
-        nf_db: f32,
-        track_noise: bool,
-        gain_smooth: u32,
-    ) -> Result<Self> {
-        Self::with_buffer_size(
-            sample_rate,
-            nr_db,
-            nf_db,
-            track_noise,
-            gain_smooth,
-            DEFAULT_DSP_BUFFER_FRAMES,
-        )
+    pub fn new(params: AfftdnParams) -> Result<Self> {
+        Self::with_buffer_size(params, DEFAULT_DSP_BUFFER_FRAMES)
     }
 
-    pub fn with_buffer_size(
-        sample_rate: u32,
-        nr_db: f32,
-        nf_db: f32,
-        track_noise: bool,
-        gain_smooth: u32,
-        buffer_size: usize,
-    ) -> Result<Self> {
-        let _ = ff::init();
+    fn format_afftdn_args(params: AfftdnParams) -> String {
+        let nr = params.nr_db.clamp(1.0, 60.0);
+        let nf = params.nf_db.clamp(-80.0, -20.0);
+        let tn = i32::from(params.track_noise);
+        let gs = params.gain_smooth.min(50);
+        format!("nr={:.1}:nf={:.1}:tn={}:tr=0:gs={}", nr, nf, tn, gs)
+    }
+
+    fn build_graph(params: AfftdnParams) -> Result<AfftdnGraphHandles> {
         let mut graph = ff::filter::Graph::new();
         let abuffer = ff::filter::find("abuffer").context("abuffer filter not found")?;
         let abuffersink =
@@ -423,21 +467,15 @@ impl FfmpegAfftdnStream {
 
         let args = format!(
             "time_base=1/{}:sample_rate={}:sample_fmt=fltp:channel_layout=stereo",
-            sample_rate, sample_rate
+            params.sample_rate, params.sample_rate
         );
         let mut in_filter = graph
             .add(&abuffer, "in", &args)
             .context("Failed to add abuffer source")?;
-
-        let nr = nr_db.clamp(1.0, 60.0);
-        let nf = nf_db.clamp(-80.0, -20.0);
-        let tn = if track_noise { 1 } else { 0 };
-        let gs = gain_smooth.min(50);
-        let afftdn_args = format!("nr={:.1}:nf={:.1}:tn={}:tr=0:gs={}", nr, nf, tn, gs);
+        let afftdn_args = Self::format_afftdn_args(params);
         let mut afftdn_ctx = graph
             .add(&afftdn_filter, "afftdn", &afftdn_args)
             .context("Failed to add afftdn filter")?;
-
         let mut out_filter = graph
             .add(&abuffersink, "out", "")
             .context("Failed to add abuffersink sink")?;
@@ -448,28 +486,36 @@ impl FfmpegAfftdnStream {
 
         let in_ctx = unsafe { in_filter.as_mut_ptr() };
         let out_ctx = unsafe { out_filter.as_mut_ptr() };
+        Ok(AfftdnGraphHandles {
+            graph,
+            in_ctx,
+            out_ctx,
+        })
+    }
 
-        let frame_size = Self::frame_size_for(sample_rate);
+    pub fn with_buffer_size(params: AfftdnParams, buffer_size: usize) -> Result<Self> {
+        let _ = ff::init();
+        let handles = Self::build_graph(params)?;
+        let frame_size = Self::frame_size_for(params.sample_rate);
         let mut in_frame = frame::Audio::new(
             format::Sample::F32(format::sample::Type::Planar),
             frame_size,
             ff::ChannelLayout::STEREO,
         );
-        in_frame.set_rate(sample_rate);
-        let out_frame = frame::Audio::empty();
+        in_frame.set_rate(params.sample_rate);
+        let cap = dsp_fifo_capacity(DspBufferGeometry {
+            buffer_size,
+            channels: DEFAULT_DSP_CHANNELS,
+        })
+        .max(frame_size * 4);
 
-        let cap = dsp_fifo_capacity(buffer_size, DEFAULT_DSP_CHANNELS).max(frame_size * 4);
         let mut stream = Self {
-            graph,
-            in_ctx,
-            out_ctx,
+            graph: handles.graph,
+            in_ctx: handles.in_ctx,
+            out_ctx: handles.out_ctx,
             in_frame,
-            out_frame,
-            sample_rate,
-            nr_db,
-            nf_db,
-            track_noise,
-            gain_smooth,
+            out_frame: frame::Audio::empty(),
+            params,
             pts: 0,
             frame_size,
             buffer_size,
@@ -478,21 +524,19 @@ impl FfmpegAfftdnStream {
             out_l: VecDeque::with_capacity(cap),
             out_r: VecDeque::with_capacity(cap),
         };
-
         stream.prime();
         Ok(stream)
     }
 
-    fn send_filter_command(&mut self, cmd: &[u8], arg: &str) -> bool {
+    fn send_filter_command(&mut self, cmd: &CStr, arg: &str) -> bool {
         let Ok(arg_c) = std::ffi::CString::new(arg) else {
             return false;
         };
-        debug_assert!(cmd.last() == Some(&0));
         let rc = unsafe {
             ff::sys::avfilter_graph_send_command(
                 self.graph.as_mut_ptr(),
-                b"afftdn\0".as_ptr() as *const libc::c_char,
-                cmd.as_ptr() as *const libc::c_char,
+                c"afftdn".as_ptr(),
+                cmd.as_ptr(),
                 arg_c.as_ptr(),
                 std::ptr::null_mut(),
                 0,
@@ -502,63 +546,49 @@ impl FfmpegAfftdnStream {
         rc >= 0
     }
 
+    fn try_send_if_changed(&mut self, changed: bool, cmd: &CStr, arg: &str) -> bool {
+        !changed || self.send_filter_command(cmd, arg)
+    }
+
     /// Updates `afftdn` parameters live via `avfilter_graph_send_command` without tearing down
     /// the FFT filter graph. Returns `false` if the sample rate changed or FFmpeg rejected a command.
-    pub fn try_update_params(
-        &mut self,
-        sample_rate: u32,
-        nr_db: f32,
-        nf_db: f32,
-        track_noise: bool,
-        gain_smooth: u32,
-    ) -> bool {
-        if self.sample_rate != sample_rate {
+    pub fn try_update_params(&mut self, next: AfftdnParams) -> bool {
+        if self.params.sample_rate != next.sample_rate {
             return false;
         }
-        let nr = nr_db.clamp(1.0, 60.0);
-        let nf = nf_db.clamp(-80.0, -20.0);
-        let gs = gain_smooth.min(50);
+        let nr = next.nr_db.clamp(1.0, 60.0);
+        let nf = next.nf_db.clamp(-80.0, -20.0);
+        let gs = next.gain_smooth.min(50);
 
-        if (self.nr_db.clamp(1.0, 60.0) - nr).abs() > 1e-4 {
-            let arg = format!("{:.1}", nr);
-            if !self.send_filter_command(b"nr\0", &arg) {
-                return false;
-            }
-            self.nr_db = nr_db;
+        let nr_changed = (self.params.nr_db.clamp(1.0, 60.0) - nr).abs() > 1e-4;
+        if !self.try_send_if_changed(nr_changed, c"nr", &format!("{:.1}", nr)) {
+            return false;
         }
-        if (self.nf_db.clamp(-80.0, -20.0) - nf).abs() > 1e-4 {
-            let arg = format!("{:.1}", nf);
-            if !self.send_filter_command(b"nf\0", &arg) {
-                return false;
-            }
-            self.nf_db = nf_db;
+        self.params.nr_db = next.nr_db;
+
+        let nf_changed = (self.params.nf_db.clamp(-80.0, -20.0) - nf).abs() > 1e-4;
+        if !self.try_send_if_changed(nf_changed, c"nf", &format!("{:.1}", nf)) {
+            return false;
         }
-        if self.track_noise != track_noise {
-            let arg = if track_noise { "1" } else { "0" };
-            if !self.send_filter_command(b"tn\0", arg) {
-                return false;
-            }
-            self.track_noise = track_noise;
+        self.params.nf_db = next.nf_db;
+
+        let tn_changed = self.params.track_noise != next.track_noise;
+        let tn_arg = if next.track_noise { "1" } else { "0" };
+        if !self.try_send_if_changed(tn_changed, c"tn", tn_arg) {
+            return false;
         }
-        if self.gain_smooth.min(50) != gs {
-            let arg = format!("{}", gs);
-            if !self.send_filter_command(b"gs\0", &arg) {
-                return false;
-            }
-            self.gain_smooth = gain_smooth;
+        self.params.track_noise = next.track_noise;
+
+        let gs_changed = self.params.gain_smooth.min(50) != gs;
+        if !self.try_send_if_changed(gs_changed, c"gs", &format!("{}", gs)) {
+            return false;
         }
+        self.params.gain_smooth = next.gain_smooth;
         true
     }
 
     pub fn reset(&mut self) {
-        if let Ok(fresh) = Self::with_buffer_size(
-            self.sample_rate,
-            self.nr_db,
-            self.nf_db,
-            self.track_noise,
-            self.gain_smooth,
-            self.buffer_size,
-        ) {
+        if let Ok(fresh) = Self::with_buffer_size(self.params, self.buffer_size) {
             *self = fresh;
         } else {
             self.pts = 0;
@@ -602,23 +632,21 @@ impl FfmpegAfftdnStream {
         }
     }
 
-    pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
-        if channels == 0 || samples.is_empty() {
-            return;
-        }
-
+    fn enqueue_interleaved(&mut self, samples: &[f32], channels: usize) {
         if channels == 1 {
-            for &s in samples.iter() {
+            for &s in samples {
                 self.in_l.push_back(s);
                 self.in_r.push_back(s);
             }
-        } else {
-            for frame in samples.chunks_exact(channels) {
-                self.in_l.push_back(frame[0]);
-                self.in_r.push_back(frame[1]);
-            }
+            return;
         }
+        for frame in samples.chunks_exact(channels) {
+            self.in_l.push_back(frame[0]);
+            self.in_r.push_back(frame[1]);
+        }
+    }
 
+    fn push_queued_frames(&mut self) {
         let frame_size = self.frame_size;
         while self.in_l.len() >= frame_size {
             let writable_rc =
@@ -627,18 +655,14 @@ impl FfmpegAfftdnStream {
                 break;
             }
             self.in_frame.set_samples(frame_size);
-            self.in_frame.set_rate(self.sample_rate);
+            self.in_frame.set_rate(self.params.sample_rate);
             self.in_frame.set_pts(Some(self.pts));
             self.pts += frame_size as i64;
 
-            {
-                let plane_l = &mut self.in_frame.plane_mut::<f32>(0)[..frame_size];
-                pop_deque_slice(&mut self.in_l, plane_l);
-            }
-            {
-                let plane_r = &mut self.in_frame.plane_mut::<f32>(1)[..frame_size];
-                pop_deque_slice(&mut self.in_r, plane_r);
-            }
+            let plane_l = &mut self.in_frame.plane_mut::<f32>(0)[..frame_size];
+            pop_deque_slice(&mut self.in_l, plane_l);
+            let plane_r = &mut self.in_frame.plane_mut::<f32>(1)[..frame_size];
+            pop_deque_slice(&mut self.in_r, plane_r);
 
             let write_rc =
                 unsafe { ff::sys::av_buffersrc_write_frame(self.in_ctx, self.in_frame.as_ptr()) };
@@ -646,21 +670,42 @@ impl FfmpegAfftdnStream {
                 self.drain_into_buffers();
             }
         }
+    }
 
+    fn dequeue_interleaved(&mut self, samples: &mut [f32], channels: usize) {
         if channels == 1 {
             for s in samples.iter_mut() {
-                let val = self.out_l.pop_front().unwrap_or(0.0);
-                *s = val.clamp(-1.0, 1.0);
+                *s = self.out_l.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
             }
-        } else {
-            for frame in samples.chunks_exact_mut(channels) {
-                let l = self.out_l.pop_front().unwrap_or(0.0);
-                let r = self.out_r.pop_front().unwrap_or(0.0);
-                frame[0] = l.clamp(-1.0, 1.0);
-                frame[1] = r.clamp(-1.0, 1.0);
-            }
+            return;
+        }
+        for frame in samples.chunks_exact_mut(channels) {
+            frame[0] = self.out_l.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+            frame[1] = self.out_r.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
         }
     }
+
+    pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
+        if channels == 0 || samples.is_empty() {
+            return;
+        }
+        self.enqueue_interleaved(samples, channels);
+        self.push_queued_frames();
+        self.dequeue_interleaved(samples, channels);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LiveAudioDspInit {
+    pub sample_rate: u32,
+    pub buffer_size: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HarmonicNotchSeries {
+    base_hz: f32,
+    count: usize,
+    sample_rate_hz: f32,
 }
 
 pub struct LiveAudioDsp {
@@ -681,15 +726,23 @@ pub struct LiveAudioDsp {
 
 impl LiveAudioDsp {
     pub fn new(config: &crate::replay::config::AudioFilterConfig, sample_rate: u32) -> Self {
-        Self::with_buffer_size(config, sample_rate, DEFAULT_DSP_BUFFER_FRAMES)
+        Self::with_buffer_size(
+            config,
+            LiveAudioDspInit {
+                sample_rate,
+                buffer_size: DEFAULT_DSP_BUFFER_FRAMES,
+            },
+        )
     }
 
     pub fn with_buffer_size(
         config: &crate::replay::config::AudioFilterConfig,
-        sample_rate: u32,
-        buffer_size: usize,
+        init: LiveAudioDspInit,
     ) -> Self {
-        let cap = dsp_fifo_capacity(buffer_size, DEFAULT_DSP_CHANNELS);
+        let cap = dsp_fifo_capacity(DspBufferGeometry {
+            buffer_size: init.buffer_size,
+            channels: DEFAULT_DSP_CHANNELS,
+        });
         let mut dsp = Self {
             enabled: false,
             rumble_filter: None,
@@ -702,11 +755,25 @@ impl LiveAudioDsp {
             afftdn: None,
             expander: None,
             sample_rate: 0,
-            buffer_size: buffer_size.max(DEFAULT_DSP_BUFFER_FRAMES),
+            buffer_size: init.buffer_size.max(DEFAULT_DSP_BUFFER_FRAMES),
             current_config: crate::replay::config::AudioFilterConfig::default(),
         };
-        dsp.reconfigure(config, sample_rate);
+        dsp.reconfigure(config, init.sample_rate);
         dsp
+    }
+
+    fn build_harmonic_notches(series: HarmonicNotchSeries) -> Vec<Biquad> {
+        (1..=series.count)
+            .map(|k| {
+                let freq_hz = series.base_hz * (k as f32);
+                let q = (freq_hz / 3.0).max(15.0);
+                Biquad::notch(BiquadSpec {
+                    freq_hz,
+                    q,
+                    sample_rate_hz: series.sample_rate_hz,
+                })
+            })
+            .collect()
     }
 
     fn build_hum_notches(
@@ -714,40 +781,268 @@ impl LiveAudioDsp {
         hum_freq: f32,
         fs: f32,
     ) -> Vec<Biquad> {
+        use crate::replay::config::HumFilterMode;
+        let single = |freq_hz: f32| {
+            vec![Biquad::notch(BiquadSpec {
+                freq_hz,
+                q: 35.0,
+                sample_rate_hz: fs,
+            })]
+        };
         match mode {
-            crate::replay::config::HumFilterMode::SingleNotch60Hz => {
-                vec![Biquad::notch(60.0, 35.0, fs)]
+            HumFilterMode::SingleNotch60Hz => single(60.0),
+            HumFilterMode::SingleNotch50Hz => single(50.0),
+            HumFilterMode::HarmonicNotch60Hz => Self::build_harmonic_notches(HarmonicNotchSeries {
+                base_hz: 59.938,
+                count: 24,
+                sample_rate_hz: fs,
+            }),
+            HumFilterMode::HarmonicNotch50Hz => Self::build_harmonic_notches(HarmonicNotchSeries {
+                base_hz: 50.0,
+                count: 30,
+                sample_rate_hz: fs,
+            }),
+            HumFilterMode::Custom => single(hum_freq.clamp(20.0, 1000.0)),
+            HumFilterMode::Disabled => Vec::new(),
+        }
+    }
+
+    fn clear_stages(&mut self) {
+        self.rumble_filter = None;
+        self.hum_notches.clear();
+        self.crossover = None;
+        self.high_delay_l.clear();
+        self.high_delay_r.clear();
+        self.crt_notch = None;
+        self.rnnoise = None;
+        self.afftdn = None;
+        self.expander = None;
+    }
+
+    fn reconfigure_rumble(
+        &mut self,
+        config: &crate::replay::config::AudioFilterConfig,
+        prev: &crate::replay::config::AudioFilterConfig,
+        same_rate_live: bool,
+    ) {
+        if same_rate_live && prev.rumble_filter == config.rumble_filter {
+            return;
+        }
+        self.rumble_filter = config.rumble_filter.then(|| {
+            Biquad::highpass(BiquadSpec {
+                freq_hz: 40.0,
+                q: 0.707,
+                sample_rate_hz: self.sample_rate as f32,
+            })
+        });
+    }
+
+    fn reconfigure_hum(
+        &mut self,
+        config: &crate::replay::config::AudioFilterConfig,
+        prev: &crate::replay::config::AudioFilterConfig,
+        same_rate_live: bool,
+    ) {
+        let fs = self.sample_rate as f32;
+        if !same_rate_live || prev.hum_filter != config.hum_filter {
+            self.hum_notches = Self::build_hum_notches(config.hum_filter, config.hum_freq, fs);
+            return;
+        }
+        let custom_changed = config.hum_filter == crate::replay::config::HumFilterMode::Custom
+            && (prev.hum_freq - config.hum_freq).abs() > 1e-4;
+        if !custom_changed {
+            return;
+        }
+        let fresh = Biquad::notch(BiquadSpec {
+            freq_hz: config.hum_freq.clamp(20.0, 1000.0),
+            q: 35.0,
+            sample_rate_hz: fs,
+        });
+        if let Some(existing) = self.hum_notches.first_mut() {
+            existing.update_coeffs_from(&fresh);
+        } else {
+            self.hum_notches = vec![fresh];
+        }
+    }
+
+    fn afftdn_params_from(
+        &self,
+        config: &crate::replay::config::AudioFilterConfig,
+    ) -> AfftdnParams {
+        AfftdnParams {
+            sample_rate: self.sample_rate,
+            nr_db: config.denoise_reduction_db,
+            nf_db: config.denoise_noise_floor_db,
+            track_noise: config.denoise_track_noise,
+            gain_smooth: config.denoise_gain_smooth,
+        }
+    }
+
+    fn reconfigure_afftdn(
+        &mut self,
+        config: &crate::replay::config::AudioFilterConfig,
+        prev: &crate::replay::config::AudioFilterConfig,
+        same_rate_live: bool,
+    ) -> bool {
+        self.rnnoise = None;
+        let params = self.afftdn_params_from(config);
+        let can_update =
+            same_rate_live && prev.denoise_backend == crate::replay::config::DenoiseBackend::Afftdn;
+        let updated_live = can_update
+            && self
+                .afftdn
+                .as_mut()
+                .is_some_and(|stream| stream.try_update_params(params));
+        if !updated_live {
+            self.afftdn = FfmpegAfftdnStream::with_buffer_size(params, self.buffer_size)
+                .map_err(|e| tracing::warn!("Failed to init afftdn: {}", e))
+                .ok();
+        }
+        updated_live
+    }
+
+    fn reconfigure_denoiser(
+        &mut self,
+        config: &crate::replay::config::AudioFilterConfig,
+        prev: &crate::replay::config::AudioFilterConfig,
+        same_rate_live: bool,
+    ) -> bool {
+        use crate::replay::config::DenoiseBackend;
+        match config.denoise_backend {
+            DenoiseBackend::Afftdn => self.reconfigure_afftdn(config, prev, same_rate_live),
+            DenoiseBackend::Rnnoise => {
+                self.afftdn = None;
+                if same_rate_live && self.rnnoise.is_some() {
+                    return true;
+                }
+                self.rnnoise = Some(RnnoiseStream::with_buffer_size(self.buffer_size));
+                false
             }
-            crate::replay::config::HumFilterMode::SingleNotch50Hz => {
-                vec![Biquad::notch(50.0, 35.0, fs)]
+            DenoiseBackend::Disabled => {
+                self.afftdn = None;
+                self.rnnoise = None;
+                false
             }
-            crate::replay::config::HumFilterMode::HarmonicNotch60Hz => {
-                // Cascaded narrow constant-bandwidth (3 Hz) notches at Dreamcast NTSC 59.94 Hz harmonics up to 1500 Hz (24 harmonics)
-                let f0 = 59.938;
-                (1..=24)
-                    .map(|k| {
-                        let fk = f0 * (k as f32);
-                        let q = (fk / 3.0).max(15.0);
-                        Biquad::notch(fk, q, fs)
-                    })
-                    .collect()
+        }
+    }
+
+    fn denoiser_delay_frames(&self, backend: crate::replay::config::DenoiseBackend) -> usize {
+        use crate::replay::config::DenoiseBackend;
+        match backend {
+            DenoiseBackend::Rnnoise => RnnoiseStream::DELAY_SAMPLES,
+            DenoiseBackend::Afftdn => FfmpegAfftdnStream::delay_samples_for(self.sample_rate),
+            DenoiseBackend::Disabled => 0,
+        }
+    }
+
+    fn reset_high_delay_lines(&mut self, backend: crate::replay::config::DenoiseBackend) {
+        let delay_frames = self.denoiser_delay_frames(backend);
+        let needed_cap = dsp_fifo_capacity(DspBufferGeometry {
+            buffer_size: self.buffer_size,
+            channels: DEFAULT_DSP_CHANNELS,
+        }) + delay_frames;
+        if self.high_delay_l.capacity() < needed_cap {
+            self.high_delay_l
+                .reserve(needed_cap - self.high_delay_l.capacity());
+        }
+        if self.high_delay_r.capacity() < needed_cap {
+            self.high_delay_r
+                .reserve(needed_cap - self.high_delay_r.capacity());
+        }
+        self.high_delay_l.clear();
+        self.high_delay_r.clear();
+        self.high_delay_l.resize(delay_frames, 0.0);
+        self.high_delay_r.resize(delay_frames, 0.0);
+    }
+
+    fn reconfigure_crossover(
+        &mut self,
+        config: &crate::replay::config::AudioFilterConfig,
+        prev: &crate::replay::config::AudioFilterConfig,
+        keep_live: bool,
+    ) {
+        let has_denoiser =
+            config.denoise_backend != crate::replay::config::DenoiseBackend::Disabled;
+        if !config.treble_bypass || !has_denoiser {
+            self.crossover = None;
+            self.high_delay_l.clear();
+            self.high_delay_r.clear();
+            return;
+        }
+        let fs = self.sample_rate as f32;
+        let fc = config.treble_crossover_hz.clamp(1000.0, 16000.0);
+        if !keep_live || !prev.treble_bypass {
+            self.crossover = Some(Lr4Crossover::new(fc, fs));
+            self.reset_high_delay_lines(config.denoise_backend);
+            return;
+        }
+        let Some(ref mut xo) = self.crossover else {
+            self.crossover = Some(Lr4Crossover::new(fc, fs));
+            return;
+        };
+        if (prev.treble_crossover_hz - config.treble_crossover_hz).abs() > 1e-4 {
+            xo.update_crossover(fc, fs);
+        }
+    }
+
+    fn reconfigure_crt_notch(
+        &mut self,
+        config: &crate::replay::config::AudioFilterConfig,
+        prev: &crate::replay::config::AudioFilterConfig,
+        same_rate_live: bool,
+    ) {
+        if !config.crt_notch {
+            self.crt_notch = None;
+            return;
+        }
+        let fs = self.sample_rate as f32;
+        let spec = BiquadSpec {
+            freq_hz: config.crt_freq.clamp(10000.0, fs * 0.49),
+            q: 50.0,
+            sample_rate_hz: fs,
+        };
+        if !same_rate_live || !prev.crt_notch {
+            self.crt_notch = Some(Biquad::notch(spec));
+            return;
+        }
+        if (prev.crt_freq - config.crt_freq).abs() <= 1e-4 {
+            return;
+        }
+        let fresh = Biquad::notch(spec);
+        if let Some(ref mut cn) = self.crt_notch {
+            cn.update_coeffs_from(&fresh);
+        } else {
+            self.crt_notch = Some(fresh);
+        }
+    }
+
+    fn reconfigure_expander(
+        &mut self,
+        config: &crate::replay::config::AudioFilterConfig,
+        prev: &crate::replay::config::AudioFilterConfig,
+        same_rate_live: bool,
+    ) {
+        if !config.gate {
+            self.expander = None;
+            return;
+        }
+        let default_spec = DownwardExpanderConfig {
+            threshold_db: config.gate_threshold_db,
+            ratio: 6.0,
+            attack_ms: 5.0,
+            release_ms: 80.0,
+            sample_rate_hz: self.sample_rate as f32,
+        };
+        if !same_rate_live || !prev.gate {
+            self.expander = Some(DownwardExpander::new(default_spec));
+            return;
+        }
+        if let Some(ref mut exp) = self.expander {
+            if (prev.gate_threshold_db - config.gate_threshold_db).abs() > 1e-4 {
+                exp.set_threshold_db(config.gate_threshold_db);
             }
-            crate::replay::config::HumFilterMode::HarmonicNotch50Hz => {
-                // Cascaded narrow constant-bandwidth (3 Hz) notches at PAL 50.00 Hz harmonics up to 1500 Hz (30 harmonics)
-                let f0 = 50.0;
-                (1..=30)
-                    .map(|k| {
-                        let fk = f0 * (k as f32);
-                        let q = (fk / 3.0).max(15.0);
-                        Biquad::notch(fk, q, fs)
-                    })
-                    .collect()
-            }
-            crate::replay::config::HumFilterMode::Custom => {
-                let freq = hum_freq.clamp(20.0, 1000.0);
-                vec![Biquad::notch(freq, 35.0, fs)]
-            }
-            crate::replay::config::HumFilterMode::Disabled => Vec::new(),
+        } else {
+            self.expander = Some(DownwardExpander::new(default_spec));
         }
     }
 
@@ -762,7 +1057,6 @@ impl LiveAudioDsp {
         {
             return;
         }
-
         let same_rate_live = self.enabled && config.enabled && self.sample_rate == sample_rate;
         let prev = self.current_config.clone();
 
@@ -771,185 +1065,84 @@ impl LiveAudioDsp {
         self.current_config = config.clone();
 
         if !self.enabled {
-            self.rumble_filter = None;
-            self.hum_notches.clear();
-            self.crossover = None;
-            self.high_delay_l.clear();
-            self.high_delay_r.clear();
-            self.crt_notch = None;
-            self.rnnoise = None;
-            self.afftdn = None;
-            self.expander = None;
+            self.clear_stages();
             return;
         }
+        self.reconfigure_rumble(config, &prev, same_rate_live);
+        self.reconfigure_hum(config, &prev, same_rate_live);
+        let denoiser_kept = self.reconfigure_denoiser(config, &prev, same_rate_live);
+        self.reconfigure_crossover(config, &prev, same_rate_live && denoiser_kept);
+        self.reconfigure_crt_notch(config, &prev, same_rate_live);
+        self.reconfigure_expander(config, &prev, same_rate_live);
+    }
 
-        let fs = sample_rate as f32;
-
-        // 40 Hz Subsonic Rumble Filter
-        if !same_rate_live || prev.rumble_filter != config.rumble_filter {
-            self.rumble_filter = if config.rumble_filter {
-                Some(Biquad::highpass(40.0, 0.707, fs))
-            } else {
-                None
-            };
-        }
-
-        // Hum & Video Ground Return Buzz Notches (high-Q biquad notches, Q=35)
-        if !same_rate_live || prev.hum_filter != config.hum_filter {
-            self.hum_notches = Self::build_hum_notches(config.hum_filter, config.hum_freq, fs);
-        } else if config.hum_filter == crate::replay::config::HumFilterMode::Custom
-            && (prev.hum_freq - config.hum_freq).abs() > 1e-4
-        {
-            let freq = config.hum_freq.clamp(20.0, 1000.0);
-            let fresh = Biquad::notch(freq, 35.0, fs);
-            if let Some(existing) = self.hum_notches.first_mut() {
-                existing.update_coeffs_from(&fresh);
-            } else {
-                self.hum_notches = vec![fresh];
+    fn apply_low_band_filters(&mut self, samples: &mut [f32], channels: usize) {
+        let num_ch = channels.min(2);
+        for frame in samples.chunks_exact_mut(channels) {
+            for (ch, sample) in frame[..num_ch].iter_mut().enumerate() {
+                let mut x = *sample;
+                if let Some(rf) = &mut self.rumble_filter {
+                    x = rf.tick(ch, x);
+                }
+                for hn in &mut self.hum_notches {
+                    x = hn.tick(ch, x);
+                }
+                *sample = x;
             }
         }
+    }
 
-        // Realtime Denoising Library (update live via avfilter_graph_send_command when possible)
-        let denoiser_kept_running = match config.denoise_backend {
-            crate::replay::config::DenoiseBackend::Afftdn => {
-                self.rnnoise = None;
-                let updated_live = if same_rate_live
-                    && prev.denoise_backend == crate::replay::config::DenoiseBackend::Afftdn
-                {
-                    if let Some(ref mut stream) = self.afftdn {
-                        stream.try_update_params(
-                            sample_rate,
-                            config.denoise_reduction_db,
-                            config.denoise_noise_floor_db,
-                            config.denoise_track_noise,
-                            config.denoise_gain_smooth,
-                        )
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if !updated_live {
-                    self.afftdn = FfmpegAfftdnStream::with_buffer_size(
-                        sample_rate,
-                        config.denoise_reduction_db,
-                        config.denoise_noise_floor_db,
-                        config.denoise_track_noise,
-                        config.denoise_gain_smooth,
-                        self.buffer_size,
-                    )
-                    .map_err(|e| tracing::warn!("Failed to init afftdn: {}", e))
-                    .ok();
-                }
-                updated_live
-            }
-            crate::replay::config::DenoiseBackend::Rnnoise => {
-                self.afftdn = None;
-                if same_rate_live && self.rnnoise.is_some() {
-                    true
-                } else {
-                    self.rnnoise = Some(RnnoiseStream::with_buffer_size(self.buffer_size));
-                    false
-                }
-            }
-            crate::replay::config::DenoiseBackend::Disabled => {
-                self.afftdn = None;
-                self.rnnoise = None;
-                false
-            }
+    fn split_crossover(&mut self, samples: &mut [f32], channels: usize) {
+        let Some(xo) = &mut self.crossover else {
+            return;
         };
-
-        // Crossover for Treble Bypass / High-Frequency Retention
-        let has_denoiser =
-            config.denoise_backend != crate::replay::config::DenoiseBackend::Disabled;
-        if config.treble_bypass && has_denoiser {
-            let fc = config.treble_crossover_hz.clamp(1000.0, 16000.0);
-            if same_rate_live && denoiser_kept_running && prev.treble_bypass {
-                if let Some(ref mut xo) = self.crossover {
-                    if (prev.treble_crossover_hz - config.treble_crossover_hz).abs() > 1e-4 {
-                        xo.update_crossover(fc, fs);
-                    }
-                } else {
-                    self.crossover = Some(Lr4Crossover::new(fc, fs));
-                }
-            } else {
-                self.crossover = Some(Lr4Crossover::new(fc, fs));
-                let delay_frames = match config.denoise_backend {
-                    crate::replay::config::DenoiseBackend::Rnnoise => RnnoiseStream::DELAY_SAMPLES,
-                    crate::replay::config::DenoiseBackend::Afftdn => {
-                        FfmpegAfftdnStream::delay_samples_for(sample_rate)
-                    }
-                    crate::replay::config::DenoiseBackend::Disabled => 0,
-                };
-                let needed_cap =
-                    dsp_fifo_capacity(self.buffer_size, DEFAULT_DSP_CHANNELS) + delay_frames;
-                if self.high_delay_l.capacity() < needed_cap {
-                    self.high_delay_l
-                        .reserve(needed_cap - self.high_delay_l.capacity());
-                }
-                if self.high_delay_r.capacity() < needed_cap {
-                    self.high_delay_r
-                        .reserve(needed_cap - self.high_delay_r.capacity());
-                }
-                self.high_delay_l.clear();
-                self.high_delay_r.clear();
-                self.high_delay_l.resize(delay_frames, 0.0);
-                self.high_delay_r.resize(delay_frames, 0.0);
+        let num_ch = channels.min(2);
+        for frame in samples.chunks_exact_mut(channels) {
+            let (low_l, high_l) = xo.split(0, frame[0]);
+            frame[0] = low_l;
+            self.high_delay_l.push_back(high_l);
+            if num_ch > 1 {
+                let (low_r, high_r) = xo.split(1, frame[1]);
+                frame[1] = low_r;
+                self.high_delay_r.push_back(high_r);
             }
-        } else {
-            self.crossover = None;
-            self.high_delay_l.clear();
-            self.high_delay_r.clear();
         }
+    }
 
-        // 15.734 kHz CRT line whine notch
-        if config.crt_notch {
-            let freq = config.crt_freq.clamp(10000.0, fs * 0.49);
-            if same_rate_live && prev.crt_notch {
-                if (prev.crt_freq - config.crt_freq).abs() > 1e-4 {
-                    let fresh = Biquad::notch(freq, 50.0, fs);
-                    if let Some(ref mut cn) = self.crt_notch {
-                        cn.update_coeffs_from(&fresh);
-                    } else {
-                        self.crt_notch = Some(fresh);
-                    }
-                }
-            } else {
-                self.crt_notch = Some(Biquad::notch(freq, 50.0, fs));
-            }
-        } else {
-            self.crt_notch = None;
+    fn apply_denoiser(&mut self, samples: &mut [f32], channels: usize) {
+        if let Some(afftdn) = &mut self.afftdn {
+            afftdn.process_interleaved(samples, channels);
+        } else if let Some(rnnoise) = &mut self.rnnoise {
+            rnnoise.process_interleaved(samples, channels);
         }
+    }
 
-        // Noise gate / downward expander
-        if config.gate {
-            if same_rate_live && prev.gate {
-                if let Some(ref mut exp) = self.expander {
-                    if (prev.gate_threshold_db - config.gate_threshold_db).abs() > 1e-4 {
-                        exp.set_threshold_db(config.gate_threshold_db);
-                    }
-                } else {
-                    self.expander = Some(DownwardExpander::new(
-                        config.gate_threshold_db,
-                        6.0,
-                        5.0,
-                        80.0,
-                        fs,
-                    ));
-                }
-            } else {
-                self.expander = Some(DownwardExpander::new(
-                    config.gate_threshold_db,
-                    6.0,
-                    5.0,
-                    80.0,
-                    fs,
-                ));
+    fn recombine_crossover(&mut self, samples: &mut [f32], channels: usize) {
+        if self.crossover.is_none() {
+            return;
+        }
+        let num_ch = channels.min(2);
+        for frame in samples.chunks_exact_mut(channels) {
+            frame[0] += self.high_delay_l.pop_front().unwrap_or(0.0);
+            if num_ch > 1 {
+                frame[1] += self.high_delay_r.pop_front().unwrap_or(0.0);
             }
-        } else {
-            self.expander = None;
+        }
+    }
+
+    fn apply_post_filters(&mut self, samples: &mut [f32], channels: usize) {
+        let num_ch = channels.min(2);
+        for frame in samples.chunks_exact_mut(channels) {
+            for (ch, sample) in frame[..num_ch].iter_mut().enumerate() {
+                let mut x = *sample;
+                if let Some(cn) = &mut self.crt_notch {
+                    x = cn.tick(ch, x);
+                }
+                if let Some(exp) = &mut self.expander {
+                    x = exp.tick(ch, x);
+                }
+                *sample = x;
+            }
         }
     }
 
@@ -958,77 +1151,11 @@ impl LiveAudioDsp {
         if !self.enabled || channels == 0 || samples.is_empty() {
             return;
         }
-
-        let num_ch = channels.min(2);
-
-        // Stage 1: Rumble HPF and Hum / Buzz Notches (both operate in low frequencies)
-        for frame in samples.chunks_exact_mut(channels) {
-            for (ch, sample) in frame[..num_ch].iter_mut().enumerate() {
-                let mut x = *sample;
-
-                if let Some(rf) = &mut self.rumble_filter {
-                    x = rf.tick(ch, x);
-                }
-
-                for hn in &mut self.hum_notches {
-                    x = hn.tick(ch, x);
-                }
-
-                *sample = x;
-            }
-        }
-
-        // Stage 2: Crossover Split (if Treble Bypass is enabled)
-        if let Some(xo) = &mut self.crossover {
-            for frame in samples.chunks_exact_mut(channels) {
-                let (low_l, high_l) = xo.split(0, frame[0]);
-                frame[0] = low_l;
-                self.high_delay_l.push_back(high_l);
-
-                if num_ch > 1 {
-                    let (low_r, high_r) = xo.split(1, frame[1]);
-                    frame[1] = low_r;
-                    self.high_delay_r.push_back(high_r);
-                }
-            }
-        }
-
-        // Stage 3: Realtime Denoising Library (Afftdn or Rnnoise)
-        if let Some(afftdn) = &mut self.afftdn {
-            afftdn.process_interleaved(samples, channels);
-        } else if let Some(rnnoise) = &mut self.rnnoise {
-            rnnoise.process_interleaved(samples, channels);
-        }
-
-        // Stage 4: Recombine High Frequencies (if Treble Bypass was active)
-        if self.crossover.is_some() {
-            for frame in samples.chunks_exact_mut(channels) {
-                let high_l = self.high_delay_l.pop_front().unwrap_or(0.0);
-                frame[0] += high_l;
-
-                if num_ch > 1 {
-                    let high_r = self.high_delay_r.pop_front().unwrap_or(0.0);
-                    frame[1] += high_r;
-                }
-            }
-        }
-
-        // Stage 5: 15.7 kHz CRT Flyback Notch and Noise Gate Expander
-        for frame in samples.chunks_exact_mut(channels) {
-            for (ch, sample) in frame[..num_ch].iter_mut().enumerate() {
-                let mut x = *sample;
-
-                if let Some(cn) = &mut self.crt_notch {
-                    x = cn.tick(ch, x);
-                }
-
-                if let Some(exp) = &mut self.expander {
-                    x = exp.tick(ch, x);
-                }
-
-                *sample = x;
-            }
-        }
+        self.apply_low_band_filters(samples, channels);
+        self.split_crossover(samples, channels);
+        self.apply_denoiser(samples, channels);
+        self.recombine_crossover(samples, channels);
+        self.apply_post_filters(samples, channels);
     }
 
     pub fn reset(&mut self) {
@@ -1040,17 +1167,9 @@ impl LiveAudioDsp {
         }
         if let Some(xo) = &mut self.crossover {
             xo.reset();
-            let delay_frames = match self.current_config.denoise_backend {
-                crate::replay::config::DenoiseBackend::Rnnoise => RnnoiseStream::DELAY_SAMPLES,
-                crate::replay::config::DenoiseBackend::Afftdn => {
-                    FfmpegAfftdnStream::delay_samples_for(self.sample_rate)
-                }
-                crate::replay::config::DenoiseBackend::Disabled => 0,
-            };
-            self.high_delay_l.clear();
-            self.high_delay_r.clear();
-            self.high_delay_l.resize(delay_frames, 0.0);
-            self.high_delay_r.resize(delay_frames, 0.0);
+        }
+        if self.crossover.is_some() {
+            self.reset_high_delay_lines(self.current_config.denoise_backend);
         }
         if let Some(cn) = &mut self.crt_notch {
             cn.reset();
@@ -1075,7 +1194,11 @@ mod tests {
     #[test]
     fn test_single_notch_attenuation_and_transparency() {
         let fs = 48000.0;
-        let mut notch = Biquad::notch(60.0, 30.0, fs);
+        let mut notch = Biquad::notch(BiquadSpec {
+            freq_hz: 60.0,
+            q: 30.0,
+            sample_rate_hz: fs,
+        });
 
         // 1. At 60 Hz: strong notch attenuation (> 25 dB)
         let mut sum_sq_in = 0.0;
@@ -1151,10 +1274,12 @@ mod tests {
 
     #[test]
     fn test_live_audio_dsp_rnnoise_pipeline() {
-        let mut cfg = AudioFilterConfig::default();
-        cfg.enabled = true;
-        cfg.denoise_backend = DenoiseBackend::Rnnoise;
-        cfg.treble_bypass = true;
+        let cfg = AudioFilterConfig {
+            enabled: true,
+            denoise_backend: DenoiseBackend::Rnnoise,
+            treble_bypass: true,
+            ..AudioFilterConfig::default()
+        };
         let mut dsp = LiveAudioDsp::new(&cfg, 48000);
         let mut samples = vec![0.1f32; 1024 * 2];
         dsp.process_interleaved(&mut samples, 2);
@@ -1164,11 +1289,13 @@ mod tests {
     #[test]
     fn test_live_dsp_crossover_variable_chunks() {
         for backend in [DenoiseBackend::Afftdn, DenoiseBackend::Rnnoise] {
-            let mut cfg = AudioFilterConfig::default();
-            cfg.enabled = true;
-            cfg.denoise_backend = backend;
-            cfg.treble_bypass = true;
-            cfg.treble_crossover_hz = 4000.0;
+            let cfg = AudioFilterConfig {
+                enabled: true,
+                denoise_backend: backend,
+                treble_bypass: true,
+                treble_crossover_hz: 4000.0,
+                ..AudioFilterConfig::default()
+            };
             let mut dsp = LiveAudioDsp::new(&cfg, 48000);
 
             // Feed arbitrary variable chunk sizes
@@ -1193,7 +1320,11 @@ mod tests {
             .map(|k| {
                 let fk = f0 * (k as f32);
                 let q = (fk / 3.0).max(15.0);
-                Biquad::notch(fk, q, fs)
+                Biquad::notch(BiquadSpec {
+                    freq_hz: fk,
+                    q,
+                    sample_rate_hz: fs,
+                })
             })
             .collect();
 
@@ -1258,7 +1389,14 @@ mod tests {
     #[test]
     fn test_afftdn_exact_constant_delay_and_streaming() {
         for spike_at in [0, 50, 255, 256, 300, 599, 600, 750, 1000] {
-            let mut stream = FfmpegAfftdnStream::new(48000, 12.0, -50.0, false, 0).unwrap();
+            let mut stream = FfmpegAfftdnStream::new(AfftdnParams {
+                sample_rate: 48000,
+                nr_db: 12.0,
+                nf_db: -50.0,
+                track_noise: false,
+                gain_smooth: 0,
+            })
+            .unwrap();
             let chunk_sizes = [256, 256, 128, 384, 512, 1024, 256, 512, 128, 64, 480, 512];
             let mut total_fed = 0;
             let mut detected_at = None;
@@ -1421,8 +1559,10 @@ mod tests {
         assert!(!interleaved_samples.is_empty());
 
         // 1. Process with RNNoise + Treble Bypass (4 kHz Crossover)
-        let mut cfg_rnnoise = AudioFilterConfig::default();
-        cfg_rnnoise.enabled = true;
+        let mut cfg_rnnoise = AudioFilterConfig {
+            enabled: true,
+            ..AudioFilterConfig::default()
+        };
         cfg_rnnoise.apply_preset(FilterPreset::DreamcastNtsc);
         cfg_rnnoise.denoise_backend = DenoiseBackend::Rnnoise;
         cfg_rnnoise.treble_bypass = true;
@@ -1441,8 +1581,10 @@ mod tests {
         );
 
         // 2. Process with FFmpeg afftdn + Treble Bypass (4 kHz Crossover)
-        let mut cfg_afftdn = AudioFilterConfig::default();
-        cfg_afftdn.enabled = true;
+        let mut cfg_afftdn = AudioFilterConfig {
+            enabled: true,
+            ..AudioFilterConfig::default()
+        };
         cfg_afftdn.apply_preset(FilterPreset::DreamcastNtsc);
         cfg_afftdn.denoise_backend = DenoiseBackend::Afftdn;
         cfg_afftdn.treble_bypass = true;
@@ -1463,8 +1605,14 @@ mod tests {
 
     #[test]
     fn test_ffmpeg_filter_pipeline_reusable_frames_and_live_param_updates() {
-        let mut pipeline = FfmpegFilterPipeline::new(48000, 12.0, -50.0, true, 10)
-            .expect("afftdn pipeline should initialize");
+        let mut pipeline = FfmpegFilterPipeline::new(AfftdnParams {
+            sample_rate: 48000,
+            nr_db: 12.0,
+            nf_db: -50.0,
+            track_noise: true,
+            gain_smooth: 10,
+        })
+        .expect("afftdn pipeline should initialize");
         let in_frame_ptr_before = unsafe { pipeline.in_frame.as_ptr() };
         let graph_ptr_before = unsafe { pipeline.graph.as_ptr() };
 
@@ -1503,7 +1651,13 @@ mod tests {
         assert_eq!(unsafe { pipeline.in_frame.as_ptr() }, in_frame_ptr_before);
 
         // Live parameter update via avfilter_graph_send_command must succeed in-place
-        assert!(pipeline.try_update_params(48000, 28.0, -42.0, false, 20));
+        assert!(pipeline.try_update_params(AfftdnParams {
+            sample_rate: 48000,
+            nr_db: 28.0,
+            nf_db: -42.0,
+            track_noise: false,
+            gain_smooth: 20,
+        }));
         assert_eq!(unsafe { pipeline.graph.as_ptr() }, graph_ptr_before);
         assert!(pipeline.in_l.capacity() >= 2048 * 2 * 4);
 
@@ -1517,13 +1671,21 @@ mod tests {
         assert!(post_update_energy > 1.0);
 
         // Changing sample rate requires rebuild (try_update_params returns false)
-        assert!(!pipeline.try_update_params(44100, 28.0, -42.0, false, 20));
+        assert!(!pipeline.try_update_params(AfftdnParams {
+            sample_rate: 44100,
+            nr_db: 28.0,
+            nf_db: -42.0,
+            track_noise: false,
+            gain_smooth: 20,
+        }));
 
         // Verify LiveAudioDsp::reconfigure keeps the same afftdn graph across slider updates
-        let mut cfg = AudioFilterConfig::default();
-        cfg.enabled = true;
-        cfg.denoise_backend = DenoiseBackend::Afftdn;
-        cfg.denoise_reduction_db = 14.0;
+        let mut cfg = AudioFilterConfig {
+            enabled: true,
+            denoise_backend: DenoiseBackend::Afftdn,
+            denoise_reduction_db: 14.0,
+            ..AudioFilterConfig::default()
+        };
         let mut dsp = LiveAudioDsp::new(&cfg, 48000);
         let dsp_graph_before = unsafe { dsp.afftdn.as_ref().unwrap().graph.as_ptr() };
 

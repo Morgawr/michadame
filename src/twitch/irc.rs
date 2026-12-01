@@ -27,54 +27,65 @@ pub struct IrcMessage {
     pub params: Vec<String>,
 }
 
+fn parse_irc_tags(rest: &str) -> Option<(HashMap<String, String>, &str)> {
+    let Some(after_at) = rest.strip_prefix('@') else {
+        return Some((HashMap::new(), rest));
+    };
+    let (raw_tags, remaining) = after_at.split_once(' ')?;
+    let tags = raw_tags
+        .split(';')
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (k.to_string(), unescape_tag(v))
+        })
+        .collect();
+    Some((tags, remaining.trim_start_matches(' ')))
+}
+
+fn parse_irc_params(mut rest: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(' ');
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(trailing) = rest.strip_prefix(':') {
+            params.push(trailing.to_string());
+            break;
+        }
+        match rest.split_once(' ') {
+            Some((p, r)) => {
+                params.push(p.to_string());
+                rest = r;
+            }
+            None => {
+                params.push(rest.to_string());
+                break;
+            }
+        }
+    }
+    params
+}
+
 impl IrcMessage {
     pub fn parse(line: &str) -> Option<Self> {
-        let mut rest = line.trim_end_matches(['\r', '\n']);
-        let mut tags = HashMap::new();
-        if let Some(r) = rest.strip_prefix('@') {
-            let (raw_tags, r) = r.split_once(' ')?;
-            for kv in raw_tags.split(';') {
-                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-                tags.insert(k.to_string(), unescape_tag(v));
-            }
-            rest = r.trim_start_matches(' ');
-        }
+        let rest = line.trim_end_matches(['\r', '\n']);
+        let (tags, mut rest) = parse_irc_tags(rest)?;
         let mut prefix = None;
         if let Some(r) = rest.strip_prefix(':') {
             let (p, r) = r.split_once(' ')?;
             prefix = Some(p.to_string());
             rest = r.trim_start_matches(' ');
         }
-        let (command, mut rest) = rest.split_once(' ').unwrap_or((rest, ""));
+        let (command, rest) = rest.split_once(' ').unwrap_or((rest, ""));
         if command.is_empty() {
             return None;
-        }
-        let mut params = Vec::new();
-        loop {
-            rest = rest.trim_start_matches(' ');
-            if rest.is_empty() {
-                break;
-            }
-            if let Some(trailing) = rest.strip_prefix(':') {
-                params.push(trailing.to_string());
-                break;
-            }
-            match rest.split_once(' ') {
-                Some((p, r)) => {
-                    params.push(p.to_string());
-                    rest = r;
-                }
-                None => {
-                    params.push(rest.to_string());
-                    break;
-                }
-            }
         }
         Some(Self {
             tags,
             prefix,
             command: command.to_string(),
-            params,
+            params: parse_irc_params(rest),
         })
     }
 
@@ -222,6 +233,38 @@ struct Worker {
 
 type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
+struct SessionState {
+    nick: String,
+    authenticated: bool,
+    joined: bool,
+    buf: Vec<u8>,
+    last_rx: Instant,
+    pinged: bool,
+    last_validate: Instant,
+}
+
+impl SessionState {
+    fn new(nick: String, authenticated: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            nick,
+            authenticated,
+            joined: false,
+            buf: Vec::with_capacity(8192),
+            last_rx: now,
+            pinged: false,
+            last_validate: now,
+        }
+    }
+}
+
+fn is_auth_failure_notice(msg: &IrcMessage) -> bool {
+    msg.params.first().map(String::as_str) == Some("*")
+        && msg.trailing().is_some_and(|t| {
+            t.contains("Login authentication failed") || t.contains("Improperly formatted auth")
+        })
+}
+
 impl Worker {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -236,25 +279,13 @@ impl Worker {
 
     fn run(mut self) {
         let mut backoff = 1u64;
-        let mut auth_failures = 0;
+        let mut auth_failures = 0u32;
         while !self.stopped() {
             self.check_token(auth_failures > 0);
             self.emit(IrcEvent::Status(ConnectionStatus::Connecting));
             let (end, joined) = self.session();
-            let reason = match end {
-                SessionEnd::Stopped => break,
-                SessionEnd::AuthFailed => {
-                    auth_failures += 1;
-                    if auth_failures >= 2 {
-                        self.token = None;
-                        self.emit(IrcEvent::TokenInvalid(
-                            "Twitch rejected the chat login".into(),
-                        ));
-                        auth_failures = 0;
-                    }
-                    "login rejected".to_string()
-                }
-                SessionEnd::Disconnected(reason) => reason,
+            let Some(reason) = self.handle_session_end(end, &mut auth_failures) else {
+                break;
             };
             if joined {
                 backoff = 1;
@@ -266,13 +297,35 @@ impl Worker {
                 secs: backoff,
                 reason,
             }));
-            let until = Instant::now() + Duration::from_secs(backoff);
-            while Instant::now() < until && !self.stopped() {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            self.sleep_backoff(backoff);
             backoff = (backoff * 2).min(30);
         }
         self.emit(IrcEvent::Status(ConnectionStatus::Disabled));
+    }
+
+    fn handle_session_end(&mut self, end: SessionEnd, auth_failures: &mut u32) -> Option<String> {
+        match end {
+            SessionEnd::Stopped => None,
+            SessionEnd::AuthFailed => {
+                *auth_failures += 1;
+                if *auth_failures >= 2 {
+                    self.token = None;
+                    self.emit(IrcEvent::TokenInvalid(
+                        "Twitch rejected the chat login".into(),
+                    ));
+                    *auth_failures = 0;
+                }
+                Some("login rejected".to_string())
+            }
+            SessionEnd::Disconnected(reason) => Some(reason),
+        }
+    }
+
+    fn sleep_backoff(&self, backoff: u64) {
+        let until = Instant::now() + Duration::from_secs(backoff);
+        while Instant::now() < until && !self.stopped() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Validate (and refresh if needed) the token before using it.
@@ -290,14 +343,140 @@ impl Worker {
                 self.token = Some(refreshed.clone());
                 self.emit(IrcEvent::TokenRefreshed(refreshed));
             }
-            Ok(None) => {}
+            Ok(None) | Err(auth::AuthError::Network(_)) => {}
             Err(auth::AuthError::Invalid(reason)) => {
                 self.token = None;
                 self.emit(IrcEvent::TokenInvalid(reason));
             }
-            // Network trouble: try connecting anyway.
-            Err(auth::AuthError::Network(_)) => {}
         }
+    }
+
+    fn send_handshake(&self, stream: &mut TlsStream, nick: &str) -> Result<(), String> {
+        let mut hello = String::from("CAP REQ :twitch.tv/tags twitch.tv/commands\r\n");
+        if let Some(t) = &self.token {
+            hello.push_str(&format!("PASS oauth:{}\r\n", t.access_token));
+        }
+        hello.push_str(&format!("NICK {nick}\r\nJOIN #{}\r\n", self.channel));
+        write_raw(stream, &hello).map_err(|e| e.to_string())
+    }
+
+    fn drain_outgoing(&self, stream: &mut TlsStream, state: &SessionState) -> Result<(), String> {
+        while let Ok(text) = self.cmd_rx.try_recv() {
+            if !state.authenticated || !state.joined {
+                continue;
+            }
+            let line = format!(
+                "PRIVMSG #{} :{}\r\n",
+                self.channel,
+                sanitize_outgoing(&text)
+            );
+            write_raw(stream, &line).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn read_chunk(&self, stream: &mut TlsStream, state: &mut SessionState) -> Result<(), String> {
+        let mut chunk = [0u8; 8192];
+        match stream.read(&mut chunk) {
+            Ok(0) => Err("connection closed".into()),
+            Ok(n) => {
+                state.buf.extend_from_slice(&chunk[..n]);
+                state.last_rx = Instant::now();
+                state.pinged = false;
+                Ok(())
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn process_buffered_lines(
+        &self,
+        stream: &mut TlsStream,
+        state: &mut SessionState,
+    ) -> Option<SessionEnd> {
+        while let Some(pos) = state.buf.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = state.buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let Some(msg) = IrcMessage::parse(&line) else {
+                continue;
+            };
+            if let Some(end) = self.handle_irc_message(stream, state, msg) {
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    fn handle_irc_message(
+        &self,
+        stream: &mut TlsStream,
+        state: &mut SessionState,
+        msg: IrcMessage,
+    ) -> Option<SessionEnd> {
+        match msg.command.as_str() {
+            "PING" => {
+                let reply = format!("PONG :{}\r\n", msg.trailing().unwrap_or("tmi.twitch.tv"));
+                write_raw(stream, &reply)
+                    .err()
+                    .map(|e| SessionEnd::Disconnected(e.to_string()))
+            }
+            "PONG" => None,
+            "RECONNECT" => Some(SessionEnd::Disconnected(
+                "server requested reconnect".into(),
+            )),
+            "NOTICE" if is_auth_failure_notice(&msg) => Some(SessionEnd::AuthFailed),
+            "JOIN" => {
+                let is_self = msg
+                    .nick()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&state.nick));
+                if is_self && !state.joined {
+                    state.joined = true;
+                    self.emit(IrcEvent::Status(ConnectionStatus::Connected {
+                        authenticated: state.authenticated,
+                    }));
+                }
+                None
+            }
+            _ => {
+                self.emit(IrcEvent::Message(msg));
+                None
+            }
+        }
+    }
+
+    fn check_idle_and_token(
+        &mut self,
+        stream: &mut TlsStream,
+        state: &mut SessionState,
+    ) -> Option<SessionEnd> {
+        let idle = state.last_rx.elapsed();
+        if idle > IDLE_TIMEOUT {
+            return Some(SessionEnd::Disconnected("connection timed out".into()));
+        }
+        if idle > IDLE_PING_AFTER && !state.pinged {
+            state.pinged = true;
+            if let Err(e) = write_raw(stream, "PING :tmi.twitch.tv\r\n") {
+                return Some(SessionEnd::Disconnected(e.to_string()));
+            }
+        }
+        if state.authenticated && state.last_validate.elapsed() > REVALIDATE_EVERY {
+            state.last_validate = Instant::now();
+            self.check_token(true);
+            if self.token.is_none() {
+                return Some(SessionEnd::Disconnected("login expired".into()));
+            }
+        }
+        None
     }
 
     fn session(&mut self) -> (SessionEnd, bool) {
@@ -309,121 +488,27 @@ impl Worker {
             Some(t) => t.login.clone(),
             None => format!("justinfan{}", rand::random::<u32>() % 90000 + 10000),
         };
-        let mut hello = String::from("CAP REQ :twitch.tv/tags twitch.tv/commands\r\n");
-        if let Some(t) = &self.token {
-            hello.push_str(&format!("PASS oauth:{}\r\n", t.access_token));
+        if let Err(e) = self.send_handshake(&mut stream, &nick) {
+            return (SessionEnd::Disconnected(e), false);
         }
-        hello.push_str(&format!("NICK {nick}\r\nJOIN #{}\r\n", self.channel));
-        if let Err(e) = write_raw(&mut stream, &hello) {
-            return (SessionEnd::Disconnected(e.to_string()), false);
-        }
-
-        let authenticated = self.token.is_some();
-        let mut joined = false;
-        let mut buf: Vec<u8> = Vec::with_capacity(8192);
-        let mut chunk = [0u8; 8192];
-        let mut last_rx = Instant::now();
-        let mut pinged = false;
-        let mut last_validate = Instant::now();
+        let mut state = SessionState::new(nick, self.token.is_some());
 
         loop {
             if self.stopped() {
                 let _ = write_raw(&mut stream, "QUIT\r\n");
-                return (SessionEnd::Stopped, joined);
+                return (SessionEnd::Stopped, state.joined);
             }
-            while let Ok(text) = self.cmd_rx.try_recv() {
-                if !authenticated || !joined {
-                    continue;
-                }
-                let line = format!(
-                    "PRIVMSG #{} :{}\r\n",
-                    self.channel,
-                    sanitize_outgoing(&text)
-                );
-                if let Err(e) = write_raw(&mut stream, &line) {
-                    return (SessionEnd::Disconnected(e.to_string()), joined);
-                }
+            if let Err(e) = self.drain_outgoing(&mut stream, &state) {
+                return (SessionEnd::Disconnected(e), state.joined);
             }
-
-            match stream.read(&mut chunk) {
-                Ok(0) => return (SessionEnd::Disconnected("connection closed".into()), joined),
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    last_rx = Instant::now();
-                    pinged = false;
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return (SessionEnd::Disconnected(e.to_string()), joined),
+            if let Err(e) = self.read_chunk(&mut stream, &mut state) {
+                return (SessionEnd::Disconnected(e), state.joined);
             }
-
-            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&raw);
-                let Some(msg) = IrcMessage::parse(&line) else {
-                    continue;
-                };
-                match msg.command.as_str() {
-                    "PING" => {
-                        let reply =
-                            format!("PONG :{}\r\n", msg.trailing().unwrap_or("tmi.twitch.tv"));
-                        if let Err(e) = write_raw(&mut stream, &reply) {
-                            return (SessionEnd::Disconnected(e.to_string()), joined);
-                        }
-                    }
-                    "PONG" => {}
-                    "RECONNECT" => {
-                        return (
-                            SessionEnd::Disconnected("server requested reconnect".into()),
-                            joined,
-                        )
-                    }
-                    "NOTICE"
-                        if msg.params.first().map(String::as_str) == Some("*")
-                            && msg.trailing().map_or(false, |t| {
-                                t.contains("Login authentication failed")
-                                    || t.contains("Improperly formatted auth")
-                            }) =>
-                    {
-                        return (SessionEnd::AuthFailed, joined);
-                    }
-                    "JOIN" => {
-                        if msg.nick().map_or(false, |n| n.eq_ignore_ascii_case(&nick)) && !joined {
-                            joined = true;
-                            self.emit(IrcEvent::Status(ConnectionStatus::Connected {
-                                authenticated,
-                            }));
-                        }
-                    }
-                    _ => self.emit(IrcEvent::Message(msg)),
-                }
+            if let Some(end) = self.process_buffered_lines(&mut stream, &mut state) {
+                return (end, state.joined);
             }
-
-            let idle = last_rx.elapsed();
-            if idle > IDLE_TIMEOUT {
-                return (
-                    SessionEnd::Disconnected("connection timed out".into()),
-                    joined,
-                );
-            }
-            if idle > IDLE_PING_AFTER && !pinged {
-                pinged = true;
-                if let Err(e) = write_raw(&mut stream, "PING :tmi.twitch.tv\r\n") {
-                    return (SessionEnd::Disconnected(e.to_string()), joined);
-                }
-            }
-
-            if authenticated && last_validate.elapsed() > REVALIDATE_EVERY {
-                last_validate = Instant::now();
-                self.check_token(true);
-                if self.token.is_none() {
-                    // Token revoked: reconnect anonymously.
-                    return (SessionEnd::Disconnected("login expired".into()), joined);
-                }
+            if let Some(end) = self.check_idle_and_token(&mut stream, &mut state) {
+                return (end, state.joined);
             }
         }
     }

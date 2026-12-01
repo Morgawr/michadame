@@ -29,15 +29,98 @@ pub struct Pc98SearchIndex {
     pub extra_blob: String,
 }
 
-impl Pc98SearchIndex {
-    pub fn build(
+/// Owned query fragment newtype used for edit-distance and subsequence matching
+/// so query needles and candidate haystacks cannot be accidentally swapped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryFragment(pub String);
+
+impl QueryFragment {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Inputs used to construct a `Pc98SearchIndex`.
+#[derive(Debug, Clone, Default)]
+pub struct Pc98SearchIndexInput {
+    pub title: String,
+    pub category: Option<String>,
+    pub media_paths: Vec<std::path::PathBuf>,
+}
+
+impl Pc98SearchIndexInput {
+    pub fn from_media_groups(
         title: &str,
         category: Option<&str>,
-        floppies: &[std::path::PathBuf],
-        hdds: &[std::path::PathBuf],
-        cdroms: &[std::path::PathBuf],
+        media_groups: &[&[std::path::PathBuf]],
     ) -> Self {
-        let norm_title = normalize_text(title);
+        let media_paths = media_groups
+            .iter()
+            .flat_map(|group| group.iter().cloned())
+            .collect();
+        Self {
+            title: title.to_string(),
+            category: category.map(str::to_string),
+            media_paths,
+        }
+    }
+}
+
+fn collect_index_words(title_sources: &[&str]) -> Vec<String> {
+    let mut words = Vec::new();
+    for source in title_sources {
+        for raw_word in source.split_whitespace() {
+            let clean = strip_spaces_and_punct(raw_word);
+            if clean.len() < 2 || words.contains(&clean) {
+                continue;
+            }
+            let short = collapse_long_vowels(&clean);
+            words.push(clean);
+            if short.len() >= 2 && !words.contains(&short) {
+                words.push(short);
+            }
+        }
+    }
+    words
+}
+
+fn build_extra_blob(category: Option<&str>, media_paths: &[std::path::PathBuf]) -> String {
+    let mut extra_raw = String::new();
+    if let Some(cat) = category {
+        extra_raw.push_str(cat);
+        extra_raw.push(' ');
+    }
+    for stem in media_paths
+        .iter()
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
+    {
+        extra_raw.push_str(stem);
+        extra_raw.push(' ');
+    }
+    let norm_extra = normalize_text(&extra_raw);
+    let hira_extra = kanji_to_hiragana(&norm_extra);
+    let roma_extra = hiragana_to_romaji(&hira_extra, false);
+    let roma_extra_short = collapse_long_vowels(&strip_spaces_and_punct(&roma_extra));
+    format!(
+        "{} {} {} {}",
+        strip_spaces_and_punct(&norm_extra),
+        strip_spaces_and_punct(&hira_extra),
+        strip_spaces_and_punct(&roma_extra),
+        roma_extra_short
+    )
+}
+
+impl Pc98SearchIndex {
+    pub fn build(input: &Pc98SearchIndexInput) -> Self {
+        let norm_title = normalize_text(&input.title);
         let norm_title_compact = strip_spaces_and_punct(&norm_title);
         let hira_title = kanji_to_hiragana(&norm_title);
         let hira_title_compact = strip_spaces_and_punct(&hira_title);
@@ -50,43 +133,8 @@ impl Pc98SearchIndex {
         let romaji_short = collapse_long_vowels(&romaji_hepburn);
         let skeleton_title = phonetic_skeleton(&romaji_hepburn_spaced);
 
-        let mut words = Vec::new();
-        for w in norm_title
-            .split_whitespace()
-            .chain(romaji_hepburn_spaced.split_whitespace())
-        {
-            let clean = strip_spaces_and_punct(w);
-            if clean.len() >= 2 && !words.contains(&clean) {
-                words.push(clean.clone());
-                let short = collapse_long_vowels(&clean);
-                if short.len() >= 2 && !words.contains(&short) {
-                    words.push(short);
-                }
-            }
-        }
-
-        let mut extra_raw = String::new();
-        if let Some(cat) = category {
-            extra_raw.push_str(cat);
-            extra_raw.push(' ');
-        }
-        for path in floppies.iter().chain(hdds.iter()).chain(cdroms.iter()) {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                extra_raw.push_str(stem);
-                extra_raw.push(' ');
-            }
-        }
-        let norm_extra = normalize_text(&extra_raw);
-        let hira_extra = kanji_to_hiragana(&norm_extra);
-        let roma_extra = hiragana_to_romaji(&hira_extra, false);
-        let roma_extra_short = collapse_long_vowels(&strip_spaces_and_punct(&roma_extra));
-        let extra_blob = format!(
-            "{} {} {} {}",
-            strip_spaces_and_punct(&norm_extra),
-            strip_spaces_and_punct(&hira_extra),
-            strip_spaces_and_punct(&roma_extra),
-            roma_extra_short
-        );
+        let words = collect_index_words(&[&norm_title, &romaji_hepburn_spaced]);
+        let extra_blob = build_extra_blob(input.category.as_deref(), &input.media_paths);
 
         Self {
             norm_title,
@@ -107,10 +155,10 @@ impl Pc98SearchIndex {
 /// hoisted outside the per-game scoring loop so multi-script conversions run once per query.
 #[derive(Debug, Clone)]
 pub struct PreparedToken {
-    compact: String,
+    compact: QueryFragment,
     hira: String,
     roma: String,
-    roma_short: String,
+    roma_short: QueryFragment,
     roma_short_char_len: usize,
     roma_short_is_ascii: bool,
     skel: String,
@@ -118,13 +166,13 @@ pub struct PreparedToken {
 
 impl PreparedToken {
     fn from_norm_token(raw_tok: &str) -> Self {
-        let compact = strip_spaces_and_punct(raw_tok);
+        let compact = QueryFragment(strip_spaces_and_punct(raw_tok));
         if compact.is_empty() {
             return Self {
                 compact,
                 hira: String::new(),
                 roma: String::new(),
-                roma_short: String::new(),
+                roma_short: QueryFragment(String::new()),
                 roma_short_char_len: 0,
                 roma_short_is_ascii: true,
                 skel: String::new(),
@@ -136,16 +184,16 @@ impl PreparedToken {
         let roma_spaced = hiragana_to_romaji(&hira_raw, false);
         let en_expanded = expand_english_words_to_romaji(&roma_spaced);
         let roma = strip_spaces_and_punct(&en_expanded);
-        let roma_short = collapse_long_vowels(&roma);
-        let roma_short_char_len = roma_short.chars().count();
-        let roma_short_is_ascii = roma_short.is_ascii();
+        let roma_short_str = collapse_long_vowels(&roma);
+        let roma_short_char_len = roma_short_str.chars().count();
+        let roma_short_is_ascii = roma_short_str.is_ascii();
         let skel = phonetic_skeleton(&en_expanded);
 
         Self {
             compact,
             hira,
             roma,
-            roma_short,
+            roma_short: QueryFragment(roma_short_str),
             roma_short_char_len,
             roma_short_is_ascii,
             skel,
@@ -223,13 +271,13 @@ impl PreparedQuery {
         }
 
         // Bonus when a multi-token query matches contiguously as a phrase in romaji or normalized title
-        if self.tokens.len() > 1 && !self.joined_compact.is_empty() {
-            if idx.norm_title_compact.contains(&self.joined_compact)
+        if self.tokens.len() > 1
+            && !self.joined_compact.is_empty()
+            && (idx.norm_title_compact.contains(&self.joined_compact)
                 || idx.romaji_hepburn.contains(&self.joined_compact)
-                || idx.romaji_short.contains(&self.joined_short)
-            {
-                total_score += 450;
-            }
+                || idx.romaji_short.contains(&self.joined_short))
+        {
+            total_score += 450;
         }
 
         // Slight tie-breaker preference for shorter titles when match quality is otherwise equal
@@ -279,6 +327,160 @@ pub fn match_search_index_score(idx: &Pc98SearchIndex, query: &str) -> Option<i3
     prepared.score_index_with_buf(idx, &mut dp_buf)
 }
 
+#[derive(Clone, Copy)]
+struct SubstringScoreRule {
+    base: i32,
+    pos_penalty: i32,
+    prefix_bonus: i32,
+    exact_bonus: i32,
+    floor: i32,
+}
+
+fn score_substring_in(targets: &[&str], needle: &str, rule: SubstringScoreRule) -> i32 {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut best = 0;
+    for &target in targets {
+        let Some(pos) = target.find(needle) else {
+            continue;
+        };
+        let mut s = rule.base - (pos as i32) * rule.pos_penalty;
+        if pos == 0 {
+            s += rule.prefix_bonus;
+            if target.len() == needle.len() {
+                s += rule.exact_bonus;
+            }
+        }
+        best = best.max(s.max(rule.floor));
+    }
+    best
+}
+
+const NORM_TITLE_SCORE_RULE: SubstringScoreRule = SubstringScoreRule {
+    base: 1400,
+    pos_penalty: 4,
+    prefix_bonus: 300,
+    exact_bonus: 300,
+    floor: 900,
+};
+
+const HIRA_TITLE_SCORE_RULE: SubstringScoreRule = SubstringScoreRule {
+    base: 1380,
+    pos_penalty: 4,
+    prefix_bonus: 280,
+    exact_bonus: 0,
+    floor: 880,
+};
+
+const ROMA_SCORE_RULE: SubstringScoreRule = SubstringScoreRule {
+    base: 1300,
+    pos_penalty: 4,
+    prefix_bonus: 250,
+    exact_bonus: 0,
+    floor: 850,
+};
+
+const ROMA_SHORT_SCORE_RULE: SubstringScoreRule = SubstringScoreRule {
+    base: 1220,
+    pos_penalty: 4,
+    prefix_bonus: 220,
+    exact_bonus: 0,
+    floor: 800,
+};
+
+fn score_direct_and_romaji_matches(idx: &Pc98SearchIndex, tok: &PreparedToken) -> i32 {
+    let s_norm = score_substring_in(
+        &[&idx.norm_title_compact],
+        tok.compact.as_str(),
+        NORM_TITLE_SCORE_RULE,
+    );
+    let s_hira = score_substring_in(&[&idx.hira_title_compact], &tok.hira, HIRA_TITLE_SCORE_RULE);
+    let s_roma = score_substring_in(
+        &[&idx.romaji_hepburn, &idx.romaji_kunrei],
+        &tok.roma,
+        ROMA_SCORE_RULE,
+    );
+    let s_short = score_substring_in(
+        &[&idx.romaji_short, &idx.romaji_hepburn, &idx.romaji_kunrei],
+        tok.roma_short.as_str(),
+        ROMA_SHORT_SCORE_RULE,
+    );
+    s_norm.max(s_hira).max(s_roma).max(s_short)
+}
+
+fn score_extra_and_skeleton_matches(idx: &Pc98SearchIndex, tok: &PreparedToken) -> i32 {
+    let mut best = 0;
+    let candidates = [
+        tok.compact.as_str(),
+        tok.hira.as_str(),
+        tok.roma.as_str(),
+        tok.roma_short.as_str(),
+    ];
+    if candidates
+        .iter()
+        .any(|c| !c.is_empty() && idx.extra_blob.contains(c))
+    {
+        best = 750;
+    }
+    if tok.skel.len() >= 3 && !idx.skeleton_title.is_empty() {
+        let skel_score = score_substring_in(
+            &[&idx.skeleton_title],
+            &tok.skel,
+            SubstringScoreRule {
+                base: 680,
+                pos_penalty: 5,
+                prefix_bonus: 120,
+                exact_bonus: 0,
+                floor: 520,
+            },
+        );
+        best = best.max(skel_score);
+    }
+    best
+}
+
+fn score_word_edit_distance(
+    tok: &PreparedToken,
+    word: &str,
+    max_dist: usize,
+    dp_buf: &mut Vec<usize>,
+) -> i32 {
+    if !word.is_ascii() {
+        return 0;
+    }
+    let q_len = tok.roma_short.len();
+    if word.len().abs_diff(q_len) <= max_dist {
+        let d = damerau_levenshtein_with_buf(&tok.roma_short, word, dp_buf);
+        return if d <= max_dist {
+            540 - (d as i32) * 80
+        } else {
+            0
+        };
+    }
+    if word.len() > q_len {
+        let d = damerau_levenshtein_with_buf(&tok.roma_short, &word[..q_len], dp_buf);
+        return if d <= 1 { 500 } else { 0 };
+    }
+    0
+}
+
+fn score_typo_edit_distance(
+    idx: &Pc98SearchIndex,
+    tok: &PreparedToken,
+    dp_buf: &mut Vec<usize>,
+) -> i32 {
+    if tok.roma_short_char_len < 4 || !tok.roma_short_is_ascii {
+        return 0;
+    }
+    let max_dist = if tok.roma_short_char_len >= 7 { 2 } else { 1 };
+    idx.words
+        .iter()
+        .map(|w| score_word_edit_distance(tok, w, max_dist, dp_buf))
+        .max()
+        .unwrap_or(0)
+}
+
 fn score_prepared_token(
     idx: &Pc98SearchIndex,
     tok: &PreparedToken,
@@ -288,112 +490,55 @@ fn score_prepared_token(
         return Some(1);
     }
 
-    let mut best: i32 = 0;
-
-    // 1. Direct normalized title / Hiragana title match
-    if let Some(pos) = idx.norm_title_compact.find(&tok.compact) {
-        let mut s = 1400 - (pos as i32) * 4;
-        if pos == 0 {
-            s += 300;
-            if idx.norm_title_compact.len() == tok.compact.len() {
-                s += 300;
-            }
-        }
-        best = best.max(s.max(900));
-    }
-    if !tok.hira.is_empty() {
-        if let Some(pos) = idx.hira_title_compact.find(&tok.hira) {
-            let mut s = 1380 - (pos as i32) * 4;
-            if pos == 0 {
-                s += 280;
-            }
-            best = best.max(s.max(880));
-        }
+    let direct_best =
+        score_direct_and_romaji_matches(idx, tok).max(score_extra_and_skeleton_matches(idx, tok));
+    if direct_best > 0 {
+        return Some(direct_best);
     }
 
-    // 2. Romaji match (Hepburn, Kunrei, and Long-Vowel-Collapsed Short Romaji)
-    if !tok.roma.is_empty() {
-        for target in [&idx.romaji_hepburn, &idx.romaji_kunrei] {
-            if let Some(pos) = target.find(&tok.roma) {
-                let mut s = 1300 - (pos as i32) * 4;
-                if pos == 0 {
-                    s += 250;
-                }
-                best = best.max(s.max(850));
-            }
-        }
-    }
-    if !tok.roma_short.is_empty() {
-        for target in [&idx.romaji_short, &idx.romaji_hepburn, &idx.romaji_kunrei] {
-            if let Some(pos) = target.find(&tok.roma_short) {
-                let mut s = 1220 - (pos as i32) * 4;
-                if pos == 0 {
-                    s += 220;
-                }
-                best = best.max(s.max(800));
-            }
-        }
+    let typo_best = score_typo_edit_distance(idx, tok, dp_buf);
+    if typo_best > 0 {
+        return Some(typo_best);
     }
 
-    // 3. Category & Disk Filename stem match (e.g. "touhou", "wizbcf", "dokyu", "san4")
-    for candidate in [&tok.compact, &tok.hira, &tok.roma, &tok.roma_short] {
-        if !candidate.is_empty() && idx.extra_blob.contains(candidate.as_str()) {
-            best = best.max(750);
-        }
-    }
-
-    // 4. English-to-Katakana phonetic consonant skeleton match (for tokens with >= 3 skeleton chars)
-    if tok.skel.len() >= 3 && !idx.skeleton_title.is_empty() {
-        if let Some(pos) = idx.skeleton_title.find(&tok.skel) {
-            let mut s = 680 - (pos as i32) * 5;
-            if pos == 0 {
-                s += 120;
-            }
-            best = best.max(s.max(520));
-        }
-    }
-
-    if best > 0 {
-        return Some(best);
-    }
-
-    // 5. Typo-tolerant edit distance match (Damerau-Levenshtein <= 1 for len >= 4, <= 2 for len >= 7)
-    if tok.roma_short_char_len >= 4 && tok.roma_short_is_ascii {
-        let max_dist = if tok.roma_short_char_len >= 7 { 2 } else { 1 };
-        for word in &idx.words {
-            if !word.is_ascii() {
-                continue;
-            }
-            if word.len().abs_diff(tok.roma_short.len()) <= max_dist {
-                let d = damerau_levenshtein_with_buf(&tok.roma_short, word, dp_buf);
-                if d <= max_dist {
-                    best = best.max(540 - (d as i32) * 80);
-                }
-            } else if word.len() > tok.roma_short.len() {
-                // Check prefix of longer compound word
-                let prefix_len = tok.roma_short.len();
-                let d = damerau_levenshtein_with_buf(&tok.roma_short, &word[..prefix_len], dp_buf);
-                if d <= 1 {
-                    best = best.max(500);
-                }
-            }
-        }
-    }
-
-    if best > 0 {
-        return Some(best);
-    }
-
-    // 6. Subsequence fuzzy match (fzf-style) for abbreviations (e.g. "wiz6", "ultuw", "eam2")
     if tok.roma_short.len() >= 3 && tok.roma_short_is_ascii {
-        if let Some(sub_score) = subsequence_fuzzy_score(&tok.roma_short, &idx.romaji_short)
-            .or_else(|| subsequence_fuzzy_score(&tok.compact, &idx.norm_title_compact))
-        {
-            return Some(sub_score);
-        }
+        return subsequence_fuzzy_score(&tok.roma_short, &idx.romaji_short)
+            .or_else(|| subsequence_fuzzy_score(&tok.compact, &idx.norm_title_compact));
     }
 
     None
+}
+
+const SEPARATOR_CHARS: &[char] = &[
+    '・', '～', '〜', '－', '―', '‐', '：', '／', '（', '）', '【', '】', '「', '」', '『', '』',
+    '_', '-', '/', ':', '.', '(', ')', '[', ']', '~',
+];
+
+fn is_separator_char(c: char) -> bool {
+    c.is_whitespace() || SEPARATOR_CHARS.contains(&c)
+}
+
+fn push_normalized_single_char(c: char, out: &mut String) {
+    if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+        let ascii = char::from_u32((c as u32) - 0xFEE0).unwrap_or(c);
+        out.push(ascii.to_ascii_lowercase());
+    } else if ('\u{30A1}'..='\u{30F6}').contains(&c) {
+        out.push(char::from_u32((c as u32) - 0x60).unwrap_or(c));
+    } else if let Some(num_str) = roman_numeral_to_digits(c) {
+        out.push_str(num_str);
+    } else if ('\u{2460}'..='\u{2473}').contains(&c) {
+        let n = (c as u32) - 0x2460 + 1;
+        out.push_str(&n.to_string());
+    } else {
+        let norm_kanji = normalize_kanji_variant(c);
+        if norm_kanji != c {
+            out.push(norm_kanji);
+        } else if is_separator_char(c) {
+            out.push(' ');
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
 }
 
 /// Converts fullwidth ASCII/digits, Roman numerals, circled digits, halfwidth Katakana
@@ -406,193 +551,116 @@ pub fn normalize_text(input: &str) -> String {
 
     while i < chars.len() {
         let c = chars[i];
-
-        // 1. Halfwidth Katakana (U+FF66..=U+FF9F) with optional dakuten (ﾞ U+FF9E) / handakuten (ﾟ U+FF9F)
         if ('\u{FF66}'..='\u{FF9D}').contains(&c) {
-            let next = chars.get(i + 1).copied();
-            let (hira, consumed_next) = halfwidth_katakana_to_hiragana(c, next);
+            let (hira, consumed_next) =
+                halfwidth_katakana_to_hiragana(c, chars.get(i + 1).copied());
             out.push(hira);
             i += if consumed_next { 2 } else { 1 };
-            continue;
-        }
-        if c == '\u{FF70}' {
-            out.push('ー');
-            i += 1;
-            continue;
-        }
-        if matches!(c, '\u{FF61}'..='\u{FF65}' | '\u{FF9E}' | '\u{FF9F}') {
+        } else if matches!(c, '\u{FF61}'..='\u{FF65}' | '\u{FF9E}' | '\u{FF9F}') {
             out.push(' ');
             i += 1;
-            continue;
-        }
-
-        // 2. Fullwidth ASCII (U+FF01..=U+FF5E) -> Halfwidth lowercase ASCII
-        if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
-            let ascii = char::from_u32((c as u32) - 0xFEE0).unwrap_or(c);
-            out.push(ascii.to_ascii_lowercase());
+        } else {
+            push_normalized_single_char(c, &mut out);
             i += 1;
-            continue;
         }
-
-        // 3. Fullwidth Katakana (U+30A1..=U+30F6) -> Hiragana
-        if ('\u{30A1}'..='\u{30F6}').contains(&c) {
-            let hira = char::from_u32((c as u32) - 0x60).unwrap_or(c);
-            out.push(hira);
-            i += 1;
-            continue;
-        }
-
-        // 4. Roman numerals (U+2160..=U+217B) -> Arabic digits
-        if let Some(num_str) = roman_numeral_to_digits(c) {
-            out.push_str(num_str);
-            i += 1;
-            continue;
-        }
-
-        // 5. Circled digits ①..⑳ (U+2460..=U+2473)
-        if ('\u{2460}'..='\u{2473}').contains(&c) {
-            let n = (c as u32) - 0x2460 + 1;
-            out.push_str(&n.to_string());
-            i += 1;
-            continue;
-        }
-
-        // 6. Kyujitai / variant Kanji -> standard Shinjitai Kanji
-        let norm_kanji = normalize_kanji_variant(c);
-        if norm_kanji != c {
-            out.push(norm_kanji);
-            i += 1;
-            continue;
-        }
-
-        // 7. Separators / punctuation -> space
-        if c.is_whitespace()
-            || matches!(
-                c,
-                '・' | '～'
-                    | '〜'
-                    | '－'
-                    | '―'
-                    | '‐'
-                    | '：'
-                    | '／'
-                    | '（'
-                    | '）'
-                    | '【'
-                    | '】'
-                    | '「'
-                    | '」'
-                    | '『'
-                    | '』'
-                    | '_'
-                    | '-'
-                    | '/'
-                    | ':'
-                    | '.'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '~'
-            )
-        {
-            out.push(' ');
-            i += 1;
-            continue;
-        }
-
-        out.push(c.to_ascii_lowercase());
-        i += 1;
     }
 
     out
 }
 
+const KANJI_VARIANT_MAP: &[(char, char)] = &[
+    ('國', '国'),
+    ('靈', '霊'),
+    ('傳', '伝'),
+    ('戰', '戦'),
+    ('學', '学'),
+    ('劍', '剣'),
+    ('剱', '剣'),
+    ('戀', '恋'),
+    ('櫻', '桜'),
+    ('眞', '真'),
+    ('神', '神'),
+    ('獸', '獣'),
+    ('鬪', '闘'),
+    ('雙', '双'),
+    ('錄', '録'),
+    ('龍', '竜'),
+    ('嶋', '島'),
+    ('嶌', '島'),
+    ('齋', '斉'),
+    ('齊', '斉'),
+    ('邊', '辺'),
+    ('邉', '辺'),
+    ('澤', '沢'),
+    ('舊', '旧'),
+    ('畫', '画'),
+    ('號', '号'),
+    ('變', '変'),
+    ('體', '体'),
+    ('藝', '芸'),
+    ('團', '団'),
+    ('圓', '円'),
+    ('壓', '圧'),
+    ('廣', '広'),
+    ('應', '応'),
+    ('戲', '戯'),
+    ('擊', '撃'),
+    ('斷', '断'),
+    ('會', '会'),
+    ('榮', '栄'),
+    ('樂', '楽'),
+    ('氣', '気'),
+    ('淨', '浄'),
+    ('滿', '満'),
+    ('潛', '潜'),
+    ('燈', '灯'),
+    ('爭', '争'),
+    ('獨', '独'),
+    ('獵', '猟'),
+    ('獻', '献'),
+    ('發', '発'),
+    ('盜', '盗'),
+    ('盡', '尽'),
+    ('禮', '礼'),
+    ('祕', '秘'),
+    ('絲', '糸'),
+    ('繪', '絵'),
+    ('續', '続'),
+    ('聲', '声'),
+    ('腦', '脳'),
+    ('萬', '万'),
+    ('處', '処'),
+    ('蟲', '虫'),
+    ('覺', '覚'),
+    ('觀', '観'),
+    ('譯', '訳'),
+    ('讀', '読'),
+    ('豐', '豊'),
+    ('賣', '売'),
+    ('轉', '転'),
+    ('輕', '軽'),
+    ('遙', '遥'),
+    ('醉', '酔'),
+    ('釋', '釈'),
+    ('鐵', '鉄'),
+    ('關', '関'),
+    ('險', '険'),
+    ('隱', '隠'),
+    ('雜', '雑'),
+    ('靜', '静'),
+    ('顯', '顕'),
+    ('飜', '翻'),
+    ('餘', '余'),
+    ('驅', '駆'),
+    ('髓', '髄'),
+    ('默', '黙'),
+];
+
 fn normalize_kanji_variant(c: char) -> char {
-    match c {
-        '國' => '国',
-        '靈' => '霊',
-        '傳' => '伝',
-        '戰' => '戦',
-        '學' => '学',
-        '劍' | '剱' => '剣',
-        '戀' => '恋',
-        '櫻' => '桜',
-        '眞' => '真',
-        '神' => '神',
-        '獸' => '獣',
-        '鬪' => '闘',
-        '雙' => '双',
-        '錄' => '録',
-        '龍' => '竜',
-        '嶋' | '嶌' => '島',
-        '齋' | '齊' => '斉',
-        '邊' | '邉' => '辺',
-        '澤' => '沢',
-        '舊' => '旧',
-        '畫' => '画',
-        '號' => '号',
-        '變' => '変',
-        '體' => '体',
-        '藝' => '芸',
-        '團' => '団',
-        '圓' => '円',
-        '壓' => '圧',
-        '廣' => '広',
-        '應' => '応',
-        '戲' => '戯',
-        '擊' => '撃',
-        '斷' => '断',
-        '會' => '会',
-        '榮' => '栄',
-        '樂' => '楽',
-        '氣' => '気',
-        '淨' => '浄',
-        '滿' => '満',
-        '潛' => '潜',
-        '燈' => '灯',
-        '爭' => '争',
-        '獨' => '独',
-        '獵' => '猟',
-        '獻' => '献',
-        '發' => '発',
-        '盜' => '盗',
-        '盡' => '尽',
-        '禮' => '礼',
-        '祕' => '秘',
-        '絲' => '糸',
-        '繪' => '絵',
-        '續' => '続',
-        '聲' => '声',
-        '腦' => '脳',
-        '萬' => '万',
-        '處' => '処',
-        '蟲' => '虫',
-        '覺' => '覚',
-        '觀' => '観',
-        '譯' => '訳',
-        '讀' => '読',
-        '豐' => '豊',
-        '賣' => '売',
-        '轉' => '転',
-        '輕' => '軽',
-        '遙' => '遥',
-        '醉' => '酔',
-        '釋' => '釈',
-        '鐵' => '鉄',
-        '關' => '関',
-        '險' => '険',
-        '隱' => '隠',
-        '雜' => '雑',
-        '靜' => '静',
-        '顯' => '顕',
-        '飜' => '翻',
-        '餘' => '余',
-        '驅' => '駆',
-        '髓' => '髄',
-        '默' => '黙',
-        _ => c,
-    }
+    KANJI_VARIANT_MAP
+        .iter()
+        .find(|&&(src, _)| src == c)
+        .map_or(c, |&(_, dst)| dst)
 }
 
 fn roman_numeral_to_digits(c: char) -> Option<&'static str> {
@@ -613,113 +681,114 @@ fn roman_numeral_to_digits(c: char) -> Option<&'static str> {
     }
 }
 
+const HW_KATA_BASE: &[(char, char)] = &[
+    ('\u{FF66}', 'を'),
+    ('\u{FF67}', 'ぁ'),
+    ('\u{FF68}', 'ぃ'),
+    ('\u{FF69}', 'ぅ'),
+    ('\u{FF6A}', 'ぇ'),
+    ('\u{FF6B}', 'ぉ'),
+    ('\u{FF6C}', 'ゃ'),
+    ('\u{FF6D}', 'ゅ'),
+    ('\u{FF6E}', 'ょ'),
+    ('\u{FF6F}', 'っ'),
+    ('\u{FF71}', 'あ'),
+    ('\u{FF72}', 'い'),
+    ('\u{FF73}', 'う'),
+    ('\u{FF74}', 'え'),
+    ('\u{FF75}', 'お'),
+    ('\u{FF76}', 'か'),
+    ('\u{FF77}', 'き'),
+    ('\u{FF78}', 'く'),
+    ('\u{FF79}', 'け'),
+    ('\u{FF7A}', 'こ'),
+    ('\u{FF7B}', 'さ'),
+    ('\u{FF7C}', 'し'),
+    ('\u{FF7D}', 'す'),
+    ('\u{FF7E}', 'せ'),
+    ('\u{FF7F}', 'そ'),
+    ('\u{FF80}', 'た'),
+    ('\u{FF81}', 'ち'),
+    ('\u{FF82}', 'つ'),
+    ('\u{FF83}', 'て'),
+    ('\u{FF84}', 'と'),
+    ('\u{FF85}', 'な'),
+    ('\u{FF86}', 'に'),
+    ('\u{FF87}', 'ぬ'),
+    ('\u{FF88}', 'ね'),
+    ('\u{FF89}', 'の'),
+    ('\u{FF8A}', 'は'),
+    ('\u{FF8B}', 'ひ'),
+    ('\u{FF8C}', 'ふ'),
+    ('\u{FF8D}', 'へ'),
+    ('\u{FF8E}', 'ほ'),
+    ('\u{FF8F}', 'ま'),
+    ('\u{FF90}', 'み'),
+    ('\u{FF91}', 'む'),
+    ('\u{FF92}', 'め'),
+    ('\u{FF93}', 'も'),
+    ('\u{FF94}', 'ゃ'),
+    ('\u{FF95}', 'ゅ'),
+    ('\u{FF96}', 'ょ'),
+    ('\u{FF97}', 'ら'),
+    ('\u{FF98}', 'り'),
+    ('\u{FF99}', 'る'),
+    ('\u{FF9A}', 'れ'),
+    ('\u{FF9B}', 'ろ'),
+    ('\u{FF9C}', 'わ'),
+    ('\u{FF9D}', 'ん'),
+];
+
+const HW_KATA_DAKUTEN: &[(char, char)] = &[
+    ('\u{FF73}', 'ゔ'),
+    ('\u{FF76}', 'が'),
+    ('\u{FF77}', 'ぎ'),
+    ('\u{FF78}', 'ぐ'),
+    ('\u{FF79}', 'げ'),
+    ('\u{FF7A}', 'ご'),
+    ('\u{FF7B}', 'ざ'),
+    ('\u{FF7C}', 'じ'),
+    ('\u{FF7D}', 'ず'),
+    ('\u{FF7E}', 'ぜ'),
+    ('\u{FF7F}', 'ぞ'),
+    ('\u{FF80}', 'だ'),
+    ('\u{FF81}', 'ぢ'),
+    ('\u{FF82}', 'づ'),
+    ('\u{FF83}', 'で'),
+    ('\u{FF84}', 'ど'),
+    ('\u{FF8A}', 'ば'),
+    ('\u{FF8B}', 'び'),
+    ('\u{FF8C}', 'ぶ'),
+    ('\u{FF8D}', 'べ'),
+    ('\u{FF8E}', 'ぼ'),
+];
+
+const HW_KATA_HANDAKUTEN: &[(char, char)] = &[
+    ('\u{FF8A}', 'ぱ'),
+    ('\u{FF8B}', 'ぴ'),
+    ('\u{FF8C}', 'ぷ'),
+    ('\u{FF8D}', 'ぺ'),
+    ('\u{FF8E}', 'ぽ'),
+];
+
+fn lookup_char_pair(table: &[(char, char)], key: char) -> Option<char> {
+    table
+        .iter()
+        .find(|&&(src, _)| src == key)
+        .map(|&(_, dst)| dst)
+}
+
 fn halfwidth_katakana_to_hiragana(c: char, next: Option<char>) -> (char, bool) {
-    let dakuten = next == Some('\u{FF9E}');
-    let handakuten = next == Some('\u{FF9F}');
-    match c {
-        '\u{FF66}' => ('を', false),
-        '\u{FF67}' => ('ぁ', false),
-        '\u{FF68}' => ('ぃ', false),
-        '\u{FF69}' => ('ぅ', false),
-        '\u{FF6A}' => ('ぇ', false),
-        '\u{FF6B}' => ('ぉ', false),
-        '\u{FF6C}' => ('ゃ', false),
-        '\u{FF6D}' => ('ゅ', false),
-        '\u{FF6E}' => ('ょ', false),
-        '\u{FF6F}' => ('っ', false),
-        '\u{FF71}' => ('あ', false),
-        '\u{FF72}' => ('い', false),
-        '\u{FF73}' => {
-            if dakuten {
-                ('ゔ', true)
-            } else {
-                ('う', false)
-            }
+    if next == Some('\u{FF9E}') {
+        if let Some(voiced) = lookup_char_pair(HW_KATA_DAKUTEN, c) {
+            return (voiced, true);
         }
-        '\u{FF74}' => ('え', false),
-        '\u{FF75}' => ('お', false),
-        '\u{FF76}' => (if dakuten { 'が' } else { 'か' }, dakuten),
-        '\u{FF77}' => (if dakuten { 'ぎ' } else { 'き' }, dakuten),
-        '\u{FF78}' => (if dakuten { 'ぐ' } else { 'く' }, dakuten),
-        '\u{FF79}' => (if dakuten { 'げ' } else { 'け' }, dakuten),
-        '\u{FF7A}' => (if dakuten { 'ご' } else { 'こ' }, dakuten),
-        '\u{FF7B}' => (if dakuten { 'ざ' } else { 'さ' }, dakuten),
-        '\u{FF7C}' => (if dakuten { 'じ' } else { 'し' }, dakuten),
-        '\u{FF7D}' => (if dakuten { 'ず' } else { 'す' }, dakuten),
-        '\u{FF7E}' => (if dakuten { 'ぜ' } else { 'せ' }, dakuten),
-        '\u{FF7F}' => (if dakuten { 'ぞ' } else { 'そ' }, dakuten),
-        '\u{FF80}' => (if dakuten { 'だ' } else { 'た' }, dakuten),
-        '\u{FF81}' => (if dakuten { 'ぢ' } else { 'ち' }, dakuten),
-        '\u{FF82}' => (if dakuten { 'づ' } else { 'つ' }, dakuten),
-        '\u{FF83}' => (if dakuten { 'で' } else { 'て' }, dakuten),
-        '\u{FF84}' => (if dakuten { 'ど' } else { 'と' }, dakuten),
-        '\u{FF85}' => ('な', false),
-        '\u{FF86}' => ('に', false),
-        '\u{FF87}' => ('ぬ', false),
-        '\u{FF88}' => ('ね', false),
-        '\u{FF89}' => ('の', false),
-        '\u{FF8A}' => {
-            if dakuten {
-                ('ば', true)
-            } else if handakuten {
-                ('ぱ', true)
-            } else {
-                ('は', false)
-            }
+    } else if next == Some('\u{FF9F}') {
+        if let Some(semi_voiced) = lookup_char_pair(HW_KATA_HANDAKUTEN, c) {
+            return (semi_voiced, true);
         }
-        '\u{FF8B}' => {
-            if dakuten {
-                ('び', true)
-            } else if handakuten {
-                ('ぴ', true)
-            } else {
-                ('ひ', false)
-            }
-        }
-        '\u{FF8C}' => {
-            if dakuten {
-                ('ぶ', true)
-            } else if handakuten {
-                ('ぷ', true)
-            } else {
-                ('ふ', false)
-            }
-        }
-        '\u{FF8D}' => {
-            if dakuten {
-                ('べ', true)
-            } else if handakuten {
-                ('ぺ', true)
-            } else {
-                ('へ', false)
-            }
-        }
-        '\u{FF8E}' => {
-            if dakuten {
-                ('ぼ', true)
-            } else if handakuten {
-                ('ぽ', true)
-            } else {
-                ('ほ', false)
-            }
-        }
-        '\u{FF8F}' => ('ま', false),
-        '\u{FF90}' => ('み', false),
-        '\u{FF91}' => ('む', false),
-        '\u{FF92}' => ('め', false),
-        '\u{FF93}' => ('も', false),
-        '\u{FF94}' => ('ゃ', false),
-        '\u{FF95}' => ('ゅ', false),
-        '\u{FF96}' => ('ょ', false),
-        '\u{FF97}' => ('ら', false),
-        '\u{FF98}' => ('り', false),
-        '\u{FF99}' => ('る', false),
-        '\u{FF9A}' => ('れ', false),
-        '\u{FF9B}' => ('ろ', false),
-        '\u{FF9C}' => ('わ', false),
-        '\u{FF9D}' => ('ん', false),
-        _ => (c, false),
     }
+    (lookup_char_pair(HW_KATA_BASE, c).unwrap_or(c), false)
 }
 
 fn is_kanji_char(c: char) -> bool {
@@ -740,6 +809,17 @@ fn lookup_kanji_char(c: char) -> Option<&'static str> {
         .map(|i| KANJI_CHARS[i].1)
 }
 
+fn match_longest_kanji_word(chars: &[char], start: usize) -> Option<(usize, &'static str)> {
+    let max_len = (chars.len() - start).min(8);
+    for len in (2..=max_len).rev() {
+        let cand: String = chars[start..start + len].iter().collect();
+        if let Some(reading) = lookup_kanji_word(&cand) {
+            return Some((len, reading));
+        }
+    }
+    None
+}
+
 /// Converts Kanji sequences inside `text` into Hiragana using `KANJI_WORDS` (longest-prefix match)
 /// and `KANJI_CHARS` fallback. Also converts Katakana to Hiragana.
 pub fn kanji_to_hiragana(text: &str) -> String {
@@ -751,51 +831,46 @@ pub fn kanji_to_hiragana(text: &str) -> String {
     while i < chars.len() {
         let c = chars[i];
         if ('\u{30A1}'..='\u{30F6}').contains(&c) {
-            let hira = char::from_u32((c as u32) - 0x60).unwrap_or(c);
-            out.push(hira);
+            out.push(char::from_u32((c as u32) - 0x60).unwrap_or(c));
             i += 1;
-            continue;
-        }
-        if !is_kanji_char(c) {
+        } else if !is_kanji_char(c) {
             out.push(c);
             i += 1;
-            continue;
-        }
-
-        // Try longest compound match (up to 8 chars) in KANJI_WORDS, checking both normalized
-        // and original Kanji forms.
-        let max_len = (chars.len() - i).min(8);
-        let mut matched_len = 0;
-        for len in (2..=max_len).rev() {
-            let cand: String = chars[i..i + len].iter().collect();
-            if let Some(reading) = lookup_kanji_word(&cand) {
-                out.push_str(reading);
-                last_kanji_reading = reading;
-                matched_len = len;
-                break;
-            }
-        }
-        if matched_len > 0 {
-            i += matched_len;
-            continue;
-        }
-
-        if c == '々' && !last_kanji_reading.is_empty() {
-            out.push_str(last_kanji_reading);
-            i += 1;
-            continue;
-        }
-
-        if let Some(reading) = lookup_kanji_char(c) {
+        } else if let Some((matched_len, reading)) = match_longest_kanji_word(&chars, i) {
             out.push_str(reading);
             last_kanji_reading = reading;
+            i += matched_len;
+        } else if c == '々' && !last_kanji_reading.is_empty() {
+            out.push_str(last_kanji_reading);
+            i += 1;
         } else {
-            out.push(c);
+            if let Some(reading) = lookup_kanji_char(c) {
+                out.push_str(reading);
+                last_kanji_reading = reading;
+            } else {
+                out.push(c);
+            }
+            i += 1;
         }
-        i += 1;
     }
 
     out
+}
+
+fn sokuon_doubled_consonant(chars: &[char], idx: usize, kunrei: bool) -> Option<char> {
+    let nc = chars.get(idx + 1).copied()?;
+    let (next_roma, _) = kana_pair_to_romaji(nc, chars.get(idx + 2).copied(), kunrei);
+    next_roma
+        .chars()
+        .next()
+        .filter(|&ch| ch.is_ascii_alphabetic() && !matches!(ch, 'a' | 'i' | 'u' | 'e' | 'o'))
+}
+
+fn last_romaji_vowel(out: &str) -> Option<char> {
+    out.chars()
+        .rev()
+        .take(2)
+        .find(|&ch| matches!(ch, 'a' | 'i' | 'u' | 'e' | 'o'))
 }
 
 /// Converts Hiragana text to Romaji (either Hepburn or Kunrei/Wapuro).
@@ -806,41 +881,22 @@ pub fn hiragana_to_romaji(text: &str, kunrei: bool) -> String {
 
     while i < chars.len() {
         let c = chars[i];
-        let next = chars.get(i + 1).copied();
-
-        // Sokuon (small tsu `っ`): doubles the first consonant of the following kana
         if c == 'っ' {
-            if let Some(nc) = next {
-                let (next_roma, _) = kana_pair_to_romaji(nc, chars.get(i + 2).copied(), kunrei);
-                if let Some(first_ch) = next_roma.chars().next() {
-                    if first_ch.is_ascii_alphabetic()
-                        && !matches!(first_ch, 'a' | 'i' | 'u' | 'e' | 'o')
-                    {
-                        out.push(first_ch);
-                        i += 1;
-                        continue;
-                    }
-                }
+            if let Some(ch) = sokuon_doubled_consonant(&chars, i, kunrei) {
+                out.push(ch);
             }
             i += 1;
             continue;
         }
-
-        // Prolonged sound mark (`ー`): repeats the last vowel in `out`
         if c == 'ー' {
-            if let Some(last_v) = out
-                .chars()
-                .rev()
-                .take(2)
-                .find(|&ch| matches!(ch, 'a' | 'i' | 'u' | 'e' | 'o'))
-            {
+            if let Some(last_v) = last_romaji_vowel(&out) {
                 out.push(last_v);
             }
             i += 1;
             continue;
         }
 
-        let (roma, consumed) = kana_pair_to_romaji(c, next, kunrei);
+        let (roma, consumed) = kana_pair_to_romaji(c, chars.get(i + 1).copied(), kunrei);
         if consumed > 0 {
             out.push_str(roma);
             i += consumed;
@@ -853,165 +909,185 @@ pub fn hiragana_to_romaji(text: &str, kunrei: bool) -> String {
     out
 }
 
+const KANA_DIGRAPH_TABLE: &[(char, char, &str, &str)] = &[
+    ('き', 'ゃ', "kya", "kya"),
+    ('き', 'ゅ', "kyu", "kyu"),
+    ('き', 'ょ', "kyo", "kyo"),
+    ('ぎ', 'ゃ', "gya", "gya"),
+    ('ぎ', 'ゅ', "gyu", "gyu"),
+    ('ぎ', 'ょ', "gyo", "gyo"),
+    ('し', 'ゃ', "sha", "sya"),
+    ('し', 'ゅ', "shu", "syu"),
+    ('し', 'ょ', "sho", "syo"),
+    ('し', 'ぇ', "she", "she"),
+    ('じ', 'ゃ', "ja", "zya"),
+    ('ぢ', 'ゃ', "ja", "zya"),
+    ('じ', 'ゅ', "ju", "zyu"),
+    ('ぢ', 'ゅ', "ju", "zyu"),
+    ('じ', 'ょ', "jo", "zyo"),
+    ('ぢ', 'ょ', "jo", "zyo"),
+    ('じ', 'ぇ', "je", "je"),
+    ('ち', 'ゃ', "cha", "tya"),
+    ('ち', 'ゅ', "chu", "tyu"),
+    ('ち', 'ょ', "cho", "tyo"),
+    ('ち', 'ぇ', "che", "che"),
+    ('て', 'ぃ', "ti", "ti"),
+    ('で', 'ぃ', "di", "di"),
+    ('て', 'ゅ', "tyu", "tyu"),
+    ('で', 'ゅ', "dyu", "dyu"),
+    ('と', 'ぅ', "tu", "tu"),
+    ('ど', 'ぅ', "du", "du"),
+    ('に', 'ゃ', "nya", "nya"),
+    ('に', 'ゅ', "nyu", "nyu"),
+    ('に', 'ょ', "nyo", "nyo"),
+    ('ひ', 'ゃ', "hya", "hya"),
+    ('ひ', 'ゅ', "hyu", "hyu"),
+    ('ひ', 'ょ', "hyo", "hyo"),
+    ('び', 'ゃ', "bya", "bya"),
+    ('び', 'ゅ', "byu", "byu"),
+    ('び', 'ょ', "byo", "byo"),
+    ('ぴ', 'ゃ', "pya", "pya"),
+    ('ぴ', 'ゅ', "pyu", "pyu"),
+    ('ぴ', 'ょ', "pyo", "pyo"),
+    ('ふ', 'ぁ', "fa", "fa"),
+    ('ふ', 'ぃ', "fi", "fi"),
+    ('ふ', 'ぇ', "fe", "fe"),
+    ('ふ', 'ぉ', "fo", "fo"),
+    ('ふ', 'ゅ', "fyu", "fyu"),
+    ('み', 'ゃ', "mya", "mya"),
+    ('み', 'ゅ', "myu", "myu"),
+    ('み', 'ょ', "myo", "myo"),
+    ('り', 'ゃ', "rya", "rya"),
+    ('り', 'ゅ', "ryu", "ryu"),
+    ('り', 'ょ', "ryo", "ryo"),
+    ('う', 'ぃ', "wi", "wi"),
+    ('う', 'ぇ', "we", "we"),
+    ('う', 'ぉ', "wo", "wo"),
+    ('ゔ', 'ぁ', "va", "va"),
+    ('ゔ', 'ぃ', "vi", "vi"),
+    ('ゔ', 'ぇ', "ve", "ve"),
+    ('ゔ', 'ぉ', "vo", "vo"),
+    ('ゔ', 'ゅ', "vyu", "vyu"),
+    ('く', 'ぁ', "kwa", "kwa"),
+    ('く', 'ゎ', "kwa", "kwa"),
+    ('く', 'ぃ', "kwi", "kwi"),
+    ('く', 'ぇ', "kwe", "kwe"),
+    ('く', 'ぉ', "kwo", "kwo"),
+    ('ぐ', 'ぁ', "gwa", "gwa"),
+    ('ぐ', 'ゎ', "gwa", "gwa"),
+    ('つ', 'ぁ', "tsa", "tsa"),
+    ('つ', 'ぃ', "tsi", "tsi"),
+    ('つ', 'ぇ', "tse", "tse"),
+    ('つ', 'ぉ', "tso", "tso"),
+];
+
+const KANA_SINGLE_TABLE: &[(char, &str, &str)] = &[
+    ('あ', "a", "a"),
+    ('ぁ', "a", "a"),
+    ('い', "i", "i"),
+    ('ぃ', "i", "i"),
+    ('う', "u", "u"),
+    ('ぅ', "u", "u"),
+    ('え', "e", "e"),
+    ('ぇ', "e", "e"),
+    ('お', "o", "o"),
+    ('ぉ', "o", "o"),
+    ('か', "ka", "ka"),
+    ('ゕ', "ka", "ka"),
+    ('き', "ki", "ki"),
+    ('く', "ku", "ku"),
+    ('け', "ke", "ke"),
+    ('ゖ', "ke", "ke"),
+    ('こ', "ko", "ko"),
+    ('が', "ga", "ga"),
+    ('ぎ', "gi", "gi"),
+    ('ぐ', "gu", "gu"),
+    ('げ', "ge", "ge"),
+    ('ご', "go", "go"),
+    ('さ', "sa", "sa"),
+    ('し', "shi", "si"),
+    ('す', "su", "su"),
+    ('せ', "se", "se"),
+    ('そ', "so", "so"),
+    ('ざ', "za", "za"),
+    ('じ', "ji", "zi"),
+    ('ず', "zu", "zu"),
+    ('ぜ', "ze", "ze"),
+    ('ぞ', "zo", "zo"),
+    ('た', "ta", "ta"),
+    ('ち', "chi", "ti"),
+    ('つ', "tsu", "tu"),
+    ('て', "te", "te"),
+    ('と', "to", "to"),
+    ('だ', "da", "da"),
+    ('ぢ', "ji", "di"),
+    ('づ', "zu", "du"),
+    ('で', "de", "de"),
+    ('ど', "do", "do"),
+    ('な', "na", "na"),
+    ('に', "ni", "ni"),
+    ('ぬ', "nu", "nu"),
+    ('ね', "ne", "ne"),
+    ('の', "no", "no"),
+    ('は', "ha", "ha"),
+    ('ひ', "hi", "hi"),
+    ('ふ', "fu", "hu"),
+    ('へ', "he", "he"),
+    ('ほ', "ho", "ho"),
+    ('ば', "ba", "ba"),
+    ('び', "bi", "bi"),
+    ('ぶ', "bu", "bu"),
+    ('べ', "be", "be"),
+    ('ぼ', "bo", "bo"),
+    ('ぱ', "pa", "pa"),
+    ('ぴ', "pi", "pi"),
+    ('ぷ', "pu", "pu"),
+    ('ぺ', "pe", "pe"),
+    ('ぽ', "po", "po"),
+    ('ま', "ma", "ma"),
+    ('み', "mi", "mi"),
+    ('む', "mu", "mu"),
+    ('め', "me", "me"),
+    ('も', "mo", "mo"),
+    ('や', "ya", "ya"),
+    ('ゃ', "ya", "ya"),
+    ('ゆ', "yu", "yu"),
+    ('ゅ', "yu", "yu"),
+    ('よ', "yo", "yo"),
+    ('ょ', "yo", "yo"),
+    ('ら', "ra", "ra"),
+    ('り', "ri", "ri"),
+    ('る', "ru", "ru"),
+    ('れ', "re", "re"),
+    ('ろ', "ro", "ro"),
+    ('わ', "wa", "wa"),
+    ('ゎ', "wa", "wa"),
+    ('ゐ', "wi", "wi"),
+    ('ゑ', "we", "we"),
+    ('を', "o", "o"),
+    ('ん', "n", "n"),
+    ('ゔ', "vu", "vu"),
+];
+
+fn lookup_kana_digraph(c: char, next: char, kunrei: bool) -> Option<&'static str> {
+    KANA_DIGRAPH_TABLE
+        .iter()
+        .find(|&&(c1, c2, _, _)| c1 == c && c2 == next)
+        .map(|&(_, _, hep, kun)| if kunrei { kun } else { hep })
+}
+
+fn lookup_kana_single(c: char, kunrei: bool) -> Option<&'static str> {
+    KANA_SINGLE_TABLE
+        .iter()
+        .find(|&&(ch, _, _)| ch == c)
+        .map(|&(_, hep, kun)| if kunrei { kun } else { hep })
+}
+
 fn kana_pair_to_romaji(c: char, next: Option<char>, kunrei: bool) -> (&'static str, usize) {
-    // 1. Digraphs (Youon / foreign combinations)
-    if let Some(n) = next {
-        let digraph: Option<&'static str> = match (c, n) {
-            ('き', 'ゃ') => Some("kya"),
-            ('き', 'ゅ') => Some("kyu"),
-            ('き', 'ょ') => Some("kyo"),
-            ('ぎ', 'ゃ') => Some("gya"),
-            ('ぎ', 'ゅ') => Some("gyu"),
-            ('ぎ', 'ょ') => Some("gyo"),
-            ('し', 'ゃ') => Some(if kunrei { "sya" } else { "sha" }),
-            ('し', 'ゅ') => Some(if kunrei { "syu" } else { "shu" }),
-            ('し', 'ょ') => Some(if kunrei { "syo" } else { "sho" }),
-            ('し', 'ぇ') => Some("she"),
-            ('じ', 'ゃ') | ('ぢ', 'ゃ') => Some(if kunrei { "zya" } else { "ja" }),
-            ('じ', 'ゅ') | ('ぢ', 'ゅ') => Some(if kunrei { "zyu" } else { "ju" }),
-            ('じ', 'ょ') | ('ぢ', 'ょ') => Some(if kunrei { "zyo" } else { "jo" }),
-            ('じ', 'ぇ') => Some("je"),
-            ('ち', 'ゃ') => Some(if kunrei { "tya" } else { "cha" }),
-            ('ち', 'ゅ') => Some(if kunrei { "tyu" } else { "chu" }),
-            ('ち', 'ょ') => Some(if kunrei { "tyo" } else { "cho" }),
-            ('ち', 'ぇ') => Some("che"),
-            ('て', 'ぃ') => Some("ti"),
-            ('で', 'ぃ') => Some("di"),
-            ('て', 'ゅ') => Some("tyu"),
-            ('で', 'ゅ') => Some("dyu"),
-            ('と', 'ぅ') => Some("tu"),
-            ('ど', 'ぅ') => Some("du"),
-            ('に', 'ゃ') => Some("nya"),
-            ('に', 'ゅ') => Some("nyu"),
-            ('に', 'ょ') => Some("nyo"),
-            ('ひ', 'ゃ') => Some("hya"),
-            ('ひ', 'ゅ') => Some("hyu"),
-            ('ひ', 'ょ') => Some("hyo"),
-            ('び', 'ゃ') => Some("bya"),
-            ('び', 'ゅ') => Some("byu"),
-            ('び', 'ょ') => Some("byo"),
-            ('ぴ', 'ゃ') => Some("pya"),
-            ('ぴ', 'ゅ') => Some("pyu"),
-            ('ぴ', 'ょ') => Some("pyo"),
-            ('ふ', 'ぁ') => Some("fa"),
-            ('ふ', 'ぃ') => Some("fi"),
-            ('ふ', 'ぇ') => Some("fe"),
-            ('ふ', 'ぉ') => Some("fo"),
-            ('ふ', 'ゅ') => Some("fyu"),
-            ('み', 'ゃ') => Some("mya"),
-            ('み', 'ゅ') => Some("myu"),
-            ('み', 'ょ') => Some("myo"),
-            ('り', 'ゃ') => Some("rya"),
-            ('り', 'ゅ') => Some("ryu"),
-            ('り', 'ょ') => Some("ryo"),
-            ('う', 'ぃ') => Some("wi"),
-            ('う', 'ぇ') => Some("we"),
-            ('う', 'ぉ') => Some("wo"),
-            ('ゔ', 'ぁ') => Some("va"),
-            ('ゔ', 'ぃ') => Some("vi"),
-            ('ゔ', 'ぇ') => Some("ve"),
-            ('ゔ', 'ぉ') => Some("vo"),
-            ('ゔ', 'ゅ') => Some("vyu"),
-            ('く', 'ぁ') | ('く', 'ゎ') => Some("kwa"),
-            ('く', 'ぃ') => Some("kwi"),
-            ('く', 'ぇ') => Some("kwe"),
-            ('く', 'ぉ') => Some("kwo"),
-            ('ぐ', 'ぁ') | ('ぐ', 'ゎ') => Some("gwa"),
-            ('つ', 'ぁ') => Some("tsa"),
-            ('つ', 'ぃ') => Some("tsi"),
-            ('つ', 'ぇ') => Some("tse"),
-            ('つ', 'ぉ') => Some("tso"),
-            _ => None,
-        };
-        if let Some(d) = digraph {
-            return (d, 2);
-        }
+    if let Some(d) = next.and_then(|n| lookup_kana_digraph(c, n, kunrei)) {
+        return (d, 2);
     }
-
-    // 2. Single Hiragana characters
-    let single: Option<&'static str> = match c {
-        'あ' | 'ぁ' => Some("a"),
-        'い' | 'ぃ' => Some("i"),
-        'う' | 'ぅ' => Some("u"),
-        'え' | 'ぇ' => Some("e"),
-        'お' | 'ぉ' => Some("o"),
-        'か' | 'ゕ' => Some("ka"),
-        'き' => Some("ki"),
-        'く' => Some("ku"),
-        'け' | 'ゖ' => Some("ke"),
-        'こ' => Some("ko"),
-        'が' => Some("ga"),
-        'ぎ' => Some("gi"),
-        'ぐ' => Some("gu"),
-        'げ' => Some("ge"),
-        'ご' => Some("go"),
-        'さ' => Some("sa"),
-        'し' => Some(if kunrei { "si" } else { "shi" }),
-        'す' => Some("su"),
-        'せ' => Some("se"),
-        'そ' => Some("so"),
-        'ざ' => Some("za"),
-        'じ' => Some(if kunrei { "zi" } else { "ji" }),
-        'ず' => Some("zu"),
-        'ぜ' => Some("ze"),
-        'ぞ' => Some("zo"),
-        'た' => Some("ta"),
-        'ち' => Some(if kunrei { "ti" } else { "chi" }),
-        'つ' => Some(if kunrei { "tu" } else { "tsu" }),
-        'て' => Some("te"),
-        'と' => Some("to"),
-        'だ' => Some("da"),
-        'ぢ' => Some(if kunrei { "di" } else { "ji" }),
-        'づ' => Some(if kunrei { "du" } else { "zu" }),
-        'で' => Some("de"),
-        'ど' => Some("do"),
-        'な' => Some("na"),
-        'に' => Some("ni"),
-        'ぬ' => Some("nu"),
-        'ね' => Some("ne"),
-        'の' => Some("no"),
-        'は' => Some("ha"),
-        'ひ' => Some("hi"),
-        'ふ' => Some(if kunrei { "hu" } else { "fu" }),
-        'へ' => Some("he"),
-        'ほ' => Some("ho"),
-        'ば' => Some("ba"),
-        'び' => Some("bi"),
-        'ぶ' => Some("bu"),
-        'べ' => Some("be"),
-        'ぼ' => Some("bo"),
-        'ぱ' => Some("pa"),
-        'ぴ' => Some("pi"),
-        'ぷ' => Some("pu"),
-        'ぺ' => Some("pe"),
-        'ぽ' => Some("po"),
-        'ま' => Some("ma"),
-        'み' => Some("mi"),
-        'む' => Some("mu"),
-        'め' => Some("me"),
-        'も' => Some("mo"),
-        'や' | 'ゃ' => Some("ya"),
-        'ゆ' | 'ゅ' => Some("yu"),
-        'よ' | 'ょ' => Some("yo"),
-        'ら' => Some("ra"),
-        'り' => Some("ri"),
-        'る' => Some("ru"),
-        'れ' => Some("re"),
-        'ろ' => Some("ro"),
-        'わ' | 'ゎ' => Some("wa"),
-        'ゐ' => Some("wi"),
-        'ゑ' => Some("we"),
-        'を' => Some("o"),
-        'ん' => Some("n"),
-        'ゔ' => Some("vu"),
-        _ => None,
-    };
-
-    if let Some(s) = single {
-        (s, 1)
-    } else {
-        ("", 0)
-    }
+    lookup_kana_single(c, kunrei).map_or(("", 0), |s| (s, 1))
 }
 
 /// Collapses Japanese long vowels in Romaji (`ou` -> `o`, `uu` -> `u`, `aa` -> `a`,
@@ -1081,184 +1157,218 @@ pub fn expand_english_words_to_romaji(s: &str) -> String {
     out
 }
 
+const ENGLISH_LOANWORD_TABLE: &[(&str, &str)] = &[
+    ("island", "airando"),
+    ("islands", "airando"),
+    ("air", "ea"),
+    ("management", "manejimento"),
+    ("image", "imaju"),
+    ("images", "imaju"),
+    ("wizardry", "uizadori"),
+    ("wizard", "uizado"),
+    ("wizards", "uizado"),
+    ("winning", "uiningu"),
+    ("wedding", "uedingu"),
+    ("warrior", "uoria"),
+    ("warriors", "uoriazu"),
+    ("world", "warudo"),
+    ("worlds", "warudo"),
+    ("wars", "uozu"),
+    ("war", "uo"),
+    ("water", "uota"),
+    ("white", "howaito"),
+    ("wheel", "hoiru"),
+    ("whisper", "uisupa"),
+    ("witch", "uicchi"),
+    ("wing", "uingu"),
+    ("wings", "uingusu"),
+    ("wind", "uindo"),
+    ("winter", "uinta"),
+    ("wild", "wairudo"),
+    ("woman", "uman"),
+    ("wolf", "urufu"),
+    ("wood", "uddo"),
+    ("wonder", "wanda"),
+    ("walk", "uoku"),
+    ("wall", "uoru"),
+    ("watch", "uocchi"),
+    ("knight", "naito"),
+    ("knights", "naitsu"),
+    ("night", "naito"),
+    ("nights", "naitsu"),
+    ("light", "raito"),
+    ("right", "raito"),
+    ("fight", "faito"),
+    ("fighter", "faita"),
+    ("fighters", "faitazu"),
+    ("sight", "saito"),
+    ("might", "maito"),
+    ("mighty", "maiti"),
+    ("flight", "furaito"),
+    ("bright", "buraito"),
+    ("high", "hai"),
+    ("heart", "hato"),
+    ("hearts", "hatsu"),
+    ("earth", "asu"),
+    ("guardian", "gadian"),
+    ("guard", "gado"),
+    ("sword", "sodo"),
+    ("chaos", "kaosu"),
+    ("angel", "enjeru"),
+    ("angels", "enjeruzu"),
+    ("energy", "enerugi"),
+    ("legend", "rejendo"),
+    ("magic", "majikku"),
+    ("magical", "majikaru"),
+    ("dungeon", "danjon"),
+    ("soldier", "soruja"),
+    ("major", "meja"),
+    ("virgin", "bajin"),
+    ("engine", "enjin"),
+    ("page", "peji"),
+    ("stage", "suteji"),
+    ("cage", "keji"),
+    ("rage", "reji"),
+    ("age", "eji"),
+    ("message", "messeji"),
+    ("village", "birejji"),
+    ("mirage", "miraju"),
+    ("college", "karejji"),
+    ("courage", "karejji"),
+    ("marriage", "marijji"),
+    ("voyage", "boiji"),
+    ("quest", "kuesuto"),
+    ("queen", "kuin"),
+    ("quiz", "kuizu"),
+    ("quick", "kuikku"),
+    ("square", "sukuea"),
+    ("quarter", "kuota"),
+    ("quartz", "kuotsu"),
+    ("quality", "kuoriti"),
+    ("princess", "purinsesu"),
+    ("maker", "meka"),
+    ("custom", "kasutamu"),
+    ("mate", "meito"),
+    ("brandish", "burandisshu"),
+    ("rance", "ransu"),
+    ("lance", "ransu"),
+    ("alice", "arisu"),
+    ("policenauts", "porisunotsu"),
+    ("recall", "rikoru"),
+    ("post", "posuto"),
+    ("horse", "hosu"),
+    ("card", "kado"),
+    ("buster", "basuta"),
+    ("busters", "basutazu"),
+    ("emerald", "emerarudo"),
+    ("dragon", "doragon"),
+    ("story", "sutori"),
+    ("stories", "sutorizu"),
+    ("fantasy", "fantaji"),
+    ("adventure", "adobencha"),
+    ("monster", "monsuta"),
+    ("monsters", "monsutazu"),
+    ("master", "masuta"),
+    ("masters", "masutazu"),
+    ("crystal", "kurisutaru"),
+    ("hero", "hiro"),
+    ("heroes", "hirozu"),
+    ("devil", "debiru"),
+    ("star", "suta"),
+    ("space", "supesu"),
+    ("battle", "batoru"),
+    ("castle", "kyassuru"),
+    ("castles", "kyassuruzu"),
+    ("little", "ritoru"),
+    ("puzzle", "pazuru"),
+    ("double", "daburu"),
+    ("trouble", "toraburu"),
+    ("chronicle", "kuronikuru"),
+    ("miracle", "mirakuru"),
+    ("bible", "baiburu"),
+    ("power", "pawa"),
+    ("super", "supa"),
+    ("hyper", "haipa"),
+    ("ultra", "urutora"),
+    ("cyber", "saiba"),
+    ("viper", "baipa"),
+    ("sister", "shisuta"),
+    ("sisters", "shisutazu"),
+    ("hunter", "hanta"),
+    ("shooter", "shuta"),
+    ("player", "pureiya"),
+    ("royal", "roiyaru"),
+    ("final", "fainaru"),
+    ("metal", "metaru"),
+    ("mahjong", "majan"),
+    ("rusty", "rasuti"),
+    ("xanadu", "zanadu"),
+    ("sorcerian", "sosarian"),
+    ("ys", "isu"),
+    ("farland", "farando"),
+    ("lodoss", "rodosu"),
+    ("illusion", "irujon"),
+    ("graduation", "sotsugyo"),
+    ("eve", "ibu"),
+    ("ivu", "ibu"),
+    ("ibu", "ibu"),
+];
+
 fn lookup_english_loanword(word: &str) -> Option<&'static str> {
-    match word {
-        "island" | "islands" => Some("airando"),
-        "air" => Some("ea"),
-        "management" => Some("manejimento"),
-        "image" | "images" => Some("imaju"),
-        "wizardry" => Some("uizadori"),
-        "wizard" | "wizards" => Some("uizado"),
-        "winning" => Some("uiningu"),
-        "wedding" => Some("uedingu"),
-        "warrior" => Some("uoria"),
-        "warriors" => Some("uoriazu"),
-        "world" | "worlds" => Some("warudo"),
-        "wars" => Some("uozu"),
-        "war" => Some("uo"),
-        "water" => Some("uota"),
-        "white" => Some("howaito"),
-        "wheel" => Some("hoiru"),
-        "whisper" => Some("uisupa"),
-        "witch" => Some("uicchi"),
-        "wing" => Some("uingu"),
-        "wings" => Some("uingusu"),
-        "wind" => Some("uindo"),
-        "winter" => Some("uinta"),
-        "wild" => Some("wairudo"),
-        "woman" => Some("uman"),
-        "wolf" => Some("urufu"),
-        "wood" => Some("uddo"),
-        "wonder" => Some("wanda"),
-        "walk" => Some("uoku"),
-        "wall" => Some("uoru"),
-        "watch" => Some("uocchi"),
-        "knight" => Some("naito"),
-        "knights" => Some("naitsu"),
-        "night" => Some("naito"),
-        "nights" => Some("naitsu"),
-        "light" | "right" => Some("raito"),
-        "fight" => Some("faito"),
-        "fighter" => Some("faita"),
-        "fighters" => Some("faitazu"),
-        "sight" => Some("saito"),
-        "might" => Some("maito"),
-        "mighty" => Some("maiti"),
-        "flight" => Some("furaito"),
-        "bright" => Some("buraito"),
-        "high" => Some("hai"),
-        "heart" => Some("hato"),
-        "hearts" => Some("hatsu"),
-        "earth" => Some("asu"),
-        "guardian" => Some("gadian"),
-        "guard" => Some("gado"),
-        "sword" => Some("sodo"),
-        "chaos" => Some("kaosu"),
-        "angel" => Some("enjeru"),
-        "angels" => Some("enjeruzu"),
-        "energy" => Some("enerugi"),
-        "legend" => Some("rejendo"),
-        "magic" => Some("majikku"),
-        "magical" => Some("majikaru"),
-        "dungeon" => Some("danjon"),
-        "soldier" => Some("soruja"),
-        "major" => Some("meja"),
-        "virgin" => Some("bajin"),
-        "engine" => Some("enjin"),
-        "page" => Some("peji"),
-        "stage" => Some("suteji"),
-        "cage" => Some("keji"),
-        "rage" => Some("reji"),
-        "age" => Some("eji"),
-        "message" => Some("messeji"),
-        "village" => Some("birejji"),
-        "mirage" => Some("miraju"),
-        "college" | "courage" => Some("karejji"),
-        "marriage" => Some("marijji"),
-        "voyage" => Some("boiji"),
-        "quest" => Some("kuesuto"),
-        "queen" => Some("kuin"),
-        "quiz" => Some("kuizu"),
-        "quick" => Some("kuikku"),
-        "square" => Some("sukuea"),
-        "quarter" => Some("kuota"),
-        "quartz" => Some("kuotsu"),
-        "quality" => Some("kuoriti"),
-        "princess" => Some("purinsesu"),
-        "maker" => Some("meka"),
-        "custom" => Some("kasutamu"),
-        "mate" => Some("meito"),
-        "brandish" => Some("burandisshu"),
-        "rance" | "lance" => Some("ransu"),
-        "alice" => Some("arisu"),
-        "policenauts" => Some("porisunotsu"),
-        "recall" => Some("rikoru"),
-        "post" => Some("posuto"),
-        "horse" => Some("hosu"),
-        "card" => Some("kado"),
-        "buster" => Some("basuta"),
-        "busters" => Some("basutazu"),
-        "emerald" => Some("emerarudo"),
-        "dragon" => Some("doragon"),
-        "story" => Some("sutori"),
-        "stories" => Some("sutorizu"),
-        "fantasy" => Some("fantaji"),
-        "adventure" => Some("adobencha"),
-        "monster" => Some("monsuta"),
-        "monsters" => Some("monsutazu"),
-        "master" => Some("masuta"),
-        "masters" => Some("masutazu"),
-        "crystal" => Some("kurisutaru"),
-        "hero" => Some("hiro"),
-        "heroes" => Some("hirozu"),
-        "devil" => Some("debiru"),
-        "star" => Some("suta"),
-        "space" => Some("supesu"),
-        "battle" => Some("batoru"),
-        "castle" => Some("kyassuru"),
-        "castles" => Some("kyassuruzu"),
-        "little" => Some("ritoru"),
-        "puzzle" => Some("pazuru"),
-        "double" => Some("daburu"),
-        "trouble" => Some("toraburu"),
-        "chronicle" => Some("kuronikuru"),
-        "miracle" => Some("mirakuru"),
-        "bible" => Some("baiburu"),
-        "power" => Some("pawa"),
-        "super" => Some("supa"),
-        "hyper" => Some("haipa"),
-        "ultra" => Some("urutora"),
-        "cyber" => Some("saiba"),
-        "viper" => Some("baipa"),
-        "sister" => Some("shisuta"),
-        "sisters" => Some("shisutazu"),
-        "hunter" => Some("hanta"),
-        "shooter" => Some("shuta"),
-        "player" => Some("pureiya"),
-        "royal" => Some("roiyaru"),
-        "final" => Some("fainaru"),
-        "metal" => Some("metaru"),
-        "mahjong" => Some("majan"),
-        "rusty" => Some("rasuti"),
-        "xanadu" => Some("zanadu"),
-        "sorcerian" => Some("sosarian"),
-        "ys" => Some("isu"),
-        "farland" => Some("farando"),
-        "lodoss" => Some("rodosu"),
-        "illusion" => Some("irujon"),
-        "graduation" => Some("sotsugyo"),
-        "eve" | "ivu" | "ibu" => Some("ibu"),
-        _ => None,
+    ENGLISH_LOANWORD_TABLE
+        .iter()
+        .find(|&&(key, _)| key == word)
+        .map(|&(_, value)| value)
+}
+
+struct PhoneticInputBuffer {
+    stack: [u8; 256],
+    heap: Vec<u8>,
+    len: usize,
+    hint_cap: usize,
+}
+
+impl PhoneticInputBuffer {
+    fn new(input_len: usize) -> Self {
+        Self {
+            stack: [0u8; 256],
+            heap: Vec::new(),
+            len: 0,
+            hint_cap: input_len.saturating_add(16).max(320),
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        if !self.heap.is_empty() {
+            self.heap.push(b);
+            self.len += 1;
+            return;
+        }
+        if self.len < self.stack.len() {
+            self.stack[self.len] = b;
+            self.len += 1;
+        } else {
+            self.heap.reserve(self.hint_cap);
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+            self.heap.push(b);
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        if self.heap.is_empty() {
+            &self.stack[..self.len]
+        } else {
+            &self.heap[..self.len]
+        }
     }
 }
 
-/// Builds a phonetic consonant+digit skeleton so English loanwords and Japanese Romaji
-/// match even when epenthetic vowels (`a, i, u, e, o`) or `l/r`, `b/v`, `c/k/s` differ.
-/// Runs single-pass over a stack byte buffer into a single `String::with_capacity(...)`.
-pub fn phonetic_skeleton(input: &str) -> String {
+fn collect_phonetic_input(input: &str) -> PhoneticInputBuffer {
     let in_bytes = input.as_bytes();
-    let mut stack_buf = [0u8; 256];
-    let mut heap_buf: Vec<u8> = Vec::new();
-    let mut len = 0usize;
-
-    let push_byte = |b: u8, stack: &mut [u8; 256], heap: &mut Vec<u8>, len: &mut usize| {
-        if heap.is_empty() {
-            if *len < stack.len() {
-                stack[*len] = b;
-                *len += 1;
-            } else {
-                heap.reserve(in_bytes.len().saturating_add(16).max(320));
-                heap.extend_from_slice(&stack[..*len]);
-                heap.push(b);
-                *len += 1;
-            }
-        } else {
-            heap.push(b);
-            *len += 1;
-        }
-    };
-
+    let mut out = PhoneticInputBuffer::new(in_bytes.len());
     let mut pos = 0;
+
     while pos < in_bytes.len() {
         let b = in_bytes[pos];
         if b.is_ascii_alphabetic() {
@@ -1269,41 +1379,39 @@ pub fn phonetic_skeleton(input: &str) -> String {
             let word = &input[start..pos];
             if let Some(mapped) = lookup_english_loanword(word) {
                 for &mb in mapped.as_bytes() {
-                    push_byte(mb, &mut stack_buf, &mut heap_buf, &mut len);
+                    out.push(mb);
                 }
             } else {
                 for &wb in word.as_bytes() {
-                    push_byte(
-                        wb.to_ascii_lowercase(),
-                        &mut stack_buf,
-                        &mut heap_buf,
-                        &mut len,
-                    );
+                    out.push(wb.to_ascii_lowercase());
                 }
             }
         } else if b.is_ascii_digit() {
-            push_byte(b, &mut stack_buf, &mut heap_buf, &mut len);
+            out.push(b);
             pos += 1;
         } else {
             pos += 1;
         }
     }
+    out
+}
 
-    if len == 0 {
-        return String::new();
+struct SkeletonEmitter {
+    skel: String,
+    prev_dedup: u8,
+    last_skel: u8,
+}
+
+impl SkeletonEmitter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            skel: String::with_capacity(capacity),
+            prev_dedup: 0,
+            last_skel: 0,
+        }
     }
 
-    let buf: &[u8] = if heap_buf.is_empty() {
-        &stack_buf[..len]
-    } else {
-        &heap_buf[..len]
-    };
-
-    let mut skel = String::with_capacity(len);
-    let mut prev_dedup = 0u8;
-    let mut last_skel = 0u8;
-
-    let mut emit = |raw_b: u8| {
+    fn emit(&mut self, raw_b: u8) {
         let b = match raw_b {
             b'c' | b'q' => b'k',
             b'l' => b'r',
@@ -1311,104 +1419,141 @@ pub fn phonetic_skeleton(input: &str) -> String {
             b'z' => b's',
             other => other,
         };
-        if b == prev_dedup {
+        if b == self.prev_dedup {
             return;
         }
-        let is_first = prev_dedup == 0;
-        prev_dedup = b;
+        let is_first = self.prev_dedup == 0;
+        self.prev_dedup = b;
         let is_vowel = matches!(b, b'a' | b'i' | b'u' | b'e' | b'o' | b'y');
-        if (is_first || !is_vowel) && last_skel != b {
-            skel.push(b as char);
-            last_skel = b;
-        }
-    };
-
-    let mut i = 0;
-    while i < buf.len() {
-        let rem = &buf[i..];
-        if rem.starts_with(b"dge") {
-            emit(b'j');
-            i += 3;
-        } else if rem.starts_with(b"tch") {
-            i += 3;
-            if buf.get(i) == Some(&b'h') {
-                i += 1;
-            }
-            if matches!(buf.get(i), Some(b'e' | b'i' | b'y')) {
-                emit(b's');
-            } else {
-                emit(b'k');
-            }
-        } else if rem.starts_with(b"ph") {
-            emit(b'f');
-            i += 2;
-        } else if rem.starts_with(b"sh") {
-            emit(b's');
-            i += 2;
-        } else if rem.starts_with(b"ch") {
-            i += 2;
-            if matches!(buf.get(i), Some(b'e' | b'i' | b'y')) {
-                emit(b's');
-            } else {
-                emit(b'k');
-            }
-        } else if rem.starts_with(b"th") {
-            emit(b's');
-            i += 2;
-        } else if rem.starts_with(b"tsh") || rem.starts_with(b"tth") {
-            emit(b't');
-            i += 3;
-        } else if rem.starts_with(b"ts") {
-            emit(b't');
-            i += 2;
-        } else if rem.starts_with(b"ck") || rem.starts_with(b"qu") {
-            emit(b'k');
-            i += 2;
-        } else if rem[0] == b'x' {
-            emit(b'k');
-            emit(b's');
-            i += 1;
-        } else if rem[0] == b'c' {
-            i += 1;
-            if matches!(buf.get(i), Some(b'e' | b'i' | b'y')) {
-                emit(b's');
-            } else {
-                emit(b'k');
-            }
-        } else if rem[0] == b'w' && matches!(rem.get(1), Some(b'i' | b'e' | b'o')) {
-            emit(b'u');
-            i += 1;
-        } else {
-            emit(rem[0]);
-            i += 1;
+        if (is_first || !is_vowel) && self.last_skel != b {
+            self.skel.push(b as char);
+            self.last_skel = b;
         }
     }
 
-    skel
+    fn emit_soft_or_hard_c(&mut self, next_byte: Option<&u8>) {
+        if matches!(next_byte, Some(b'e' | b'i' | b'y')) {
+            self.emit(b's');
+        } else {
+            self.emit(b'k');
+        }
+    }
+
+    fn consume_prefix(&mut self, buf: &[u8], i: usize) -> usize {
+        let rem = &buf[i..];
+        if rem.starts_with(b"dge") {
+            self.emit(b'j');
+            return i + 3;
+        }
+        if rem.starts_with(b"tch") {
+            let mut next = i + 3;
+            if buf.get(next) == Some(&b'h') {
+                next += 1;
+            }
+            self.emit_soft_or_hard_c(buf.get(next));
+            return next;
+        }
+        if rem.starts_with(b"ch") {
+            self.emit_soft_or_hard_c(buf.get(i + 2));
+            return i + 2;
+        }
+        if rem.starts_with(b"tsh") || rem.starts_with(b"tth") {
+            self.emit(b't');
+            return i + 3;
+        }
+        self.consume_short_rule(buf, i)
+    }
+
+    fn consume_short_rule(&mut self, buf: &[u8], i: usize) -> usize {
+        let rem = &buf[i..];
+        const TWO_BYTE_RULES: &[(&[u8], u8)] = &[
+            (b"ph", b'f'),
+            (b"sh", b's'),
+            (b"th", b's'),
+            (b"ts", b't'),
+            (b"ck", b'k'),
+            (b"qu", b'k'),
+        ];
+        if let Some(&(_, out_b)) = TWO_BYTE_RULES
+            .iter()
+            .find(|&&(pat, _)| rem.starts_with(pat))
+        {
+            self.emit(out_b);
+            return i + 2;
+        }
+        if rem[0] == b'x' {
+            self.emit(b'k');
+            self.emit(b's');
+        } else if rem[0] == b'c' {
+            self.emit_soft_or_hard_c(buf.get(i + 1));
+        } else if rem[0] == b'w' && matches!(rem.get(1), Some(b'i' | b'e' | b'o')) {
+            self.emit(b'u');
+        } else {
+            self.emit(rem[0]);
+        }
+        i + 1
+    }
+}
+
+/// Builds a phonetic consonant+digit skeleton so English loanwords and Japanese Romaji
+/// match even when epenthetic vowels (`a, i, u, e, o`) or `l/r`, `b/v`, `c/k/s` differ.
+/// Runs single-pass over a stack byte buffer into a single `String::with_capacity(...)`.
+pub fn phonetic_skeleton(input: &str) -> String {
+    let collected = collect_phonetic_input(input);
+    let buf = collected.as_slice();
+    if buf.is_empty() {
+        return String::new();
+    }
+    let mut emitter = SkeletonEmitter::new(buf.len());
+    let mut i = 0;
+    while i < buf.len() {
+        i = emitter.consume_prefix(buf, i);
+    }
+    emitter.skel
 }
 
 /// Computes optimal Damerau-Levenshtein distance (insertions, deletions, substitutions,
 /// and adjacent transpositions) between two ASCII strings.
-pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
+pub fn damerau_levenshtein(query: &QueryFragment, candidate: &str) -> usize {
     let mut scratch = Vec::new();
-    damerau_levenshtein_with_buf(a, b, &mut scratch)
+    damerau_levenshtein_with_buf(query, candidate, &mut scratch)
+}
+
+fn fill_damerau_row(
+    a_bytes: &[u8],
+    b_bytes: &[u8],
+    i: usize,
+    rows: (&[usize], &[usize], &mut [usize]),
+) {
+    let (prev2, prev1, curr) = rows;
+    curr[0] = i;
+    for j in 1..=b_bytes.len() {
+        let cost = usize::from(a_bytes[i - 1] != b_bytes[j - 1]);
+        let mut val = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+        if i > 1 && j > 1 && a_bytes[i - 1] == b_bytes[j - 2] && a_bytes[i - 2] == b_bytes[j - 1] {
+            val = val.min(prev2[j - 2] + 1);
+        }
+        curr[j] = val;
+    }
 }
 
 /// Computes optimal string-alignment Damerau-Levenshtein distance reusing `scratch`
-/// (3 rotating rows of length `b.len() + 1`) so repeated candidate comparisons do zero allocations.
-pub fn damerau_levenshtein_with_buf(a: &str, b: &str, scratch: &mut Vec<usize>) -> usize {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    let m = a_bytes.len();
-    let n = b_bytes.len();
-    if m == 0 {
-        return n;
+/// (3 rotating rows of length `candidate.len() + 1`) so repeated candidate comparisons do zero allocations.
+pub fn damerau_levenshtein_with_buf(
+    query: &QueryFragment,
+    candidate: &str,
+    scratch: &mut Vec<usize>,
+) -> usize {
+    let a_bytes = query.as_str().as_bytes();
+    let b_bytes = candidate.as_bytes();
+    if a_bytes.is_empty() {
+        return b_bytes.len();
     }
-    if n == 0 {
-        return m;
+    if b_bytes.is_empty() {
+        return a_bytes.len();
     }
 
-    let width = n + 1;
+    let width = b_bytes.len() + 1;
     let needed = 3 * width;
     if scratch.len() < needed {
         scratch.resize(needed, 0);
@@ -1416,46 +1561,49 @@ pub fn damerau_levenshtein_with_buf(a: &str, b: &str, scratch: &mut Vec<usize>) 
 
     let (mut prev2, rest) = scratch[..needed].split_at_mut(width);
     let (mut prev1, mut curr) = rest.split_at_mut(width);
-
     for (j, slot) in prev1.iter_mut().enumerate() {
         *slot = j;
     }
 
-    for i in 1..=m {
-        curr[0] = i;
-        for j in 1..=n {
-            let cost = usize::from(a_bytes[i - 1] != b_bytes[j - 1]);
-            let del = prev1[j] + 1;
-            let ins = curr[j - 1] + 1;
-            let sub = prev1[j - 1] + cost;
-            let mut val = del.min(ins).min(sub);
-
-            if i > 1
-                && j > 1
-                && a_bytes[i - 1] == b_bytes[j - 2]
-                && a_bytes[i - 2] == b_bytes[j - 1]
-            {
-                val = val.min(prev2[j - 2] + 1);
-            }
-            curr[j] = val;
-        }
+    for i in 1..=a_bytes.len() {
+        fill_damerau_row(a_bytes, b_bytes, i, (prev2, prev1, curr));
         std::mem::swap(&mut prev2, &mut prev1);
         std::mem::swap(&mut prev1, &mut curr);
     }
 
-    prev1[n]
+    prev1[b_bytes.len()]
+}
+
+fn match_subsequence_window(n_bytes: &[u8], h_bytes: &[u8], start: usize) -> Option<(usize, i32)> {
+    let mut h_idx = start;
+    let mut prev_match = start;
+    let mut consecutive = 0i32;
+
+    for &nb in &n_bytes[1..] {
+        h_idx += 1;
+        while h_idx < h_bytes.len() && h_bytes[h_idx] != nb {
+            h_idx += 1;
+        }
+        if h_idx >= h_bytes.len() {
+            return None;
+        }
+        if h_idx == prev_match + 1 {
+            consecutive += 1;
+        }
+        prev_match = h_idx;
+    }
+    Some(((prev_match - start) + 1, consecutive))
 }
 
 /// Computes an `fzf`-style subsequence match score if all characters of `needle` appear in order
 /// inside `haystack` within a compact span (`span <= needle.len() * 2 + 3`).
-pub fn subsequence_fuzzy_score(needle: &str, haystack: &str) -> Option<i32> {
-    let n_bytes = needle.as_bytes();
+pub fn subsequence_fuzzy_score(needle: &QueryFragment, haystack: &str) -> Option<i32> {
+    let n_bytes = needle.as_str().as_bytes();
     let h_bytes = haystack.as_bytes();
     if n_bytes.len() < 3 || n_bytes.len() > h_bytes.len() {
         return None;
     }
 
-    // Find the tightest matching window starting at each occurrence of n_bytes[0]
     let max_span = n_bytes.len() * 2 + 3;
     let mut best_score: Option<i32> = None;
 
@@ -1463,31 +1611,9 @@ pub fn subsequence_fuzzy_score(needle: &str, haystack: &str) -> Option<i32> {
         if h_bytes[start] != n_bytes[0] {
             continue;
         }
-        let mut h_idx = start;
-        let mut prev_match = start;
-        let mut consecutive = 0i32;
-        let mut matched_all = true;
-
-        for &nb in &n_bytes[1..] {
-            h_idx += 1;
-            while h_idx < h_bytes.len() && h_bytes[h_idx] != nb {
-                h_idx += 1;
-            }
-            if h_idx >= h_bytes.len() {
-                matched_all = false;
-                break;
-            }
-            if h_idx == prev_match + 1 {
-                consecutive += 1;
-            }
-            prev_match = h_idx;
-        }
-
-        if !matched_all {
+        let Some((span, consecutive)) = match_subsequence_window(n_bytes, h_bytes, start) else {
             break;
-        }
-
-        let span = (prev_match - start) + 1;
+        };
         if span <= max_span {
             let gaps = (span - n_bytes.len()) as i32;
             let start_bonus = if start == 0 { 60 } else { 0 };
@@ -1509,7 +1635,8 @@ mod tests {
 
     fn dummy_game(title: &str, category: Option<&str>, disk: &str) -> Pc98GameEntry {
         let floppies = vec![PathBuf::from(disk)];
-        let search_index = Pc98SearchIndex::build(title, category, &floppies, &[], &[]);
+        let input = Pc98SearchIndexInput::from_media_groups(title, category, &[&floppies]);
+        let search_index = Pc98SearchIndex::build(&input);
         Pc98GameEntry {
             id: title.to_string(),
             title: title.to_string(),
@@ -1668,7 +1795,7 @@ mod tests {
             let is_vowel = matches!(b, b'a' | b'i' | b'u' | b'e' | b'o' | b'y');
             if idx == 0 || !is_vowel {
                 let ch = b as char;
-                if skel.chars().last() != Some(ch) {
+                if !skel.ends_with(ch) {
                     skel.push(ch);
                 }
             }
@@ -1692,8 +1819,8 @@ mod tests {
         for i in 0..=m {
             dp[i * width] = i;
         }
-        for j in 0..=n {
-            dp[j] = j;
+        for (j, slot) in dp.iter_mut().take(width).enumerate() {
+            *slot = j;
         }
         for i in 1..=m {
             for j in 1..=n {
@@ -1788,12 +1915,12 @@ mod tests {
         for (a, b) in pairs {
             let expected = reference_2d_damerau_levenshtein(a, b);
             assert_eq!(
-                damerau_levenshtein_with_buf(a, b, &mut shared_buf),
+                damerau_levenshtein_with_buf(&QueryFragment(a.to_string()), b, &mut shared_buf),
                 expected,
                 "forward mismatch for ({a:?}, {b:?})"
             );
             assert_eq!(
-                damerau_levenshtein_with_buf(b, a, &mut shared_buf),
+                damerau_levenshtein_with_buf(&QueryFragment(b.to_string()), a, &mut shared_buf),
                 reference_2d_damerau_levenshtein(b, a),
                 "reverse mismatch for ({b:?}, {a:?})"
             );

@@ -16,15 +16,117 @@ const MIN_WIDTH: f32 = 160.0;
 /// Invisible glyph used to reserve space for an emote inside a text galley.
 const EMOTE_PLACEHOLDER: char = 'M';
 
-/// Called for the root video viewport after the video player.
-pub fn draw(state: &mut AppState, ctx: &egui::Context) {
-    if ctx.viewport_id() != egui::ViewportId::ROOT {
-        return;
+struct MessageLayoutSpec {
+    font_id: egui::FontId,
+    line_height: f32,
+    emote_size: f32,
+    placeholder_width: f32,
+    wrap_width: f32,
+}
+
+impl MessageLayoutSpec {
+    fn from_ui(ui: &egui::Ui, font_size: f32, inner: egui::Rect) -> Self {
+        let clamped_font = font_size.clamp(8.0, 40.0);
+        let font_id = egui::FontId::proportional(clamped_font);
+        let line_height = (clamped_font * 1.45).round();
+        let placeholder_width = ui.fonts(|f| f.glyph_width(&font_id, EMOTE_PLACEHOLDER));
+        Self {
+            font_id,
+            line_height,
+            emote_size: line_height,
+            placeholder_width,
+            wrap_width: inner.width(),
+        }
     }
-    let tw = &mut state.twitch;
+}
+
+struct MessageJobBuilder {
+    job: LayoutJob,
+    sections: Vec<Option<String>>,
+    base: egui::TextFormat,
+}
+
+impl MessageJobBuilder {
+    fn new(spec: &MessageLayoutSpec) -> Self {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = spec.wrap_width;
+        let base = egui::TextFormat {
+            font_id: spec.font_id.clone(),
+            line_height: Some(spec.line_height),
+            color: egui::Color32::from_gray(225),
+            valign: egui::Align::Center,
+            ..Default::default()
+        };
+        Self {
+            job,
+            sections: Vec::new(),
+            base,
+        }
+    }
+
+    fn push(&mut self, text: &str, format: egui::TextFormat, emote: Option<String>) {
+        self.job.append(text, 0.0, format);
+        self.sections.push(emote);
+    }
+
+    fn append_sender(&mut self, msg: &ChatMessage, name_color: egui::Color32) {
+        let name_format = egui::TextFormat {
+            color: name_color,
+            ..self.base.clone()
+        };
+        match msg.kind {
+            MessageKind::System => {}
+            MessageKind::Action => {
+                self.push(&format!("{} ", msg.display_name), name_format, None);
+            }
+            MessageKind::Chat => {
+                self.push(&msg.display_name, name_format, None);
+                self.push(": ", self.base.clone(), None);
+            }
+        }
+    }
+
+    fn append_fragments(
+        &mut self,
+        msg: &ChatMessage,
+        text_format: &egui::TextFormat,
+        spec: &MessageLayoutSpec,
+    ) {
+        let placeholder = EMOTE_PLACEHOLDER.to_string();
+        let emote_spacing = (spec.emote_size - spec.placeholder_width).max(0.0);
+        for fragment in &msg.fragments {
+            match fragment {
+                Fragment::Text(text) => self.push(text, text_format.clone(), None),
+                Fragment::Emote { id, .. } => {
+                    let format = egui::TextFormat {
+                        color: egui::Color32::TRANSPARENT,
+                        extra_letter_spacing: emote_spacing,
+                        ..self.base.clone()
+                    };
+                    self.push(&placeholder, format, Some(id.clone()));
+                }
+            }
+        }
+    }
+
+    fn finish(self, ui: &egui::Ui) -> (Arc<egui::Galley>, Vec<Option<String>>) {
+        let galley = ui.fonts(|f| f.layout_job(self.job));
+        (galley, self.sections)
+    }
+}
+
+struct RenderedMessage {
+    galley: Arc<egui::Galley>,
+    emote_sections: Vec<Option<String>>,
+    origin: egui::Pos2,
+    alpha: f32,
+    emote_size: f32,
+}
+
+fn update_overlay_visibility(tw: &mut TwitchState, ctx: &egui::Context) -> bool {
     if tw.is_roll_active() {
         tw.overlay_rect = None;
-        return;
+        return false;
     }
     if tw.config.chat_overlay_enabled && toggle_pressed(ctx) {
         tw.overlay_hidden = !tw.overlay_hidden;
@@ -34,14 +136,29 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) {
     }
     if !tw.config.chat_overlay_enabled || tw.overlay_hidden {
         tw.overlay_rect = None;
+        return false;
+    }
+    true
+}
+
+fn compute_overlay_rect(screen: egui::Rect, width_pct: f32) -> egui::Rect {
+    let width = (screen.width() * width_pct.clamp(0.1, 0.5))
+        .max(MIN_WIDTH)
+        .min(screen.width());
+    egui::Rect::from_min_max(egui::pos2(screen.max.x - width, screen.min.y), screen.max)
+}
+
+/// Called for the root video viewport after the video player.
+pub fn draw(state: &mut AppState, ctx: &egui::Context) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    let tw = &mut state.twitch;
+    if !update_overlay_visibility(tw, ctx) {
         return;
     }
 
-    let screen = ctx.screen_rect();
-    let width = (screen.width() * tw.config.overlay_width_pct.clamp(0.1, 0.5))
-        .max(MIN_WIDTH)
-        .min(screen.width());
-    let rect = egui::Rect::from_min_max(egui::pos2(screen.max.x - width, screen.min.y), screen.max);
+    let rect = compute_overlay_rect(ctx.screen_rect(), tw.config.overlay_width_pct);
     tw.overlay_rect = Some(rect);
     let now = Instant::now();
 
@@ -70,11 +187,17 @@ fn toggle_pressed(ctx: &egui::Context) -> bool {
         && ctx.input(|i| i.focused)
         && ctx.input_mut(|i| {
             let pressed = i.events.iter().any(|event| {
-            matches!(event,
-                egui::Event::Key { key: egui::Key::T, pressed: true, repeat: false, modifiers, .. }
-                if modifiers.is_none()
-            )
-        });
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::T,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none()
+                )
+            });
             pressed && i.consume_key(egui::Modifiers::NONE, egui::Key::T)
         })
 }
@@ -102,23 +225,7 @@ fn draw_contents(ui: &mut egui::Ui, tw: &mut TwitchState, rect: egui::Rect, now:
     draw_footer(ui, tw, footer);
 }
 
-fn draw_header(ui: &mut egui::Ui, tw: &mut TwitchState, header: egui::Rect) {
-    let painter = ui.painter_at(header);
-    painter.rect_filled(header, 0.0, egui::Color32::from_black_alpha(90));
-    painter.hline(
-        header.x_range(),
-        header.bottom() - 0.5,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(20)),
-    );
-
-    // Right side: whether the stream is actually on air (Helix API), never guessed.
-    let (dot, live_text) = match &tw.stream_status {
-        StreamStatus::Live { .. } => (egui::Color32::from_rgb(80, 200, 120), "LIVE"),
-        StreamStatus::Offline => (egui::Color32::from_rgb(220, 70, 70), "offline"),
-        StreamStatus::Unknown(_) => (egui::Color32::from_gray(110), "unknown"),
-    };
-
-    // Left side: channel name, plus chat connection state when not connected.
+fn draw_header_title(painter: &egui::Painter, tw: &TwitchState, header: egui::Rect) {
     let chat_state = match &tw.status {
         ConnectionStatus::Connected { .. } => None,
         ConnectionStatus::Connecting => Some("connecting…"),
@@ -146,27 +253,44 @@ fn draw_header(ui: &mut egui::Ui, tw: &mut TwitchState, header: egui::Rect) {
             egui::Color32::from_gray(130),
         );
     }
+}
 
-    let close_rect = egui::Rect::from_center_size(
-        egui::pos2(header.right() - 13.0, header.center().y),
-        egui::vec2(18.0, 18.0),
-    );
+fn draw_header_live_badge(
+    painter: &egui::Painter,
+    status: &StreamStatus,
+    header: egui::Rect,
+    close_left: f32,
+) {
+    let (dot, live_text) = match status {
+        StreamStatus::Live { .. } => (egui::Color32::from_rgb(80, 200, 120), "LIVE"),
+        StreamStatus::Offline => (egui::Color32::from_rgb(220, 70, 70), "offline"),
+        StreamStatus::Unknown(_) => (egui::Color32::from_gray(110), "unknown"),
+    };
+    let text_color = if matches!(status, StreamStatus::Unknown(_)) {
+        egui::Color32::from_gray(140)
+    } else {
+        dot
+    };
     let live_rect = painter.text(
-        egui::pos2(close_rect.left() - 6.0, header.center().y),
+        egui::pos2(close_left - 6.0, header.center().y),
         egui::Align2::RIGHT_CENTER,
         live_text,
         egui::FontId::monospace(10.0),
-        if matches!(tw.stream_status, StreamStatus::Unknown(_)) {
-            egui::Color32::from_gray(140)
-        } else {
-            dot
-        },
+        text_color,
     );
     painter.circle_filled(
         egui::pos2(live_rect.left() - 7.0, header.center().y),
         4.0,
         dot,
     );
+}
+
+fn draw_header_close_button(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    tw: &mut TwitchState,
+    close_rect: egui::Rect,
+) {
     // No hover tooltip: tooltips render beneath the chat's Debug layer.
     let close = ui.interact(
         close_rect,
@@ -190,88 +314,147 @@ fn draw_header(ui: &mut egui::Ui, tw: &mut TwitchState, header: egui::Rect) {
     }
 }
 
+fn draw_header(ui: &mut egui::Ui, tw: &mut TwitchState, header: egui::Rect) {
+    let painter = ui.painter_at(header);
+    painter.rect_filled(header, 0.0, egui::Color32::from_black_alpha(90));
+    painter.hline(
+        header.x_range(),
+        header.bottom() - 0.5,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(20)),
+    );
+
+    draw_header_title(&painter, tw, header);
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(header.right() - 13.0, header.center().y),
+        egui::vec2(18.0, 18.0),
+    );
+    draw_header_live_badge(&painter, &tw.stream_status, header, close_rect.left());
+    draw_header_close_button(ui, &painter, tw, close_rect);
+}
+
+fn draw_empty_chat_hint(painter: &egui::Painter, inner: egui::Rect, channel: &str) {
+    let hint = if channel.is_empty() {
+        "Set your channel in\nControls → Twitch".to_string()
+    } else {
+        format!("Waiting for messages in #{channel}…")
+    };
+    painter.text(
+        inner.center_bottom() - egui::vec2(0.0, 4.0),
+        egui::Align2::CENTER_BOTTOM,
+        hint,
+        egui::FontId::proportional(12.0),
+        egui::Color32::from_gray(120),
+    );
+}
+
+fn paint_emote_glyph(
+    painter: &egui::Painter,
+    tw: &TwitchState,
+    rendered: &RenderedMessage,
+    slot: (egui::Rect, &str),
+) -> Option<String> {
+    let (emote_rect, id) = slot;
+    let Some(tex) = tw.emotes.texture(id) else {
+        return Some(id.to_string());
+    };
+    let size = tex.size_vec2();
+    let emote_size = rendered.emote_size;
+    // Keep aspect ratio inside the square slot.
+    let scale = (emote_size / size.x.max(1.0)).min(emote_size / size.y.max(1.0));
+    let draw = egui::Rect::from_center_size(emote_rect.center(), size * scale);
+    painter.image(
+        tex.id(),
+        draw,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE.gamma_multiply(rendered.alpha),
+    );
+    None
+}
+
+fn paint_message_emotes(
+    painter: &egui::Painter,
+    tw: &TwitchState,
+    rendered: &RenderedMessage,
+) -> Vec<String> {
+    rendered
+        .galley
+        .rows
+        .iter()
+        .flat_map(|row| {
+            let row_center_y = rendered.origin.y + row.rect.center().y - rendered.emote_size / 2.0;
+            row.glyphs.iter().filter_map(move |glyph| {
+                let id = rendered
+                    .emote_sections
+                    .get(glyph.section_index as usize)?
+                    .as_deref()?;
+                let emote_rect = egui::Rect::from_min_size(
+                    egui::pos2(rendered.origin.x + glyph.pos.x, row_center_y),
+                    egui::vec2(rendered.emote_size, rendered.emote_size),
+                );
+                paint_emote_glyph(painter, tw, rendered, (emote_rect, id))
+            })
+        })
+        .collect()
+}
+
+struct MessageListState {
+    inner: egui::Rect,
+    now: Instant,
+    spec: MessageLayoutSpec,
+    cursor_y: f32,
+}
+
+impl MessageListState {
+    fn paint_next(
+        &mut self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        tw: &TwitchState,
+        msg: &ChatMessage,
+    ) -> Vec<String> {
+        let alpha = tw.message_alpha(msg, self.now);
+        let (galley, emote_sections) = layout_message(ui, msg, &self.spec);
+        self.cursor_y -= galley.size().y;
+        let origin = egui::pos2(self.inner.left(), self.cursor_y);
+        painter.add(TextShape {
+            opacity_factor: alpha,
+            ..TextShape::new(origin, galley.clone(), egui::Color32::from_gray(220))
+        });
+        let rendered = RenderedMessage {
+            galley,
+            emote_sections,
+            origin,
+            alpha,
+            emote_size: self.spec.emote_size,
+        };
+        self.cursor_y -= 4.0;
+        paint_message_emotes(painter, tw, &rendered)
+    }
+}
+
 fn draw_messages(ui: &mut egui::Ui, tw: &mut TwitchState, body: egui::Rect, now: Instant) {
     let inner = body.shrink2(egui::vec2(8.0, 6.0));
     if inner.width() <= 10.0 || inner.height() <= 10.0 {
         return;
     }
     let painter = ui.painter_at(body);
-    let font_size = tw.config.font_size.clamp(8.0, 40.0);
-    let font_id = egui::FontId::proportional(font_size);
-    let line_h = (font_size * 1.45).round();
-    let emote_size = line_h;
-    let placeholder_w = ui.fonts(|f| f.glyph_width(&font_id, EMOTE_PLACEHOLDER));
-
     if tw.messages.is_empty() {
-        let hint = if tw.config.channel.is_empty() {
-            "Set your channel in\nControls → Twitch".to_string()
-        } else {
-            format!("Waiting for messages in #{}…", tw.config.channel)
-        };
-        painter.text(
-            inner.center_bottom() - egui::vec2(0.0, 4.0),
-            egui::Align2::CENTER_BOTTOM,
-            hint,
-            egui::FontId::proportional(12.0),
-            egui::Color32::from_gray(120),
-        );
+        draw_empty_chat_hint(&painter, inner, &tw.config.channel);
         return;
     }
 
+    let mut list = MessageListState {
+        inner,
+        now,
+        spec: MessageLayoutSpec::from_ui(ui, tw.config.font_size, inner),
+        cursor_y: inner.bottom(),
+    };
     let mut wanted_emotes: Vec<String> = Vec::new();
-    let mut y = inner.bottom();
     for msg in tw.messages.iter().rev() {
-        if y <= inner.top() {
+        if list.cursor_y <= inner.top() {
             break;
         }
-        let alpha = tw.message_alpha(msg, now);
-        let (galley, emote_sections) = layout_message(
-            ui,
-            msg,
-            &font_id,
-            line_h,
-            emote_size,
-            placeholder_w,
-            inner.width(),
-        );
-        y -= galley.size().y;
-        let origin = egui::pos2(inner.left(), y);
-        painter.add(TextShape {
-            opacity_factor: alpha,
-            ..TextShape::new(origin, galley.clone(), egui::Color32::from_gray(220))
-        });
-
-        for row in &galley.rows {
-            for glyph in &row.glyphs {
-                let Some(Some(id)) = emote_sections.get(glyph.section_index as usize) else {
-                    continue;
-                };
-                let emote_rect = egui::Rect::from_min_size(
-                    egui::pos2(
-                        origin.x + glyph.pos.x,
-                        origin.y + row.rect.center().y - emote_size / 2.0,
-                    ),
-                    egui::vec2(emote_size, emote_size),
-                );
-                match tw.emotes.texture(id) {
-                    Some(tex) => {
-                        let size = tex.size_vec2();
-                        // Keep aspect ratio inside the square slot.
-                        let scale =
-                            (emote_size / size.x.max(1.0)).min(emote_size / size.y.max(1.0));
-                        let draw = egui::Rect::from_center_size(emote_rect.center(), size * scale);
-                        painter.image(
-                            tex.id(),
-                            draw,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE.gamma_multiply(alpha),
-                        );
-                    }
-                    None => wanted_emotes.push(id.clone()),
-                }
-            }
-        }
-        y -= 4.0;
+        wanted_emotes.extend(list.paint_next(ui, &painter, tw, msg));
     }
 
     let ctx = ui.ctx().clone();
@@ -285,91 +468,26 @@ fn draw_messages(ui: &mut egui::Ui, tw: &mut TwitchState, body: egui::Rect, now:
 fn layout_message(
     ui: &egui::Ui,
     msg: &ChatMessage,
-    font_id: &egui::FontId,
-    line_h: f32,
-    emote_size: f32,
-    placeholder_w: f32,
-    wrap_width: f32,
+    spec: &MessageLayoutSpec,
 ) -> (Arc<egui::Galley>, Vec<Option<String>>) {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = wrap_width;
-    let base = egui::TextFormat {
-        font_id: font_id.clone(),
-        line_height: Some(line_h),
-        color: egui::Color32::from_gray(225),
-        valign: egui::Align::Center,
-        ..Default::default()
-    };
-    let mut sections: Vec<Option<String>> = Vec::new();
-    let mut push =
-        |job: &mut LayoutJob, text: &str, format: egui::TextFormat, emote: Option<String>| {
-            job.append(text, 0.0, format);
-            sections.push(emote);
-        };
-
+    let mut builder = MessageJobBuilder::new(spec);
     let name_color = readable_name_color(msg.color, &msg.login);
     let text_format = match msg.kind {
         MessageKind::System => egui::TextFormat {
             color: egui::Color32::from_gray(150),
             italics: true,
-            ..base.clone()
+            ..builder.base.clone()
         },
         MessageKind::Action => egui::TextFormat {
             color: name_color,
             italics: true,
-            ..base.clone()
+            ..builder.base.clone()
         },
-        MessageKind::Chat => base.clone(),
+        MessageKind::Chat => builder.base.clone(),
     };
-
-    match msg.kind {
-        MessageKind::System => {}
-        MessageKind::Action => {
-            push(
-                &mut job,
-                &format!("{} ", msg.display_name),
-                egui::TextFormat {
-                    color: name_color,
-                    ..base.clone()
-                },
-                None,
-            );
-        }
-        MessageKind::Chat => {
-            push(
-                &mut job,
-                &msg.display_name,
-                egui::TextFormat {
-                    color: name_color,
-                    ..base.clone()
-                },
-                None,
-            );
-            push(&mut job, ": ", base.clone(), None);
-        }
-    }
-
-    for fragment in &msg.fragments {
-        match fragment {
-            Fragment::Text(text) => push(&mut job, text, text_format.clone(), None),
-            Fragment::Emote { id, .. } => {
-                let format = egui::TextFormat {
-                    color: egui::Color32::TRANSPARENT,
-                    extra_letter_spacing: (emote_size - placeholder_w).max(0.0),
-                    ..base.clone()
-                };
-                push(
-                    &mut job,
-                    &EMOTE_PLACEHOLDER.to_string(),
-                    format,
-                    Some(id.clone()),
-                );
-            }
-        }
-    }
-
-    let galley = ui.fonts(|f| f.layout_job(job));
-    (galley, sections)
+    builder.append_sender(msg, name_color);
+    builder.append_fragments(msg, &text_format, spec);
+    builder.finish(ui)
 }
 
 /// Twitch user color, or a stable fallback, brightened enough to read on a dark background.

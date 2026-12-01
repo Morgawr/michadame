@@ -1,13 +1,28 @@
 use super::{
-    encoder::{AudioEncoder, VideoEncoder},
-    ring::History,
+    clipboard::ReserveRequest,
+    config::FrameSize,
+    encoder::{AudioEncoder, AudioExportSource, AudioWindow, ClipPayload, VideoEncoder},
+    ring::{AudioClip, AudioClipRequest, ClipWindow, History},
     *,
 };
 use anyhow::{ensure, Result};
 use std::{
     collections::VecDeque,
+    path::Path,
     time::{Duration, Instant},
 };
+
+pub(super) struct AudioChannelPair {
+    pub ready: Receiver<AudioBlock>,
+    pub free: Sender<AudioBlock>,
+}
+
+pub(super) struct WorkerChannels {
+    pub video: Arc<queue::WorkQueue>,
+    pub game_audio: AudioChannelPair,
+    pub mic_audio: AudioChannelPair,
+    pub saves: Receiver<Save>,
+}
 
 struct Session {
     video: VideoEncoder,
@@ -21,25 +36,7 @@ struct Session {
     mixer: TimelineMixer,
     generation: u64,
 }
-fn invalidate_changed_surface(
-    session: &mut Option<Session>,
-    history: &mut History,
-    pending_save: &mut Option<(Save, Instant)>,
-    shared: &Shared,
-) {
-    if let Some(s) = session
-        .as_ref()
-        .filter(|s| s.generation != shared.generation.load(Ordering::Acquire))
-    {
-        shared.record_reset(format!(
-            "Rendered image dimensions changed (previously {} × {})",
-            s.width, s.height
-        ));
-        *session = None;
-        history.clear();
-        *pending_save = None;
-    }
-}
+
 /// Preserve every increasing capture timestamp. Rounding to nominal FPS ticks
 /// can merge distinct pictures when timestamps jitter or the actual capture
 /// rate differs slightly from its advertised rate. Queue processing time never
@@ -82,7 +79,7 @@ impl VideoSchedule {
         if self.last_tick.is_some_and(|last| tick <= last) {
             return None;
         }
-        let rate = config::Rate::new(config::OUTPUT_FPS, 1);
+        let rate = config::Rate::from_fps(config::OUTPUT_FPS);
         let pts = self.epoch + rate.us(tick);
         let key = self.last_key_tick.is_none_or(|k| tick - k >= 60);
         if key {
@@ -95,6 +92,11 @@ impl VideoSchedule {
             key,
         })
     }
+}
+
+struct BlockTiming {
+    start: f64,
+    step: f64,
 }
 
 /// Maps timestamped capture samples to a fixed 48 kHz timeline. Resampling and gap
@@ -116,8 +118,8 @@ impl AudioClock {
             clock_error: 0.,
         }
     }
-    pub(crate) fn append(&mut self, block: &AudioBlock, epoch: i64) -> Result<()> {
-        ensure!(block.rate > 0 && block.channels > 0, "Invalid audio format");
+
+    fn resolve_block_timing(&mut self, block: &AudioBlock, epoch: i64) -> BlockTiming {
         let channels = block.channels as usize;
         let observed_start = (block.at - epoch) as f64 * 48000. / 1e6;
         let nominal_step = 48000. / block.rate as f64;
@@ -125,14 +127,13 @@ impl AudioClock {
         let mut step = nominal_step;
         if let Some((previous, _)) = self.previous {
             let expected_start = previous + nominal_step;
-            let error = observed_start - expected_start;
             // ALSA read timestamps can jump while the PCM samples are perfectly
             // continuous. Only explicit capture/queue loss may insert silence or
             // discard overlapping samples. Smooth clock drift without splicing
             // the waveform at each read boundary.
             if block.continuous {
                 start = expected_start;
-                self.clock_error += (error - self.clock_error) * 0.02;
+                self.clock_error += (observed_start - expected_start - self.clock_error) * 0.02;
                 let count = (block.len / channels).max(1) as f64;
                 step *= 1. + (self.clock_error / count * 0.02).clamp(-0.001, 0.001);
             } else {
@@ -145,40 +146,53 @@ impl AudioClock {
             self.next = first;
             self.frame_start = first;
         }
+        BlockTiming { start, step }
+    }
+
+    fn interpolate_to(&mut self, at: f64, sample: [f32; 2], step: f64) -> Result<()> {
+        if let Some((previous_at, previous)) = self.previous {
+            if at <= previous_at {
+                return Ok(());
+            }
+            ensure!(at - previous_at < 12000., "Audio capture gap");
+            while (self.next as f64) <= at {
+                let fraction =
+                    ((self.next as f64 - previous_at) / (at - previous_at)).clamp(0., 1.) as f32;
+                // Missing blocks become silence, not time compression or a long held sample.
+                let output = if at - previous_at > step * 4. {
+                    [0.; 2]
+                } else {
+                    [
+                        previous[0] + fraction * (sample[0] - previous[0]),
+                        previous[1] + fraction * (sample[1] - previous[1]),
+                    ]
+                };
+                self.pending.push_back(output);
+                self.next += 1;
+            }
+        }
+        self.previous = Some((at, sample));
+        Ok(())
+    }
+
+    pub(crate) fn append(&mut self, block: &AudioBlock, epoch: i64) -> Result<()> {
+        ensure!(block.rate > 0 && block.channels > 0, "Invalid audio format");
+        let channels = block.channels as usize;
+        let timing = self.resolve_block_timing(block, epoch);
         for (i, input) in block.samples[..block.len]
             .chunks_exact(channels)
             .enumerate()
         {
-            let at = start + i as f64 * step;
-            let sample = [input[0], input[usize::from(channels > 1)]];
+            let at = timing.start + i as f64 * timing.step;
             if at < 0. {
                 continue;
             }
-            if let Some((previous_at, previous)) = self.previous {
-                if at <= previous_at {
-                    continue;
-                }
-                ensure!(at - previous_at < 12000., "Audio capture gap");
-                while (self.next as f64) <= at {
-                    let fraction = ((self.next as f64 - previous_at) / (at - previous_at))
-                        .clamp(0., 1.) as f32;
-                    // Missing blocks become silence, not time compression or a long held sample.
-                    let output = if at - previous_at > step * 4. {
-                        [0.; 2]
-                    } else {
-                        [
-                            previous[0] + fraction * (sample[0] - previous[0]),
-                            previous[1] + fraction * (sample[1] - previous[1]),
-                        ]
-                    };
-                    self.pending.push_back(output);
-                    self.next += 1;
-                }
-            }
-            self.previous = Some((at, sample));
+            let sample = [input[0], input[usize::from(channels > 1)]];
+            self.interpolate_to(at, sample, timing.step)?;
         }
         Ok(())
     }
+
     pub(crate) fn append_recovering(&mut self, block: &AudioBlock, epoch: i64) -> Result<bool> {
         if self.append(block, epoch).is_ok() {
             return Ok(false);
@@ -189,6 +203,7 @@ impl AudioClock {
         self.append(block, epoch)?;
         Ok(true)
     }
+
     pub(crate) fn take_into(&mut self, out: &mut Vec<[f32; 2]>) -> Option<i64> {
         if self.pending.len() < config::AUDIO_FRAME_SIZE {
             return None;
@@ -200,7 +215,7 @@ impl AudioClock {
         Some(at)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn take(&mut self) -> Option<(i64, Vec<[f32; 2]>)> {
         let mut out = Vec::with_capacity(config::AUDIO_FRAME_SIZE);
         self.take_into(&mut out).map(|at| (at, out))
@@ -248,6 +263,34 @@ impl TimelineMixer {
         }
     }
 
+    fn align_timeline(&mut self, start_sample: i64) -> bool {
+        if !self.started {
+            self.next_out = start_sample;
+            self.started = true;
+            return true;
+        }
+        if start_sample - self.next_out > MIX_MAX_GAP {
+            // A long pause/re-anchor: don't buffer seconds of silence. The encoder
+            // PTS carries the gap, exactly like an AudioClock re-anchor.
+            self.pending.clear();
+            self.next_out = start_sample;
+            return true;
+        }
+        if start_sample < self.next_out && !self.emitted {
+            // Nothing encoded yet: extend the timeline back so a source that
+            // started slightly earlier is not truncated.
+            let back_gap = self.next_out - start_sample;
+            if back_gap > MIX_MAX_GAP {
+                return false;
+            }
+            for _ in 0..back_gap {
+                self.pending.push_front([0.0; 2]);
+            }
+            self.next_out = start_sample;
+        }
+        true
+    }
+
     pub(crate) fn push(
         &mut self,
         source: MixSource,
@@ -261,29 +304,9 @@ impl TimelineMixer {
         let end = start_sample + samples.len() as i64;
         let slot = &mut self.ends[source as usize];
         *slot = Some(slot.map_or(end, |e| e.max(end)));
-
-        if !self.started {
-            self.next_out = start_sample;
-            self.started = true;
-        } else if start_sample - self.next_out > MIX_MAX_GAP {
-            // A long pause/re-anchor: don't buffer seconds of silence. The encoder
-            // PTS carries the gap, exactly like an AudioClock re-anchor.
-            self.pending.clear();
-            self.next_out = start_sample;
-        } else if start_sample < self.next_out && !self.emitted {
-            // Nothing encoded yet: extend the timeline back so a source that
-            // started slightly earlier is not truncated.
-            let back_gap = self.next_out - start_sample;
-            if back_gap <= MIX_MAX_GAP {
-                for _ in 0..back_gap {
-                    self.pending.push_front([0.0; 2]);
-                }
-                self.next_out = start_sample;
-            } else {
-                return;
-            }
+        if !self.align_timeline(start_sample) {
+            return;
         }
-
         // Samples for already-encoded time cannot be mixed in anymore.
         let skip = (self.next_out - start_sample).max(0) as usize;
         if skip >= samples.len() {
@@ -329,7 +352,7 @@ impl TimelineMixer {
         Some(at)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn take(&mut self) -> Option<(i64, Vec<[f32; 2]>)> {
         let mut out = Vec::with_capacity(config::AUDIO_FRAME_SIZE);
         self.take_into(&mut out).map(|at| (at, out))
@@ -350,15 +373,690 @@ fn soft_limit(x: f32) -> f32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct WorkerLoop {
+    config: ReplayConfig,
+    channels: WorkerChannels,
+    shared: Arc<Shared>,
+    session: Option<Session>,
+    history: History,
+    pending_save: Option<(Save, Instant)>,
+    export_thread: Option<std::thread::JoinHandle<()>>,
+    monitor: Instant,
+    last_input: Instant,
+    waiting_for_video: bool,
+    pending_audio: Option<AudioBlock>,
+    pending_mic: Option<AudioBlock>,
+    audio_scratch: Vec<[f32; 2]>,
+    prepared_generation: Option<u64>,
+    previous_drops: u64,
+}
+
+impl WorkerLoop {
+    fn new(config: ReplayConfig, channels: WorkerChannels, shared: Arc<Shared>) -> Self {
+        let history = History::new(config.history_seconds);
+        let now = Instant::now();
+        Self {
+            config,
+            channels,
+            shared,
+            session: None,
+            history,
+            pending_save: None,
+            export_thread: None,
+            monitor: now,
+            last_input: now,
+            waiting_for_video: false,
+            pending_audio: None,
+            pending_mic: None,
+            audio_scratch: Vec::with_capacity(config::AUDIO_FRAME_SIZE),
+            prepared_generation: None,
+            previous_drops: 0,
+        }
+    }
+
+    fn invalidate_changed_surface(&mut self) {
+        let current_gen = self.shared.generation.load(Ordering::Acquire);
+        let Some(s) = self
+            .session
+            .as_ref()
+            .filter(|s| s.generation != current_gen)
+        else {
+            return;
+        };
+        self.shared.record_reset(format!(
+            "Rendered image dimensions changed (previously {} × {})",
+            s.width, s.height
+        ));
+        self.session = None;
+        self.history.clear();
+        self.pending_save = None;
+    }
+
+    fn reap_finished_export(&mut self) {
+        if self
+            .export_thread
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            let _ = self.export_thread.take().unwrap().join();
+        }
+    }
+
+    fn service_pool_allocation(&mut self) -> Result<()> {
+        let Some(request) = self.channels.video.allocation_request() else {
+            return Ok(());
+        };
+        let is_current = request.generation == self.shared.generation.load(Ordering::Acquire);
+        if !is_current || self.prepared_generation == Some(request.generation) {
+            return Ok(());
+        }
+        // Pool allocation is not a recording discontinuity. Only the
+        // committed surface generation above can invalidate history.
+        if self
+            .channels
+            .video
+            .prepare(request, &self.shared.generation, &self.shared.stop)?
+        {
+            self.prepared_generation = Some(request.generation);
+            self.shared
+                .staging_bytes
+                .store(request.plan.overhead, Ordering::Release);
+            self.shared.processed_at.store(0, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn history_limit(&self, surface_overhead: usize) -> usize {
+        self.config
+            .budget()
+            .saturating_sub(surface_overhead)
+            .saturating_sub(self.shared.saving_bytes.load(Ordering::Acquire))
+            .saturating_sub(self.shared.clipboard.bytes())
+    }
+
+    fn ensure_session(&mut self, frame: &VideoFrame) -> Result<bool> {
+        let matches = self
+            .session
+            .as_ref()
+            .is_some_and(|s| (s.width, s.height) == (frame.width, frame.height));
+        if matches {
+            return Ok(false);
+        }
+        if let Some(s) = &self.session {
+            self.shared.record_reset(format!(
+                "Video format changed: {} × {} → {} × {}",
+                s.width, s.height, frame.width, frame.height,
+            ));
+        }
+        self.history.clear();
+        self.pending_save = None;
+        self.shared.message("Starting hardware replay encoder…");
+        let size = FrameSize {
+            width: frame.width,
+            height: frame.height,
+        };
+        let video = VideoEncoder::new(&self.config, size)?;
+        let audio = AudioEncoder::new()?;
+        self.session = Some(Session {
+            video,
+            audio,
+            width: frame.width,
+            height: frame.height,
+            epoch: frame.at,
+            schedule: VideoSchedule::new(frame.at),
+            audio_clock: AudioClock::new(),
+            mic_clock: AudioClock::new(),
+            mixer: TimelineMixer::new(),
+            generation: frame.generation,
+        });
+        self.shared.message("Buffering replay");
+        Ok(true)
+    }
+
+    fn encode_video_frame(&mut self, frame: &VideoFrame, limit: usize) -> Result<()> {
+        let s = self.session.as_mut().unwrap();
+        let Some(output) = s.schedule.accept(frame.at) else {
+            self.shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        };
+        for (repeat_pts, repeat_key) in output.repeats {
+            for packet in s.video.repeat(repeat_pts, repeat_key)? {
+                if packet.start >= s.epoch {
+                    self.history.push(packet, limit);
+                }
+            }
+        }
+        for packet in s.video.encode(&frame.rgba, output.pts, output.key)? {
+            if packet.start >= s.epoch {
+                self.history.push(packet, limit);
+            }
+        }
+        self.last_input = Instant::now();
+        if self.waiting_for_video {
+            self.shared
+                .message("Replay resumed; earlier history preserved");
+            self.waiting_for_video = false;
+        }
+        Ok(())
+    }
+
+    fn process_next_video_frame(
+        &mut self,
+        surface_overhead: usize,
+        limit: &mut usize,
+    ) -> Result<()> {
+        // FIFO: temporary encoder delays must not throw away queued pictures.
+        let Some(frame) = self.channels.video.receive(Duration::from_millis(5)) else {
+            return Ok(());
+        };
+        if frame.generation != self.shared.generation.load(Ordering::Acquire) {
+            self.channels.video.recycle(frame.generation, frame.rgba);
+            return Ok(());
+        }
+        if self.ensure_session(&frame)? {
+            *limit = self.history_limit(surface_overhead);
+        }
+        self.encode_video_frame(&frame, *limit)?;
+        self.shared.processed_at.store(frame.at, Ordering::Release);
+        self.channels.video.recycle(frame.generation, frame.rgba);
+        Ok(())
+    }
+
+    fn drain_audio_source(&mut self, source: MixSource) -> Result<()> {
+        for _ in 0..32 {
+            if self.session.is_none() {
+                break;
+            }
+            let video_at = self.shared.processed_at.load(Ordering::Acquire);
+            let backlogged = self.channels.video.len() > 0
+                || self.shared.gpu_pending.load(Ordering::Relaxed) > 0;
+            let (pending, channel) = match source {
+                MixSource::Game => (&mut self.pending_audio, &self.channels.game_audio),
+                MixSource::Mic => (&mut self.pending_mic, &self.channels.mic_audio),
+            };
+            let Some(block) = next_audio_block(pending, &channel.ready, video_at, backlogged)
+            else {
+                break;
+            };
+            self.ingest_audio_block(source, &block)?;
+            let channel = match source {
+                MixSource::Game => &self.channels.game_audio,
+                MixSource::Mic => &self.channels.mic_audio,
+            };
+            let _ = channel.free.try_send(block);
+        }
+        Ok(())
+    }
+
+    fn ingest_audio_block(&mut self, source: MixSource, block: &AudioBlock) -> Result<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if block.at < session.epoch - 200_000 || block.at > now_us() {
+            return Ok(());
+        }
+        match source {
+            MixSource::Game => {
+                if session
+                    .audio_clock
+                    .append_recovering(block, session.epoch)?
+                {
+                    self.shared
+                        .message("Audio capture gap; continuing with earlier history preserved");
+                }
+                while let Some(at) = session.audio_clock.take_into(&mut self.audio_scratch) {
+                    let vol = f32::from_bits(self.shared.game_volume.load(Ordering::Relaxed));
+                    session
+                        .mixer
+                        .push(MixSource::Game, at, &self.audio_scratch, vol);
+                }
+            }
+            MixSource::Mic => {
+                let _ = session.mic_clock.append_recovering(block, session.epoch)?;
+                while let Some(at) = session.mic_clock.take_into(&mut self.audio_scratch) {
+                    session
+                        .mixer
+                        .push(MixSource::Mic, at, &self.audio_scratch, 1.0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_mixed_audio(&mut self, limit: usize) -> Result<()> {
+        let Some(s) = self.session.as_mut() else {
+            return Ok(());
+        };
+        while let Some(at) = s.mixer.take_into(&mut self.audio_scratch) {
+            for mut packet in s.audio.encode(&self.audio_scratch, at)? {
+                // Preserve the encoder's AAC priming offset.
+                packet
+                    .packet
+                    .set_pts(packet.packet.pts().map(|t| t + s.epoch));
+                packet
+                    .packet
+                    .set_dts(packet.packet.dts().map(|t| t + s.epoch));
+                packet.start += s.epoch;
+                packet.end += s.epoch;
+                if packet.end >= s.epoch {
+                    self.history.push(packet, limit);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_video_idle(&mut self) {
+        if self.last_input.elapsed() > Duration::from_secs(1)
+            && self.session.is_some()
+            && !self.waiting_for_video
+        {
+            // No new frames is a pause, not a new recording epoch. Saved history
+            // and pending requests remain usable, within normal age/byte limits.
+            self.waiting_for_video = true;
+            self.shared
+                .message("Waiting for rendered frames; earlier replay history preserved");
+        }
+    }
+
+    fn poll_save_request(&mut self) {
+        let Ok(save) = self.channels.saves.try_recv() else {
+            return;
+        };
+        if self.export_thread.is_some() || self.pending_save.is_some() {
+            if save.destination != Destination::ScrubPreview {
+                self.shared.message("A replay save is already pending");
+            }
+            return;
+        }
+        if save.destination != Destination::ScrubPreview {
+            self.shared
+                .message("Waiting for queued frames before saving replay…");
+        }
+        self.pending_save = Some((save, Instant::now()));
+    }
+
+    fn process_pending_save(&mut self, surface_overhead: usize) -> Result<()> {
+        let Some((save, requested)) = &self.pending_save else {
+            return Ok(());
+        };
+        let wait_state = SaveWaitState {
+            elapsed: requested.elapsed(),
+            requested_at: save.at,
+            processed_at: self.shared.processed_at.load(Ordering::Acquire),
+            cpu_pending: self.channels.video.len(),
+            gpu_pending: self.shared.gpu_pending.load(Ordering::Relaxed),
+        };
+        // Wait for asynchronously read-back/encoded packets through the keypress. A
+        // stalled source gets a bounded timeout and a truthful shorter clip.
+        let ready =
+            self.history.end().is_some_and(|end| end >= save.at) || save_wait_expired(wait_state);
+        if !ready {
+            return Ok(());
+        }
+        let (save, _) = self.pending_save.take().unwrap();
+        match save.destination {
+            Destination::AudioClipboard => {
+                self.dispatch_audio_clipboard_save(save, surface_overhead)
+            }
+            Destination::ScrubPreview => self.dispatch_scrub_preview(save, surface_overhead),
+            Destination::File | Destination::Clipboard => {
+                self.dispatch_video_save(save, surface_overhead)
+            }
+        }
+    }
+
+    fn dispatch_audio_clipboard_save(&mut self, save: Save, surface_overhead: usize) -> Result<()> {
+        let clip = self.history.audio_clip(AudioClipRequest {
+            window: ClipWindow {
+                seconds: save.seconds,
+                requested_end: save.at,
+            },
+            preroll_us: AUDIO_PREROLL_US,
+        });
+        match (clip, self.session.as_ref()) {
+            (
+                Some(AudioClip {
+                    packets,
+                    start,
+                    end,
+                }),
+                Some(s),
+            ) => {
+                let source = AudioExportSource {
+                    codec: s.audio.parameters(),
+                    packets,
+                    window: AudioWindow { start, end },
+                };
+                self.export_thread = spawn_audio_export(
+                    &self.shared,
+                    self.config.budget().saturating_sub(surface_overhead),
+                    source,
+                )?;
+            }
+            _ => self
+                .shared
+                .message("Audio copy failed: not enough replay audio yet"),
+        }
+        Ok(())
+    }
+
+    fn trim_for_pinned(&mut self, budget: ClipboardBudget) {
+        self.shared
+            .saving_bytes
+            .store(budget.pinned, Ordering::Release);
+        self.history.trim(
+            budget
+                .total_budget
+                .saturating_sub(budget.surface_overhead)
+                .saturating_sub(budget.pinned)
+                .saturating_sub(self.shared.clipboard.bytes()),
+        );
+    }
+
+    fn dispatch_scrub_preview(&mut self, save: Save, surface_overhead: usize) -> Result<()> {
+        let Some((packets, s)) = self.history.snapshot(save.at).zip(self.session.as_ref()) else {
+            *self.shared.scrub_snapshot.lock().unwrap() = Some(Err("insufficient_history".into()));
+            return Ok(());
+        };
+        let pinned: usize = packets.iter().map(|p| p.bytes).sum();
+        let request = ScrubPreviewRequest {
+            preview_payload: ClipPayload {
+                video: s.video.parameters()?,
+                audio: s.audio.parameters(),
+                packets: packets.clone(),
+            },
+            save_payload: ClipPayload {
+                video: s.video.parameters()?,
+                audio: s.audio.parameters(),
+                packets,
+            },
+            directory: self.config.directory.clone(),
+            size: FrameSize {
+                width: s.width,
+                height: s.height,
+            },
+        };
+        self.trim_for_pinned(ClipboardBudget {
+            total_budget: self.config.budget(),
+            surface_overhead,
+            pinned,
+        });
+        self.export_thread = Some(spawn_scrub_preview_thread(&self.shared, request)?);
+        Ok(())
+    }
+
+    fn dispatch_video_save(&mut self, save: Save, surface_overhead: usize) -> Result<()> {
+        let clip = self.history.clip(ClipWindow {
+            seconds: save.seconds,
+            requested_end: save.at,
+        });
+        let Some((packets, s)) = clip.zip(self.session.as_ref()) else {
+            self.shared
+                .message("Not enough decodable video and audio to save yet");
+            return Ok(());
+        };
+        let budget = ClipboardBudget {
+            total_budget: self.config.budget(),
+            surface_overhead,
+            pinned: packets.iter().map(|p| p.bytes).sum(),
+        };
+        let reservation = match reserve_clipboard_for_save(&self.shared, save.destination, budget) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                self.shared.message(format!("Replay copy failed: {error}"));
+                return Ok(());
+            }
+        };
+        let request = VideoSaveRequest {
+            payload: ClipPayload {
+                video: s.video.parameters()?,
+                audio: s.audio.parameters(),
+                packets,
+            },
+            directory: self.config.directory.clone(),
+            destination: save.destination,
+            reservation,
+        };
+        self.trim_for_pinned(budget);
+        self.export_thread = Some(spawn_video_save_thread(&self.shared, request)?);
+        Ok(())
+    }
+
+    fn refresh_status_if_due(&mut self) -> Result<()> {
+        if self.monitor.elapsed() <= Duration::from_millis(500) {
+            return Ok(());
+        }
+        let available = config::available_memory();
+        if available.is_some_and(|n| n < config::SAFETY_RESERVE) {
+            anyhow::bail!("Low available RAM; replay released to protect playback");
+        }
+        let mut status = self.shared.status.lock().unwrap();
+        status.seconds = self.history.duration();
+        status.history_exhaustions = self.history.exhaustions;
+        status.last_exhaustion = self.history.last_exhaustion.into();
+        status.bytes = self.history.bytes + self.shared.saving_bytes.load(Ordering::Acquire);
+        status.overhead = self.shared.staging_bytes.load(Ordering::Acquire);
+        status.available = available;
+        status.surface = self.session.as_ref().map(|s| (s.width, s.height));
+        status.codec = config::VIDEO_ENCODER.into();
+        status.video_dropped = self.shared.video_dropped.load(Ordering::Relaxed);
+        status.recent_video_drops = status.video_dropped.saturating_sub(self.previous_drops);
+        self.previous_drops = status.video_dropped;
+        status.audio_dropped = self.shared.audio_dropped.load(Ordering::Relaxed);
+        update_session_timings(&mut status, self.session.as_mut());
+        self.monitor = Instant::now();
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<()> {
+        self.invalidate_changed_surface();
+        self.reap_finished_export();
+        self.service_pool_allocation()?;
+        let surface_overhead = self.shared.staging_bytes.load(Ordering::Acquire);
+        let mut limit = self.history_limit(surface_overhead);
+        self.history.trim(limit);
+        self.process_next_video_frame(surface_overhead, &mut limit)?;
+        self.drain_audio_source(MixSource::Game)?;
+        self.drain_audio_source(MixSource::Mic)?;
+        self.encode_mixed_audio(limit)?;
+        self.check_video_idle();
+        self.invalidate_changed_surface();
+        self.poll_save_request();
+        self.process_pending_save(surface_overhead)?;
+        self.refresh_status_if_due()
+    }
+
+    fn finish(mut self) {
+        // Dropping a JoinHandle detaches an active save. It owns only encoded packets,
+        // and its retained memory remains visible through Shared until it finishes.
+        drop(self.export_thread);
+        self.history.clear();
+        drop(self.session);
+        let mut status = self.shared.status.lock().unwrap();
+        status.seconds = 0.;
+        status.bytes = self.shared.saving_bytes.load(Ordering::Acquire);
+        status.overhead = 0;
+    }
+}
+
+fn update_session_timings(status: &mut Status, session: Option<&mut Session>) {
+    let Some(s) = session else {
+        return;
+    };
+    let timings = s.video.take_timings();
+    if timings.frames > 0 {
+        status.conversion_ms = timings.conversion_ms / timings.frames as f64;
+        status.hardware_ms = timings.hardware_ms / timings.frames as f64;
+    } else {
+        status.conversion_ms = 0.;
+        status.hardware_ms = 0.;
+    }
+    status.conversion_threads = s.video.conversion_threads();
+    status.frame_interval_ms = 1000.0 / config::OUTPUT_FPS as f64;
+}
+
+struct ScrubPreviewRequest {
+    preview_payload: ClipPayload,
+    save_payload: ClipPayload,
+    directory: String,
+    size: FrameSize,
+}
+
+fn build_scrub_snapshot(request: ScrubPreviewRequest) -> Result<super::ScrubSnapshot> {
+    let duration = (request
+        .save_payload
+        .packets
+        .iter()
+        .map(|p| p.end)
+        .max()
+        .unwrap()
+        - request.save_payload.packets[0].start) as f64
+        / 1e6;
+    let preview_file = tempfile::Builder::new()
+        .prefix("michadame-replay-scrub-")
+        .suffix(".mp4")
+        .tempfile()?;
+    encoder::remux_mp4(preview_file.path(), request.preview_payload, false)?;
+    Ok(super::ScrubSnapshot {
+        packets: request.save_payload.packets,
+        video: request.save_payload.video,
+        audio: request.save_payload.audio,
+        directory: request.directory,
+        preview_file: Arc::new(preview_file),
+        duration_secs: duration,
+        width: request.size.width,
+        height: request.size.height,
+    })
+}
+
+fn spawn_scrub_preview_thread(
+    shared: &Arc<Shared>,
+    request: ScrubPreviewRequest,
+) -> Result<std::thread::JoinHandle<()>> {
+    let export_shared = shared.clone();
+    shared.status.lock().unwrap().saving = true;
+    let spawned = std::thread::Builder::new()
+        .name("replay-scrub-preview".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_scrub_snapshot(request)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Replay preview writer panicked")));
+            export_shared.saving_bytes.store(0, Ordering::Release);
+            export_shared.status.lock().unwrap().saving = false;
+            let mapped = result.map_err(|e| format!("Replay preview failed: {e:#}"));
+            *export_shared.scrub_snapshot.lock().unwrap() = Some(mapped);
+        });
+    match spawned {
+        Ok(thread) => Ok(thread),
+        Err(e) => {
+            shared.saving_bytes.store(0, Ordering::Release);
+            shared.status.lock().unwrap().saving = false;
+            Err(e.into())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipboardBudget {
+    total_budget: usize,
+    surface_overhead: usize,
+    pinned: usize,
+}
+
+fn reserve_clipboard_for_save(
+    shared: &Shared,
+    destination: Destination,
+    budget: ClipboardBudget,
+) -> Result<Option<clipboard::Reservation>> {
+    if destination != Destination::Clipboard {
+        return Ok(None);
+    }
+    // Encoded packet accounting includes 256 bytes per packet; add
+    // room for MP4 tables. The writer enforces this upper bound.
+    let limit = budget.pinned.saturating_add(1024 * 1024);
+    let available_budget = budget
+        .total_budget
+        .saturating_sub(budget.surface_overhead)
+        .saturating_sub(budget.pinned);
+    shared
+        .clipboard
+        .reserve(ReserveRequest {
+            limit,
+            budget: available_budget,
+        })
+        .map(Some)
+}
+
+struct VideoSaveRequest {
+    payload: ClipPayload,
+    directory: String,
+    destination: Destination,
+    reservation: Option<clipboard::Reservation>,
+}
+
+fn execute_video_save(shared: &Shared, request: VideoSaveRequest) -> Result<String> {
+    let duration = (request.payload.packets.iter().map(|p| p.end).max().unwrap()
+        - request.payload.packets[0].start) as f64
+        / 1e6;
+    let Some(reservation) = request.reservation else {
+        let path = save_file(&request.directory, request.payload)?;
+        return Ok(format!("Saved {duration:.1}s: {}", path.display()));
+    };
+    ensure!(
+        config::available_memory().is_some_and(
+            |available| available > reservation.limit.saturating_add(config::SAFETY_RESERVE)
+        ),
+        "Not enough available RAM for the clipboard clip"
+    );
+    let file = shared.clipboard.file(".mp4")?;
+    encoder::export_clipboard(file.path(), reservation.limit, request.payload)?;
+    let size = shared.clipboard.publish(file, reservation)?;
+    Ok(format!(
+        "Copied {duration:.1}s to clipboard ({:.1} MiB)",
+        size as f64 / 1_048_576.0
+    ))
+}
+
+fn spawn_video_save_thread(
+    shared: &Arc<Shared>,
+    request: VideoSaveRequest,
+) -> Result<std::thread::JoinHandle<()>> {
+    let destination = request.destination;
+    let export_shared = shared.clone();
+    shared.status.lock().unwrap().saving = true;
+    let spawned = std::thread::Builder::new()
+        .name("replay-save".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_video_save(&export_shared, request)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Replay writer panicked")));
+            export_shared.saving_bytes.store(0, Ordering::Release);
+            let mut status = export_shared.status.lock().unwrap();
+            status.saving = false;
+            status.message = match result {
+                Ok(message) => message,
+                Err(e) if destination == Destination::Clipboard => {
+                    format!("Replay copy failed: {e:#}")
+                }
+                Err(e) => format!("Replay save failed: {e:#}"),
+            };
+        });
+    match spawned {
+        Ok(thread) => Ok(thread),
+        Err(e) => {
+            shared.saving_bytes.store(0, Ordering::Release);
+            shared.status.lock().unwrap().saving = false;
+            Err(e.into())
+        }
+    }
+}
+
 pub(super) fn run(
     config: ReplayConfig,
-    queue: &queue::WorkQueue,
-    audio_rx: Receiver<AudioBlock>,
-    audio_free: Sender<AudioBlock>,
-    mic_rx: Receiver<AudioBlock>,
-    mic_free: Sender<AudioBlock>,
-    saves: Receiver<Save>,
+    channels: WorkerChannels,
     shared: &Arc<Shared>,
 ) -> Result<()> {
     // Best effort lower CPU priority for conversion/encoding, without changing app priority.
@@ -369,471 +1067,14 @@ pub(super) fn run(
             10,
         );
     }
-    let mut session: Option<Session> = None;
-    let mut history = History::new(config.history_seconds);
-    let mut pending_save: Option<(Save, Instant)> = None;
-    let mut export_thread: Option<std::thread::JoinHandle<()>> = None;
-    let mut monitor = Instant::now();
-    let mut last_input = Instant::now();
-    let mut waiting_for_video = false;
-    let mut pending_audio: Option<AudioBlock> = None;
-    let mut pending_mic: Option<AudioBlock> = None;
-    let mut audio_scratch: Vec<[f32; 2]> = Vec::with_capacity(config::AUDIO_FRAME_SIZE);
-    let mut prepared_generation = None;
-    let mut previous_drops = 0;
-    while !shared.stop.load(Ordering::Acquire) {
-        invalidate_changed_surface(&mut session, &mut history, &mut pending_save, shared);
-        if let Some(thread) = export_thread.as_ref() {
-            if thread.is_finished() {
-                let _ = export_thread.take().unwrap().join();
-            }
-        }
-        if let Some(request) = queue.allocation_request() {
-            if request.generation == shared.generation.load(Ordering::Acquire)
-                && prepared_generation != Some(request.generation)
-            {
-                // Pool allocation is not a recording discontinuity. Only the
-                // committed surface generation above can invalidate history.
-                if queue.prepare(request, &shared.generation, &shared.stop)? {
-                    prepared_generation = Some(request.generation);
-                    shared
-                        .staging_bytes
-                        .store(request.plan.overhead, Ordering::Release);
-                    shared.processed_at.store(0, Ordering::Relaxed);
-                }
-            }
-        }
-        let surface_overhead = shared.staging_bytes.load(Ordering::Acquire);
-        let mut limit = config
-            .budget()
-            .saturating_sub(surface_overhead)
-            .saturating_sub(shared.saving_bytes.load(Ordering::Acquire))
-            .saturating_sub(shared.clipboard.bytes());
-        history.trim(limit);
-        // FIFO: temporary encoder delays must not throw away queued pictures.
-        if let Some(frame) = queue.receive(Duration::from_millis(5)) {
-            if frame.generation != shared.generation.load(Ordering::Acquire) {
-                queue.recycle(frame.generation, frame.rgba);
-                continue;
-            }
-            if session
-                .as_ref()
-                .is_none_or(|s| (s.width, s.height) != (frame.width, frame.height))
-            {
-                if let Some(s) = &session {
-                    shared.record_reset(format!(
-                        "Video format changed: {} × {} → {} × {}",
-                        s.width, s.height, frame.width, frame.height,
-                    ));
-                }
-                history.clear();
-                pending_save = None;
-                shared.message("Starting hardware replay encoder…");
-                let video = VideoEncoder::new(&config, frame.width, frame.height)?;
-                let audio = AudioEncoder::new()?;
-                session = Some(Session {
-                    video,
-                    audio,
-                    width: frame.width,
-                    height: frame.height,
-                    epoch: frame.at,
-                    schedule: VideoSchedule::new(frame.at),
-                    audio_clock: AudioClock::new(),
-                    mic_clock: AudioClock::new(),
-                    mixer: TimelineMixer::new(),
-                    generation: frame.generation,
-                });
-                limit = config
-                    .budget()
-                    .saturating_sub(surface_overhead)
-                    .saturating_sub(shared.saving_bytes.load(Ordering::Acquire))
-                    .saturating_sub(shared.clipboard.bytes());
-                shared.message("Buffering replay");
-            }
-            let s = session.as_mut().unwrap();
-            if let Some(output) = s.schedule.accept(frame.at) {
-                for (repeat_pts, repeat_key) in output.repeats {
-                    for packet in s.video.repeat(repeat_pts, repeat_key)? {
-                        if packet.start >= s.epoch {
-                            history.push(packet, limit);
-                        }
-                    }
-                }
-                for packet in s.video.encode(&frame.rgba, output.pts, output.key)? {
-                    if packet.start >= s.epoch {
-                        history.push(packet, limit);
-                    }
-                }
-                last_input = Instant::now();
-                if waiting_for_video {
-                    shared.message("Replay resumed; earlier history preserved");
-                }
-                waiting_for_video = false;
-            } else {
-                shared.video_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            shared.processed_at.store(frame.at, Ordering::Release);
-            queue.recycle(frame.generation, frame.rgba);
-        }
-
-        // Drain game audio blocks into game audio clock
-        for _ in 0..32 {
-            if session.is_none() {
-                break;
-            }
-            let Some(block) = next_audio_block(
-                &mut pending_audio,
-                &audio_rx,
-                shared.processed_at.load(Ordering::Acquire),
-                queue.len() > 0 || shared.gpu_pending.load(Ordering::Relaxed) > 0,
-            ) else {
-                break;
-            };
-            if let Some(s) = session.as_mut() {
-                if block.at >= s.epoch - 200_000 && block.at <= now_us() {
-                    if s.audio_clock.append_recovering(&block, s.epoch)? {
-                        shared.message(
-                            "Audio capture gap; continuing with earlier history preserved",
-                        );
-                    }
-                    while let Some(at) = s.audio_clock.take_into(&mut audio_scratch) {
-                        let vol = f32::from_bits(shared.game_volume.load(Ordering::Relaxed));
-                        s.mixer.push(MixSource::Game, at, &audio_scratch, vol);
-                    }
-                }
-            }
-            let _ = audio_free.try_send(block);
-        }
-
-        // Drain microphone audio blocks into mic audio clock
-        for _ in 0..32 {
-            if session.is_none() {
-                break;
-            }
-            let Some(block) = next_audio_block(
-                &mut pending_mic,
-                &mic_rx,
-                shared.processed_at.load(Ordering::Acquire),
-                queue.len() > 0 || shared.gpu_pending.load(Ordering::Relaxed) > 0,
-            ) else {
-                break;
-            };
-            if let Some(s) = session.as_mut() {
-                if block.at >= s.epoch - 200_000 && block.at <= now_us() {
-                    let _ = s.mic_clock.append_recovering(&block, s.epoch)?;
-                    while let Some(at) = s.mic_clock.take_into(&mut audio_scratch) {
-                        s.mixer.push(MixSource::Mic, at, &audio_scratch, 1.0);
-                    }
-                }
-            }
-            let _ = mic_free.try_send(block);
-        }
-
-        // Encode mixed frames from TimelineMixer
-        if let Some(s) = session.as_mut() {
-            while let Some(at) = s.mixer.take_into(&mut audio_scratch) {
-                for mut packet in s.audio.encode(&audio_scratch, at)? {
-                    // Preserve the encoder's AAC priming offset.
-                    packet
-                        .packet
-                        .set_pts(packet.packet.pts().map(|t| t + s.epoch));
-                    packet
-                        .packet
-                        .set_dts(packet.packet.dts().map(|t| t + s.epoch));
-                    packet.start += s.epoch;
-                    packet.end += s.epoch;
-                    if packet.end >= s.epoch {
-                        history.push(packet, limit);
-                    }
-                }
-            }
-        }
-        if last_input.elapsed() > Duration::from_secs(1) && session.is_some() && !waiting_for_video
-        {
-            // No new frames is a pause, not a new recording epoch. Saved history
-            // and pending requests remain usable, within normal age/byte limits.
-            waiting_for_video = true;
-            shared.message("Waiting for rendered frames; earlier replay history preserved");
-        }
-        invalidate_changed_surface(&mut session, &mut history, &mut pending_save, shared);
-        if let Ok(save) = saves.try_recv() {
-            if export_thread.is_some() || pending_save.is_some() {
-                if save.destination != Destination::ScrubPreview {
-                    shared.message("A replay save is already pending");
-                }
-            } else {
-                if save.destination != Destination::ScrubPreview {
-                    shared.message("Waiting for queued frames before saving replay…");
-                }
-                pending_save = Some((save, Instant::now()));
-            }
-        }
-        if let Some((save, requested)) = &pending_save {
-            // Wait for asynchronously read-back/encoded packets through the keypress. A
-            // stalled source gets a bounded timeout and a truthful shorter clip.
-            if history.end().is_some_and(|end| end >= save.at)
-                || save_wait_expired(
-                    requested.elapsed(),
-                    save.at,
-                    shared.processed_at.load(Ordering::Acquire),
-                    queue.len(),
-                    shared.gpu_pending.load(Ordering::Relaxed),
-                )
-            {
-                if save.destination == Destination::AudioClipboard {
-                    let clip = history.audio_clip(save.seconds, save.at, AUDIO_PREROLL_US);
-                    match (clip, session.as_ref()) {
-                        (Some((packets, start, end)), Some(s)) => {
-                            export_thread = spawn_audio_export(
-                                shared,
-                                &config,
-                                surface_overhead,
-                                s.audio.parameters(),
-                                packets,
-                                start,
-                                end,
-                            )?;
-                        }
-                        _ => shared.message("Audio copy failed: not enough replay audio yet"),
-                    }
-                    pending_save = None;
-                    continue;
-                }
-                if save.destination == Destination::ScrubPreview {
-                    let packets = history.snapshot(save.at);
-                    if let (Some(packets), Some(s)) = (packets, session.as_ref()) {
-                        let pinned: usize = packets.iter().map(|p| p.bytes).sum();
-                        let video_preview = s.video.parameters()?;
-                        let audio_preview = s.audio.parameters();
-                        let video_save = s.video.parameters()?;
-                        let audio_save = s.audio.parameters();
-                        let width = s.width;
-                        let height = s.height;
-                        shared.saving_bytes.store(pinned, Ordering::Release);
-                        history.trim(
-                            config
-                                .budget()
-                                .saturating_sub(surface_overhead)
-                                .saturating_sub(pinned)
-                                .saturating_sub(shared.clipboard.bytes()),
-                        );
-                        let duration = (packets.iter().map(|p| p.end).max().unwrap()
-                            - packets[0].start) as f64
-                            / 1e6;
-                        let directory = config.directory.clone();
-                        let export_shared = shared.clone();
-                        shared.status.lock().unwrap().saving = true;
-                        let spawned = std::thread::Builder::new()
-                            .name("replay-scrub-preview".into())
-                            .spawn(move || {
-                                let result =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        let preview_file = tempfile::Builder::new()
-                                            .prefix("michadame-replay-scrub-")
-                                            .suffix(".mp4")
-                                            .tempfile()?;
-                                        encoder::remux_mp4(
-                                            preview_file.path(),
-                                            video_preview,
-                                            audio_preview,
-                                            packets.clone(),
-                                            false,
-                                        )?;
-                                        Ok::<_, anyhow::Error>(super::ScrubSnapshot {
-                                            packets,
-                                            video: video_save,
-                                            audio: audio_save,
-                                            directory,
-                                            preview_file: Arc::new(preview_file),
-                                            duration_secs: duration,
-                                            width,
-                                            height,
-                                        })
-                                    }))
-                                    .unwrap_or_else(|_| {
-                                        Err(anyhow::anyhow!("Replay preview writer panicked"))
-                                    });
-                                export_shared.saving_bytes.store(0, Ordering::Release);
-                                let mut status = export_shared.status.lock().unwrap();
-                                status.saving = false;
-                                match result {
-                                    Ok(snapshot) => {
-                                        *export_shared.scrub_snapshot.lock().unwrap() =
-                                            Some(Ok(snapshot));
-                                    }
-                                    Err(e) => {
-                                        let msg = format!("Replay preview failed: {e:#}");
-                                        *export_shared.scrub_snapshot.lock().unwrap() =
-                                            Some(Err(msg));
-                                    }
-                                }
-                            });
-                        match spawned {
-                            Ok(thread) => export_thread = Some(thread),
-                            Err(e) => {
-                                shared.saving_bytes.store(0, Ordering::Release);
-                                shared.status.lock().unwrap().saving = false;
-                                return Err(e.into());
-                            }
-                        }
-                    } else {
-                        *shared.scrub_snapshot.lock().unwrap() =
-                            Some(Err("insufficient_history".into()));
-                    }
-                    pending_save = None;
-                    continue;
-                }
-                let packets = history.clip(save.seconds, save.at);
-                if let (Some(packets), Some(s)) = (packets, session.as_ref()) {
-                    let pinned: usize = packets.iter().map(|p| p.bytes).sum();
-                    let video = s.video.parameters()?;
-                    let audio = s.audio.parameters();
-                    let reservation = if save.destination == Destination::Clipboard {
-                        // Encoded packet accounting includes 256 bytes per packet; add
-                        // room for MP4 tables. The writer enforces this upper bound.
-                        let maximum = pinned.saturating_add(1024 * 1024);
-                        match shared.clipboard.reserve(
-                            maximum,
-                            config
-                                .budget()
-                                .saturating_sub(surface_overhead)
-                                .saturating_sub(pinned),
-                        ) {
-                            Ok(reservation) => Some(reservation),
-                            Err(error) => {
-                                shared.message(format!("Replay copy failed: {error}"));
-                                pending_save = None;
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    shared.saving_bytes.store(pinned, Ordering::Release);
-                    history.trim(
-                        config
-                            .budget()
-                            .saturating_sub(surface_overhead)
-                            .saturating_sub(pinned)
-                            .saturating_sub(shared.clipboard.bytes()),
-                    );
-                    let duration = (packets.iter().map(|p| p.end).max().unwrap() - packets[0].start)
-                        as f64
-                        / 1e6;
-                    let directory = config.directory.clone();
-                    let destination = save.destination;
-                    let export_shared = shared.clone();
-                    shared.status.lock().unwrap().saving = true;
-                    let spawned = std::thread::Builder::new()
-                        .name("replay-save".into())
-                        .spawn(move || {
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    match reservation {
-                                        Some(reservation) => {
-                                            ensure!(
-                                                config::available_memory().is_some_and(
-                                                    |available| available
-                                                        > reservation
-                                                            .limit
-                                                            .saturating_add(config::SAFETY_RESERVE)
-                                                ),
-                                                "Not enough available RAM for the clipboard clip"
-                                            );
-                                            let file = export_shared.clipboard.file(".mp4")?;
-                                            encoder::export_clipboard(
-                                                file.path(),
-                                                reservation.limit,
-                                                video,
-                                                audio,
-                                                packets,
-                                            )?;
-                                            let size = export_shared
-                                                .clipboard
-                                                .publish(file, reservation)?;
-                                            Ok(format!(
-                                                "Copied {duration:.1}s to clipboard ({:.1} MiB)",
-                                                size as f64 / 1_048_576.0
-                                            ))
-                                        }
-                                        None => save_file(&directory, video, audio, packets).map(
-                                            |path| {
-                                                format!("Saved {duration:.1}s: {}", path.display())
-                                            },
-                                        ),
-                                    }
-                                }))
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("Replay writer panicked")));
-                            export_shared.saving_bytes.store(0, Ordering::Release);
-                            let mut status = export_shared.status.lock().unwrap();
-                            status.saving = false;
-                            status.message = match result {
-                                Ok(message) => message,
-                                Err(e) if destination == Destination::Clipboard => {
-                                    format!("Replay copy failed: {e:#}")
-                                }
-                                Err(e) => format!("Replay save failed: {e:#}"),
-                            };
-                        });
-                    match spawned {
-                        Ok(thread) => export_thread = Some(thread),
-                        Err(e) => {
-                            shared.saving_bytes.store(0, Ordering::Release);
-                            shared.status.lock().unwrap().saving = false;
-                            return Err(e.into());
-                        }
-                    }
-                } else {
-                    shared.message("Not enough decodable video and audio to save yet");
-                }
-                pending_save = None;
-            }
-        }
-        if monitor.elapsed() > Duration::from_millis(500) {
-            let available = config::available_memory();
-            if available.is_some_and(|n| n < config::SAFETY_RESERVE) {
-                anyhow::bail!("Low available RAM; replay released to protect playback");
-            }
-            let mut status = shared.status.lock().unwrap();
-            status.seconds = history.duration();
-            status.history_exhaustions = history.exhaustions;
-            status.last_exhaustion = history.last_exhaustion.into();
-            status.bytes = history.bytes + shared.saving_bytes.load(Ordering::Acquire);
-            status.overhead = shared.staging_bytes.load(Ordering::Acquire);
-            status.available = available;
-            status.surface = session.as_ref().map(|s| (s.width, s.height));
-            status.codec = config::VIDEO_ENCODER.into();
-            status.video_dropped = shared.video_dropped.load(Ordering::Relaxed);
-            status.recent_video_drops = status.video_dropped.saturating_sub(previous_drops);
-            previous_drops = status.video_dropped;
-            status.audio_dropped = shared.audio_dropped.load(Ordering::Relaxed);
-            if let Some(s) = session.as_mut() {
-                let timings = s.video.take_timings();
-                if timings.frames > 0 {
-                    status.conversion_ms = timings.conversion_ms / timings.frames as f64;
-                    status.hardware_ms = timings.hardware_ms / timings.frames as f64;
-                } else {
-                    status.conversion_ms = 0.;
-                    status.hardware_ms = 0.;
-                }
-                status.conversion_threads = s.video.conversion_threads();
-                status.frame_interval_ms = 1000.0 / config::OUTPUT_FPS as f64;
-            }
-
-            monitor = Instant::now();
-        }
+    let mut worker = WorkerLoop::new(config, channels, shared.clone());
+    while !worker.shared.stop.load(Ordering::Acquire) {
+        worker.step()?;
     }
-    // Dropping a JoinHandle detaches an active save. It owns only encoded packets,
-    // and its retained memory remains visible through Shared until it finishes.
-    drop(export_thread);
-    history.clear();
-    drop(session);
-    let mut status = shared.status.lock().unwrap();
-    status.seconds = 0.;
-    status.bytes = shared.saving_bytes.load(Ordering::Acquire);
-    status.overhead = 0;
+    worker.finish();
     Ok(())
 }
+
 fn next_audio_block(
     pending: &mut Option<AudioBlock>,
     audio: &Receiver<AudioBlock>,
@@ -855,37 +1096,62 @@ fn next_audio_block(
         Some(block)
     }
 }
+
 /// Opus needs a few frames to converge when decoding starts mid-stream.
 const AUDIO_PREROLL_US: i64 = 120_000;
 
-/// Start the Ctrl+Shift+C MP3 export. Returns `Ok(None)` when the request is
-/// rejected with a status message, and `Err` only if a thread cannot be spawned.
-#[allow(clippy::too_many_arguments)]
-fn spawn_audio_export(
-    shared: &Arc<Shared>,
-    config: &ReplayConfig,
-    surface_overhead: usize,
-    opus: ffmpeg_next::codec::Parameters,
-    packets: Vec<Arc<ring::Encoded>>,
-    start: i64,
-    end: i64,
-) -> Result<Option<std::thread::JoinHandle<()>>> {
-    let pinned: usize = packets.iter().map(|p| p.bytes).sum();
-    let seconds = (end - start).max(0) as usize / 1_000_000 + 1;
+fn execute_audio_mp3_export(
+    shared: &Shared,
+    reservation: clipboard::Reservation,
+    source: AudioExportSource,
+) -> Result<String> {
+    ensure!(
+        config::available_memory().is_some_and(
+            |available| available > reservation.limit.saturating_add(config::SAFETY_RESERVE)
+        ),
+        "Not enough available RAM for the clipboard clip"
+    );
+    let file = shared.clipboard.file(".mp3")?;
+    let duration =
+        encoder::export_audio_mp3(file.as_file().try_clone()?, reservation.limit, source)?;
+    let size = shared.clipboard.publish(file, reservation)?;
+    Ok(format!(
+        "Copied {duration:.1}s audio to clipboard ({:.1} MiB MP3)",
+        size as f64 / 1_048_576.0
+    ))
+}
+
+fn reserve_audio_clipboard(
+    shared: &Shared,
+    available_budget: usize,
+    source: &AudioExportSource,
+) -> Option<(usize, clipboard::Reservation)> {
+    let pinned: usize = source.packets.iter().map(|p| p.bytes).sum();
+    let seconds = (source.window.end - source.window.start).max(0) as usize / 1_000_000 + 1;
     // CBR MP3 plus ID3/Xing headers and slack; the writer enforces this bound.
-    let maximum = seconds * encoder::MP3_BITRATE / 8 * 11 / 10 + 256 * 1024;
-    let reservation = match shared.clipboard.reserve(
-        maximum,
-        config
-            .budget()
-            .saturating_sub(surface_overhead)
-            .saturating_sub(pinned),
-    ) {
-        Ok(reservation) => reservation,
+    let limit = seconds * encoder::MP3_BITRATE / 8 * 11 / 10 + 256 * 1024;
+    match shared.clipboard.reserve(ReserveRequest {
+        limit,
+        budget: available_budget.saturating_sub(pinned),
+    }) {
+        Ok(reservation) => Some((pinned, reservation)),
         Err(error) => {
             shared.message(format!("Audio copy failed: {error}"));
-            return Ok(None);
+            None
         }
+    }
+}
+
+/// Start the Ctrl+Shift+C MP3 export. Returns `Ok(None)` when the request is
+/// rejected with a status message, and `Err` only if a thread cannot be spawned.
+fn spawn_audio_export(
+    shared: &Arc<Shared>,
+    available_budget: usize,
+    source: AudioExportSource,
+) -> Result<Option<std::thread::JoinHandle<()>>> {
+    let Some((pinned, reservation)) = reserve_audio_clipboard(shared, available_budget, &source)
+    else {
+        return Ok(None);
     };
     shared.saving_bytes.store(pinned, Ordering::Release);
     shared.status.lock().unwrap().saving = true;
@@ -894,25 +1160,7 @@ fn spawn_audio_export(
         .name("replay-audio-save".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ensure!(
-                    config::available_memory().is_some_and(|available| available
-                        > reservation.limit.saturating_add(config::SAFETY_RESERVE)),
-                    "Not enough available RAM for the clipboard clip"
-                );
-                let file = export_shared.clipboard.file(".mp3")?;
-                let duration = encoder::export_audio_mp3(
-                    file.as_file().try_clone()?,
-                    reservation.limit,
-                    opus,
-                    packets,
-                    start,
-                    end,
-                )?;
-                let size = export_shared.clipboard.publish(file, reservation)?;
-                Ok(format!(
-                    "Copied {duration:.1}s audio to clipboard ({:.1} MiB MP3)",
-                    size as f64 / 1_048_576.0
-                ))
+                execute_audio_mp3_export(&export_shared, reservation, source)
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Audio writer panicked")));
             export_shared.saving_bytes.store(0, Ordering::Release);
@@ -932,25 +1180,25 @@ fn spawn_audio_export(
         }
     }
 }
-fn save_wait_expired(
+
+struct SaveWaitState {
     elapsed: Duration,
     requested_at: i64,
     processed_at: i64,
     cpu_pending: usize,
     gpu_pending: usize,
-) -> bool {
+}
+
+fn save_wait_expired(state: SaveWaitState) -> bool {
     // A busy queue may still contain the button-time picture. Allow catch-up,
     // while bounding waits if a driver/stream never makes further progress.
-    elapsed > Duration::from_secs(30)
-        || (elapsed > Duration::from_secs(2)
-            && (processed_at >= requested_at || (cpu_pending == 0 && gpu_pending == 0)))
+    state.elapsed > Duration::from_secs(30)
+        || (state.elapsed > Duration::from_secs(2)
+            && (state.processed_at >= state.requested_at
+                || (state.cpu_pending == 0 && state.gpu_pending == 0)))
 }
-pub(crate) fn save_file(
-    directory: &str,
-    video: ffmpeg_next::codec::Parameters,
-    audio: ffmpeg_next::codec::Parameters,
-    packets: Vec<Arc<ring::Encoded>>,
-) -> Result<std::path::PathBuf> {
+
+pub(crate) fn save_file(directory: &str, payload: ClipPayload) -> Result<std::path::PathBuf> {
     unsafe {
         libc::setpriority(
             libc::PRIO_PROCESS,
@@ -959,7 +1207,7 @@ pub(crate) fn save_file(
         );
         libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
     }
-    let dir = std::path::Path::new(directory);
+    let dir = Path::new(directory);
     std::fs::create_dir_all(dir)?;
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -971,7 +1219,7 @@ pub(crate) fn save_file(
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    let result = encoder::export(&temporary, video, audio, packets);
+    let result = encoder::export(&temporary, payload);
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temporary);
         return Err(e);
@@ -996,10 +1244,7 @@ fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
         )
 }
 
-fn os_rename_noreplace(
-    temp_path: &std::path::Path,
-    final_path: &std::path::Path,
-) -> std::io::Result<()> {
+fn os_rename_noreplace(temp_path: &Path, final_path: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let temp_c = std::ffi::CString::new(temp_path.as_os_str().as_bytes()).map_err(|_| {
         std::io::Error::new(
@@ -1029,7 +1274,7 @@ fn os_rename_noreplace(
     }
 }
 
-fn reserve_exclusive_destination(final_path: &std::path::Path) -> std::io::Result<()> {
+fn reserve_exclusive_destination(final_path: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1037,49 +1282,46 @@ fn reserve_exclusive_destination(final_path: &std::path::Path) -> std::io::Resul
         .map(|_| ())
 }
 
-fn publish_completed_recording(
-    temp_path: &std::path::Path,
-    final_path: &std::path::Path,
-) -> Result<()> {
+struct PublishOps<Rnr, Hl, Res, Ren, Rem> {
+    rename_noreplace: Rnr,
+    hard_link: Hl,
+    reserve_excl: Res,
+    rename: Ren,
+    remove: Rem,
+}
+
+fn publish_completed_recording(temp_path: &Path, final_path: &Path) -> Result<()> {
     publish_completed_recording_with(
         temp_path,
         final_path,
-        os_rename_noreplace,
-        |src, dst| std::fs::hard_link(src, dst),
-        reserve_exclusive_destination,
-        |src, dst| std::fs::rename(src, dst),
-        |p| std::fs::remove_file(p),
+        PublishOps {
+            rename_noreplace: os_rename_noreplace,
+            hard_link: |src: &Path, dst: &Path| std::fs::hard_link(src, dst),
+            reserve_excl: reserve_exclusive_destination,
+            rename: |src: &Path, dst: &Path| std::fs::rename(src, dst),
+            remove: |p: &Path| std::fs::remove_file(p),
+        },
     )
 }
 
-fn publish_completed_recording_with<Rnr, Hl, Res, Ren, Rem>(
-    temp_path: &std::path::Path,
-    final_path: &std::path::Path,
-    rename_noreplace_fn: Rnr,
-    hard_link_fn: Hl,
-    reserve_excl_fn: Res,
-    rename_fn: Ren,
-    remove_fn: Rem,
-) -> Result<()>
-where
-    Rnr: FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
-    Hl: FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
-    Res: FnOnce(&std::path::Path) -> std::io::Result<()>,
-    Ren: FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
-    Rem: Fn(&std::path::Path) -> std::io::Result<()>,
-{
-    match rename_noreplace_fn(temp_path, final_path) {
-        Ok(()) => return Ok(()),
-        Err(err) if is_rename_noreplace_unsupported(&err) => {}
-        Err(err) => {
-            let _ = remove_fn(temp_path);
-            return Err(err.into());
-        }
-    }
+enum PublishStep {
+    Done,
+    Fallback,
+}
 
-    match hard_link_fn(temp_path, final_path) {
+fn try_hard_link_publish<Hl, Rem>(
+    temp_path: &Path,
+    final_path: &Path,
+    hard_link: Hl,
+    remove: &Rem,
+) -> Result<PublishStep>
+where
+    Hl: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    Rem: Fn(&Path) -> std::io::Result<()>,
+{
+    match hard_link(temp_path, final_path) {
         Ok(()) => {
-            if let Err(err) = remove_fn(temp_path) {
+            if let Err(err) = remove(temp_path) {
                 tracing::warn!(
                     "Replay saved to {:?}, but failed to remove temporary file {:?}: {}",
                     final_path,
@@ -1087,26 +1329,51 @@ where
                     err
                 );
             }
-            return Ok(());
+            Ok(PublishStep::Done)
         }
-        Err(err) if is_hard_link_unsupported(&err) => {}
+        Err(err) if is_hard_link_unsupported(&err) => Ok(PublishStep::Fallback),
         Err(err) => {
-            let _ = remove_fn(temp_path);
+            let _ = remove(temp_path);
+            Err(err.into())
+        }
+    }
+}
+
+fn publish_completed_recording_with<Rnr, Hl, Res, Ren, Rem>(
+    temp_path: &Path,
+    final_path: &Path,
+    ops: PublishOps<Rnr, Hl, Res, Ren, Rem>,
+) -> Result<()>
+where
+    Rnr: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    Hl: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    Res: FnOnce(&Path) -> std::io::Result<()>,
+    Ren: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    Rem: Fn(&Path) -> std::io::Result<()>,
+{
+    match (ops.rename_noreplace)(temp_path, final_path) {
+        Ok(()) => return Ok(()),
+        Err(err) if is_rename_noreplace_unsupported(&err) => {}
+        Err(err) => {
+            let _ = (ops.remove)(temp_path);
             return Err(err.into());
         }
     }
-
-    if let Err(err) = reserve_excl_fn(final_path) {
-        let _ = remove_fn(temp_path);
+    if matches!(
+        try_hard_link_publish(temp_path, final_path, ops.hard_link, &ops.remove)?,
+        PublishStep::Done
+    ) {
+        return Ok(());
+    }
+    if let Err(err) = (ops.reserve_excl)(final_path) {
+        let _ = (ops.remove)(temp_path);
         return Err(err.into());
     }
-
-    if let Err(err) = rename_fn(temp_path, final_path) {
-        let _ = remove_fn(final_path);
-        let _ = remove_fn(temp_path);
+    if let Err(err) = (ops.rename)(temp_path, final_path) {
+        let _ = (ops.remove)(final_path);
+        let _ = (ops.remove)(temp_path);
         return Err(err.into());
     }
-
     Ok(())
 }
 #[cfg(test)]
@@ -1192,7 +1459,7 @@ mod tests {
         let mut next_pts = 0;
         for read in 0..2000 {
             let mut samples = [0.; 96];
-            for (i, pair) in samples.chunks_exact_mut(2).enumerate() {
+            for (i, pair) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let time = (read * 48 + i) as f64 / 48000.;
                 pair[0] = (time * 440. * std::f64::consts::TAU).sin() as f32 * 0.4;
                 pair[1] = (time * 997. * std::f64::consts::TAU).sin() as f32 * 0.3;
@@ -1206,7 +1473,14 @@ mod tests {
             } else {
                 8000
             };
-            tap.submit(&samples, 48000, 2, epoch + read as i64 * 1000 + jitter);
+            tap.submit(
+                &samples,
+                AudioFormat {
+                    rate: 48000,
+                    channels: 2,
+                },
+                epoch + read as i64 * 1000 + jitter,
+            );
             if read % 100 != 99 {
                 continue;
             }
@@ -1267,7 +1541,7 @@ mod tests {
         for waveform in [&recorded, &decoded] {
             // Skip AAC startup priming. Check every 5ms for holes and each
             // sample boundary for splices, in both independently generated channels.
-            for window in waveform[config::AUDIO_FRAME_SIZE..].chunks_exact(240) {
+            for window in waveform[config::AUDIO_FRAME_SIZE..].as_chunks::<240>().0 {
                 for (channel, minimum) in [(0, 0.20), (1, 0.15)] {
                     let rms =
                         (window.iter().map(|v| v[channel].powi(2)).sum::<f32>() / 240.).sqrt();
@@ -1289,7 +1563,7 @@ mod tests {
     }
     #[test]
     fn first_thirty_seconds_keep_every_frame_despite_timestamp_jitter() {
-        let rate = config::Rate::new(60, 1);
+        let rate = config::Rate::from_fps(60);
         let epoch = 10_000_000;
         let mut schedule = VideoSchedule::new(epoch);
         let timestamps: Vec<_> = (0..1800)
@@ -1317,7 +1591,7 @@ mod tests {
     #[test]
     fn nominal_rate_mismatch_does_not_periodically_drop_or_retime_frames() {
         let epoch = 10_000_000;
-        let actual_rate = config::Rate::new(60, 1);
+        let actual_rate = config::Rate::from_fps(60);
         let mut schedule = VideoSchedule::new(epoch);
         for tick in 0..1800 {
             let at = epoch + actual_rate.us(tick);
@@ -1327,7 +1601,7 @@ mod tests {
 
     #[test]
     fn dropped_frames_and_long_pauses_do_not_restart_video_time_or_create_catchup_work() {
-        let rate = config::Rate::new(60, 1);
+        let rate = config::Rate::from_fps(60);
         let epoch = 10_000_000;
         let mut schedule = VideoSchedule::new(epoch);
         let ticks = [0, 1, 3, 7, 31, 160, 161]; // isolated, burst, >250ms, >1s
@@ -1380,11 +1654,41 @@ mod tests {
     #[test]
     fn save_waits_for_queued_button_time_frames_but_cannot_wait_forever() {
         let elapsed = Duration::from_secs(3);
-        assert!(!save_wait_expired(elapsed, 1000, 900, 8, 0));
-        assert!(!save_wait_expired(elapsed, 1000, 900, 0, 8));
-        assert!(save_wait_expired(elapsed, 1000, 1001, 8, 8));
-        assert!(save_wait_expired(elapsed, 1000, 900, 0, 0));
-        assert!(save_wait_expired(Duration::from_secs(31), 1000, 900, 8, 8));
+        assert!(!save_wait_expired(SaveWaitState {
+            elapsed,
+            requested_at: 1000,
+            processed_at: 900,
+            cpu_pending: 8,
+            gpu_pending: 0,
+        }));
+        assert!(!save_wait_expired(SaveWaitState {
+            elapsed,
+            requested_at: 1000,
+            processed_at: 900,
+            cpu_pending: 0,
+            gpu_pending: 8,
+        }));
+        assert!(save_wait_expired(SaveWaitState {
+            elapsed,
+            requested_at: 1000,
+            processed_at: 1001,
+            cpu_pending: 8,
+            gpu_pending: 8,
+        }));
+        assert!(save_wait_expired(SaveWaitState {
+            elapsed,
+            requested_at: 1000,
+            processed_at: 900,
+            cpu_pending: 0,
+            gpu_pending: 0,
+        }));
+        assert!(save_wait_expired(SaveWaitState {
+            elapsed: Duration::from_secs(31),
+            requested_at: 1000,
+            processed_at: 900,
+            cpu_pending: 8,
+            gpu_pending: 8,
+        }));
     }
     #[test]
     fn audio_recovery_keeps_the_original_epoch_without_allocating_a_long_silence() {
@@ -1533,11 +1837,15 @@ mod tests {
         publish_completed_recording_with(
             &temp,
             &dst,
-            |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
-            |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
-            reserve_exclusive_destination,
-            |src, dst| std::fs::rename(src, dst),
-            |p| std::fs::remove_file(p),
+            PublishOps {
+                rename_noreplace: |_: &Path, _: &Path| {
+                    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                },
+                hard_link: |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                reserve_excl: reserve_exclusive_destination,
+                rename: |src: &Path, dst: &Path| std::fs::rename(src, dst),
+                remove: |p: &Path| std::fs::remove_file(p),
+            },
         )
         .unwrap();
 
@@ -1550,11 +1858,17 @@ mod tests {
         let res = publish_completed_recording_with(
             &temp_conflict,
             &dst,
-            |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
-            |_, _| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
-            reserve_exclusive_destination,
-            |src, dst| std::fs::rename(src, dst),
-            |p| std::fs::remove_file(p),
+            PublishOps {
+                rename_noreplace: |_: &Path, _: &Path| {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+                },
+                hard_link: |_: &Path, _: &Path| {
+                    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                },
+                reserve_excl: reserve_exclusive_destination,
+                rename: |src: &Path, dst: &Path| std::fs::rename(src, dst),
+                remove: |p: &Path| std::fs::remove_file(p),
+            },
         );
         assert!(res.is_err());
         assert!(!temp_conflict.exists());
@@ -1573,11 +1887,15 @@ mod tests {
         publish_completed_recording_with(
             &temp,
             &dst,
-            |_, _| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
-            |src, dst| std::fs::hard_link(src, dst),
-            reserve_exclusive_destination,
-            |src, dst| std::fs::rename(src, dst),
-            |_| Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+            PublishOps {
+                rename_noreplace: |_: &Path, _: &Path| {
+                    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                },
+                hard_link: |src: &Path, dst: &Path| std::fs::hard_link(src, dst),
+                reserve_excl: reserve_exclusive_destination,
+                rename: |src: &Path, dst: &Path| std::fs::rename(src, dst),
+                remove: |_: &Path| Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+            },
         )
         .expect("publication must succeed once hard_link has created the final file");
 

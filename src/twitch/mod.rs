@@ -12,16 +12,14 @@ pub mod live;
 pub mod preroll;
 pub mod stream_info;
 
-#[allow(unused_imports)]
-pub use alerts::{ActiveAlert, AlertEvent, AlertKind, AlertTestKind, AlertsState};
+pub use alerts::AlertTestKind;
 pub use broadcast::{BroadcastHandle, BroadcastMetrics, BroadcastStatus};
 pub use live::StreamStatus;
 pub use preroll::PrerollPlayer;
-#[allow(unused_imports)]
-pub use stream_info::{StreamCategory, StreamInfo, StreamInfoState};
 
 use crate::config::TwitchConfig;
-use auth::{DeviceFlowEvent, StoredToken};
+use alerts::{AlertEvent, AlertKind, AlertsState};
+use auth::{AccountIdentity, DeviceFlowEvent, StoredToken};
 use crossbeam_channel::Receiver;
 use eframe::egui;
 use emotes::{EmoteCache, Fragment};
@@ -31,6 +29,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use stream_info::StreamInfoState;
 
 /// Shared connection-pooled HTTP client for all Twitch Helix, OAuth2, GQL, and CDN requests.
 /// Reuses TLS configuration and keep-alive sockets across background workers instead of
@@ -165,13 +164,19 @@ pub struct TwitchState {
     pub preroll_file_dialog_receiver: Option<Receiver<std::path::PathBuf>>,
     pub outro: Option<PrerollPlayer>,
     pub outro_file_dialog_receiver: Option<Receiver<std::path::PathBuf>>,
-    stream_key_receiver: Option<Receiver<StreamKeyResult>>,
-    fetched_stream_key: Option<(String, String)>,
 
     pub auth_generation: u64,
     pub auth_token_store: Arc<auth::SharedToken>,
-    auth_rx_generation: Option<u64>,
+    pub ready_mined_clips: Vec<(i64, String)>,
 
+    internal: TwitchInternal,
+}
+
+#[derive(Default)]
+struct TwitchInternal {
+    stream_key_receiver: Option<Receiver<StreamKeyResult>>,
+    fetched_stream_key: Option<(String, String)>,
+    auth_rx_generation: Option<u64>,
     self_display_name: Option<String>,
     self_color: Option<egui::Color32>,
     worker: Option<irc::WorkerHandle>,
@@ -182,33 +187,34 @@ pub struct TwitchState {
     token_loaded: bool,
     last_token_check: Option<Instant>,
     notifications: Vec<(bool, String)>,
-    pub ready_mined_clips: Vec<(i64, String)>,
     was_stream_live: bool,
     warmup_clip_deadline: Option<Instant>,
 }
 
 struct StreamKeyResult {
     generation: u64,
-    user_id: String,
-    login: String,
+    identity: AccountIdentity,
     result: Result<String, String>,
 }
 
-fn account_identity_key(user_id: &str, login: &str) -> String {
-    if !user_id.is_empty() {
-        format!("id:{user_id}")
+fn account_identity_key(identity: &AccountIdentity) -> String {
+    if !identity.user_id.is_empty() {
+        format!("id:{}", identity.user_id)
     } else {
-        format!("login:{}", login.to_ascii_lowercase())
+        format!("login:{}", identity.login.to_ascii_lowercase())
+    }
+}
+
+fn default_auth_token_store() -> Arc<auth::SharedToken> {
+    if cfg!(test) {
+        Arc::new(auth::SharedToken::new())
+    } else {
+        auth::shared_token().clone()
     }
 }
 
 impl Default for TwitchState {
     fn default() -> Self {
-        let auth_token_store = if cfg!(test) {
-            Arc::new(auth::SharedToken::new())
-        } else {
-            auth::shared_token().clone()
-        };
         Self {
             config: TwitchConfig::default(),
             channel_input: String::new(),
@@ -218,7 +224,6 @@ impl Default for TwitchState {
             status: ConnectionStatus::Disabled,
             messages: VecDeque::new(),
             input: String::new(),
-            // Start hidden each session; the user opens it with `T`.
             overlay_hidden: true,
             focus_input_requested: false,
             overlay_rect: None,
@@ -241,24 +246,10 @@ impl Default for TwitchState {
             preroll_file_dialog_receiver: None,
             outro: None,
             outro_file_dialog_receiver: None,
-            stream_key_receiver: None,
-            fetched_stream_key: None,
             auth_generation: 0,
-            auth_token_store,
-            auth_rx_generation: None,
-            self_display_name: None,
-            self_color: None,
-            worker: None,
-            eventsub: None,
-            live_poller: None,
-            auth_rx: None,
-            auth_cancel: None,
-            token_loaded: false,
-            last_token_check: None,
-            notifications: Vec::new(),
+            auth_token_store: default_auth_token_store(),
             ready_mined_clips: Vec::new(),
-            was_stream_live: false,
-            warmup_clip_deadline: None,
+            internal: TwitchInternal::default(),
         }
     }
 }
@@ -346,7 +337,7 @@ impl TwitchState {
     }
 
     pub fn is_broadcasting(&self) -> bool {
-        self.broadcast.as_ref().map_or(false, |b| b.is_live())
+        self.broadcast.as_ref().is_some_and(|b| b.is_live())
             || self.preroll.is_some()
             || self.outro.is_some()
     }
@@ -428,11 +419,13 @@ impl TwitchState {
             return Err("Cannot determine live stream broadcaster ID".into());
         };
         self.clips.trigger_clip(
-            broadcaster_id,
-            title,
-            token.clone(),
+            clips::ClipRequest {
+                broadcaster_id,
+                title,
+                token: token.clone(),
+                mined_created_at,
+            },
             ctx.clone(),
-            mined_created_at,
         );
         Ok(())
     }
@@ -508,6 +501,61 @@ impl TwitchState {
         }
     }
 
+    fn resolve_preroll_path(&mut self) -> Result<Option<std::path::PathBuf>, String> {
+        if !self.config.preroll_enabled {
+            return Ok(None);
+        }
+        let trimmed = self.config.preroll_video_path.trim();
+        if trimmed.is_empty() {
+            let err = "Pre-roll video is enabled, but no video file has been selected.".to_string();
+            self.notify_error(&err);
+            return Err(err);
+        }
+        let path = std::path::PathBuf::from(trimmed);
+        if !path.exists() {
+            let err = format!("Pre-roll video file not found: {:?}", path);
+            self.notify_error(&err);
+            return Err(err);
+        }
+        Ok(Some(path))
+    }
+
+    fn start_preroll_if_configured(
+        &mut self,
+        preroll_path: Option<std::path::PathBuf>,
+        audio_tap: Arc<crate::replay::AudioTap>,
+        ctx: &egui::Context,
+    ) {
+        let Some(path) = preroll_path else {
+            self.notify_info("Connecting to Twitch live stream…");
+            return;
+        };
+        let ctx_clone = ctx.clone();
+        let repaint = Arc::new(move || ctx_clone.request_repaint());
+        match PrerollPlayer::start(path, audio_tap, repaint) {
+            Ok(player) => {
+                self.preroll = Some(player);
+                self.notify_info("Starting pre-roll video broadcast…");
+            }
+            Err(e) => {
+                let msg = format!("Failed to start pre-roll video: {e:#}");
+                self.notify_error(&msg);
+            }
+        }
+    }
+
+    fn build_broadcast_config(&self, render_device: &str) -> broadcast::BroadcastConfig {
+        broadcast::BroadcastConfig {
+            video_bitrate_kbps: self.config.video_bitrate_kbps,
+            audio_bitrate_kbps: self.config.audio_bitrate_kbps,
+            video_encoder: self.config.video_encoder,
+            encoder_preset: self.config.encoder_preset.clone(),
+            ingest_server: self.config.ingest_server.clone(),
+            stream_key: self.config.stream_key.trim().to_string(),
+            render_device: render_device.to_string(),
+        }
+    }
+
     pub fn start_broadcast(
         &mut self,
         audio_tap: Arc<crate::replay::AudioTap>,
@@ -517,66 +565,22 @@ impl TwitchState {
         if self.broadcast.is_some() {
             return Err("Broadcast is already active".into());
         }
-        let stream_key = self.config.stream_key.trim();
-        if stream_key.is_empty() {
+        if self.config.stream_key.trim().is_empty() {
             let err =
                 "No stream key set. Please enter or fetch your Twitch stream key.".to_string();
             self.notify_error(&err);
             return Err(err);
         }
-
-        let preroll_path = if self.config.preroll_enabled {
-            let trimmed = self.config.preroll_video_path.trim();
-            if trimmed.is_empty() {
-                let err =
-                    "Pre-roll video is enabled, but no video file has been selected.".to_string();
-                self.notify_error(&err);
-                return Err(err);
-            }
-            let path = std::path::PathBuf::from(trimmed);
-            if !path.exists() {
-                let err = format!("Pre-roll video file not found: {:?}", path);
-                self.notify_error(&err);
-                return Err(err);
-            }
-            Some(path)
-        } else {
-            None
-        };
-
+        let preroll_path = self.resolve_preroll_path()?;
         if let Some(mut player) = self.outro.take() {
             player.stop();
         }
         self.audio_tap = Some(audio_tap.clone());
-
-        let config = broadcast::BroadcastConfig {
-            video_bitrate_kbps: self.config.video_bitrate_kbps,
-            audio_bitrate_kbps: self.config.audio_bitrate_kbps,
-            video_encoder: self.config.video_encoder,
-            encoder_preset: self.config.encoder_preset.clone(),
-            ingest_server: self.config.ingest_server.clone(),
-            stream_key: stream_key.to_string(),
-            render_device: render_device.to_string(),
-        };
+        let config = self.build_broadcast_config(render_device);
         match broadcast::start_broadcast(config, audio_tap.clone()) {
             Ok(handle) => {
                 self.broadcast = Some(handle);
-                if let Some(path) = preroll_path {
-                    let ctx_clone = ctx.clone();
-                    let repaint = Arc::new(move || ctx_clone.request_repaint());
-                    match PrerollPlayer::start(path, audio_tap, repaint) {
-                        Ok(player) => {
-                            self.preroll = Some(player);
-                            self.notify_info("Starting pre-roll video broadcast…");
-                        }
-                        Err(e) => {
-                            let msg = format!("Failed to start pre-roll video: {e:#}");
-                            self.notify_error(&msg);
-                        }
-                    }
-                } else {
-                    self.notify_info("Connecting to Twitch live stream…");
-                }
+                self.start_preroll_if_configured(preroll_path, audio_tap, ctx);
                 Ok(())
             }
             Err(e) => {
@@ -604,54 +608,47 @@ impl TwitchState {
         }
     }
 
+    fn configured_outro_path(&self) -> Option<std::path::PathBuf> {
+        if !self.config.outro_enabled {
+            return None;
+        }
+        let trimmed = self.config.outro_video_path.trim();
+        (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
+    }
+
     /// Ends the broadcast normally: if an outro video is enabled and selected, transitions
     /// to playing the outro video until it finishes, then stops the Twitch connection.
     /// Does nothing if the pre-roll (intro) or outro is currently playing.
     pub fn stop_broadcast_with_outro(&mut self, ctx: &egui::Context) {
-        if !self.can_end_with_outro() {
+        if !self.can_end_with_outro() || self.broadcast.is_none() {
             return;
         }
-        if self.broadcast.is_none() {
-            return;
-        }
-
-        let outro_path = if self.config.outro_enabled {
-            let trimmed = self.config.outro_video_path.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(std::path::PathBuf::from(trimmed))
-            }
-        } else {
-            None
-        };
-
-        if let Some(path) = outro_path {
-            if !path.exists() {
-                let err = format!("Outro video file not found: {:?}", path);
-                self.notify_error(&err);
-                self.stop_broadcast();
-                return;
-            }
-            let audio_tap = self
-                .audio_tap
-                .clone()
-                .unwrap_or_else(|| Arc::new(crate::replay::AudioTap::default()));
-            let ctx_clone = ctx.clone();
-            let repaint = Arc::new(move || ctx_clone.request_repaint());
-            match PrerollPlayer::start_outro(path, audio_tap, repaint) {
-                Ok(player) => {
-                    self.outro = Some(player);
-                    self.notify_info("Playing outro video before stopping stream…");
-                }
-                Err(e) => {
-                    let msg = format!("Failed to start outro video: {e:#}");
-                    self.notify_error(&msg);
-                    self.stop_broadcast();
-                }
-            }
-        } else {
+        let Some(path) = self.configured_outro_path() else {
             self.stop_broadcast();
+            return;
+        };
+        if !path.exists() {
+            let err = format!("Outro video file not found: {:?}", path);
+            self.notify_error(&err);
+            self.stop_broadcast();
+            return;
+        }
+        let audio_tap = self
+            .audio_tap
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::replay::AudioTap::default()));
+        let ctx_clone = ctx.clone();
+        let repaint = Arc::new(move || ctx_clone.request_repaint());
+        match PrerollPlayer::start_outro(path, audio_tap, repaint) {
+            Ok(player) => {
+                self.outro = Some(player);
+                self.notify_info("Playing outro video before stopping stream…");
+            }
+            Err(e) => {
+                let msg = format!("Failed to start outro video: {e:#}");
+                self.notify_error(&msg);
+                self.stop_broadcast();
+            }
         }
     }
 
@@ -710,24 +707,25 @@ impl TwitchState {
             self.notify_error("Log in to Twitch first to fetch your stream key");
             return;
         };
-        if self.stream_key_receiver.is_some() {
+        if self.internal.stream_key_receiver.is_some() {
             return;
         }
         let store = self.auth_token_store.clone();
         self.auth_generation = store.sync_if_uninitialized(&token);
         let generation = self.auth_generation;
-        let user_id = token.user_id.clone();
-        let login = token.login.clone();
+        let identity = AccountIdentity {
+            user_id: token.user_id.clone(),
+            login: token.login.clone(),
+        };
         let (tx, rx) = crossbeam_channel::bounded(1);
-        self.stream_key_receiver = Some(rx);
+        self.internal.stream_key_receiver = Some(rx);
         let _ = std::thread::Builder::new()
             .name("twitch-stream-key-fetch".to_string())
             .spawn(move || {
                 let res = store.fetch_stream_key(&token).map_err(|e| e.to_string());
                 let _ = tx.send(StreamKeyResult {
                     generation,
-                    user_id,
-                    login,
+                    identity,
                     result: res,
                 });
             });
@@ -743,7 +741,7 @@ impl TwitchState {
     }
 
     pub fn can_send(&self) -> bool {
-        self.worker.is_some()
+        self.internal.worker.is_some()
             && self.token.is_some()
             && self.status
                 == ConnectionStatus::Connected {
@@ -752,7 +750,7 @@ impl TwitchState {
     }
 
     pub fn overlay_contains(&self, pos: egui::Pos2) -> bool {
-        self.overlay_rect.map_or(false, |r| r.contains(pos))
+        self.overlay_rect.is_some_and(|r| r.contains(pos))
     }
 
     pub fn enqueue_alert(&mut self, event: AlertEvent) {
@@ -773,34 +771,41 @@ impl TwitchState {
     }
 
     pub fn take_notifications(&mut self) -> Vec<(bool, String)> {
-        std::mem::take(&mut self.notifications)
+        std::mem::take(&mut self.internal.notifications)
     }
 
     fn notify_error(&mut self, msg: impl Into<String>) {
-        self.notifications.push((true, msg.into()));
+        self.internal.notifications.push((true, msg.into()));
     }
 
     fn notify_info(&mut self, msg: impl Into<String>) {
-        self.notifications.push((false, msg.into()));
+        self.internal.notifications.push((false, msg.into()));
+    }
+
+    fn maybe_fetch_stream_info(&mut self, ctx: &egui::Context) {
+        if cfg!(test) {
+            return;
+        }
+        if let Some(token) = self.token.as_ref() {
+            self.stream_info.fetch_channel(token, ctx);
+        }
     }
 
     fn apply_refreshed_token(&mut self, token: StoredToken, ctx: &egui::Context) {
         let Some(current) = &self.token else {
             return;
         };
-        if !auth::same_account(current, &token) {
-            return;
-        }
-        if !self
-            .auth_token_store
-            .is_token_current(&token, self.auth_generation)
+        if !auth::same_account(current, &token)
+            || !self
+                .auth_token_store
+                .is_token_current(&token, self.auth_generation)
         {
             return;
         }
-        if let Some(es) = &mut self.eventsub {
+        if let Some(es) = &mut self.internal.eventsub {
             es.access_token = token.access_token.clone();
         }
-        if let Some(poller) = &mut self.live_poller {
+        if let Some(poller) = &mut self.internal.live_poller {
             poller.access_token = token.access_token.clone();
         }
         let need_stream_info_retry = !self.stream_info_loaded
@@ -810,14 +815,10 @@ impl TwitchState {
                 .as_ref()
                 .is_some_and(|(is_err, _)| *is_err);
         self.token = Some(token);
-        self.last_token_check = Some(Instant::now());
+        self.internal.last_token_check = Some(Instant::now());
         if need_stream_info_retry && !self.stream_info.is_loading {
             self.stream_info_loaded = true;
-            if !cfg!(test) {
-                if let Some(token) = self.token.as_ref() {
-                    self.stream_info.fetch_channel(token, ctx);
-                }
-            }
+            self.maybe_fetch_stream_info(ctx);
         }
     }
 
@@ -836,23 +837,21 @@ impl TwitchState {
             return;
         }
         self.token = None;
-        self.eventsub = None;
-        self.live_poller = None;
-        self.last_token_check = None;
+        self.internal.eventsub = None;
+        self.internal.live_poller = None;
+        self.internal.last_token_check = None;
         self.auth_generation = self.auth_token_store.delete_token();
         self.notify_error(format!("Twitch login expired ({reason}). Log in again."));
     }
 
-    /// Per-frame update. Returns true if a repaint is useful.
-    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+    fn poll_token_state(&mut self, now: Instant, ctx: &egui::Context) -> bool {
         let mut changed = false;
-        let now = Instant::now();
-        if !self.token_loaded {
-            self.token_loaded = true;
+        if !self.internal.token_loaded {
+            self.internal.token_loaded = true;
             self.token = self.auth_token_store.load_token();
             self.auth_generation = self.auth_token_store.auth_generation();
             if self.token.is_some() {
-                self.last_token_check = Some(now);
+                self.internal.last_token_check = Some(now);
             }
         }
         if let Some(ref token) = self.token {
@@ -866,116 +865,121 @@ impl TwitchState {
             self.handle_token_invalid(&reason, ctx);
             changed = true;
         }
-        if let Some(token) = &self.token {
-            match self.last_token_check {
-                None => {
-                    self.last_token_check = Some(now);
-                }
-                Some(last) if now.saturating_duration_since(last) >= Duration::from_secs(3600) => {
-                    self.last_token_check = Some(now);
-                    if !cfg!(test) {
-                        auth::revalidate_in_background(token.clone(), ctx.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        changed |= self.poll_auth_flow(ctx);
-        self.sync_connection(ctx);
-        if self.token.is_some() && !self.stream_info_loaded {
-            self.stream_info_loaded = true;
-            if !cfg!(test) {
-                if let Some(token) = &self.token {
-                    self.stream_info.fetch_channel(token, ctx);
-                }
-            }
-        }
-        changed |= self.stream_info.poll(ctx);
+        self.maybe_revalidate_hourly(now, ctx);
+        changed
+    }
 
+    fn maybe_revalidate_hourly(&mut self, now: Instant, ctx: &egui::Context) {
+        let Some(token) = &self.token else {
+            return;
+        };
+        match self.internal.last_token_check {
+            None => self.internal.last_token_check = Some(now),
+            Some(last) if now.saturating_duration_since(last) >= Duration::from_secs(3600) => {
+                self.internal.last_token_check = Some(now);
+                if !cfg!(test) {
+                    auth::revalidate_in_background(token.clone(), ctx.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn poll_broadcast_and_dialogs(&mut self) -> bool {
+        let mut changed = false;
         if let Some(handle) = &self.broadcast {
             let status = handle.status();
             if let BroadcastStatus::Error(ref err) = status {
                 self.notify_error(format!("Broadcast error: {err}"));
                 self.broadcast = None;
                 self.broadcast_last_status = None;
-                if let Some(mut player) = self.preroll.take() {
-                    player.stop();
-                }
-                if let Some(mut player) = self.outro.take() {
-                    player.stop();
-                }
+                self.stop_active_rolls();
                 changed = true;
             } else if self.broadcast_last_status.as_ref() != Some(&status) {
                 self.broadcast_last_status = Some(status);
                 changed = true;
             }
         }
+        if let Some(path) = self
+            .preroll_file_dialog_receiver
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.config.preroll_video_path = path.to_string_lossy().to_string();
+            self.config_dirty = true;
+            changed = true;
+        }
+        if let Some(path) = self
+            .outro_file_dialog_receiver
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.config.outro_video_path = path.to_string_lossy().to_string();
+            self.config_dirty = true;
+            changed = true;
+        }
+        changed
+    }
 
-        if let Some(rx) = &self.preroll_file_dialog_receiver {
-            if let Ok(path) = rx.try_recv() {
-                self.config.preroll_video_path = path.to_string_lossy().to_string();
+    fn stop_active_rolls(&mut self) {
+        if let Some(mut player) = self.preroll.take() {
+            player.stop();
+        }
+        if let Some(mut player) = self.outro.take() {
+            player.stop();
+        }
+    }
+
+    fn poll_stream_key_result(&mut self) -> bool {
+        let Some(rx) = &self.internal.stream_key_receiver else {
+            return false;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => {
+                self.internal.stream_key_receiver = None;
+                msg
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.internal.stream_key_receiver = None;
+                return false;
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+        };
+        let matches_session = msg.generation == self.auth_generation
+            && self
+                .token
+                .as_ref()
+                .is_some_and(|cur| auth::same_account_id(cur, &msg.identity));
+        if !matches_session {
+            return false;
+        }
+        match msg.result {
+            Ok(key) => {
+                let owner = account_identity_key(&msg.identity);
+                self.internal.fetched_stream_key = Some((owner, key.clone()));
+                self.config.stream_key = key.clone();
+                self.stream_key_input = key;
                 self.config_dirty = true;
-                changed = true;
+                self.notify_info("Twitch stream key fetched from account!");
             }
+            Err(e) => self.notify_error(format!("Could not fetch stream key: {e}")),
         }
+        true
+    }
 
-        if let Some(rx) = &self.outro_file_dialog_receiver {
-            if let Ok(path) = rx.try_recv() {
-                self.config.outro_video_path = path.to_string_lossy().to_string();
-                self.config_dirty = true;
-                changed = true;
-            }
-        }
-
-        if let Some(rx) = &self.stream_key_receiver {
-            match rx.try_recv() {
-                Ok(msg) => {
-                    self.stream_key_receiver = None;
-                    let matches_session = msg.generation == self.auth_generation
-                        && self.token.as_ref().is_some_and(|cur| {
-                            auth::same_account_id(cur, &msg.user_id, &msg.login)
-                        });
-                    if matches_session {
-                        match msg.result {
-                            Ok(key) => {
-                                let owner = account_identity_key(&msg.user_id, &msg.login);
-                                self.fetched_stream_key = Some((owner, key.clone()));
-                                self.config.stream_key = key.clone();
-                                self.stream_key_input = key;
-                                self.config_dirty = true;
-                                self.notify_info("Twitch stream key fetched from account!");
-                                changed = true;
-                            }
-                            Err(e) => {
-                                self.notify_error(format!("Could not fetch stream key: {e}"));
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    self.stream_key_receiver = None;
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => {}
-            }
-        }
-
+    fn poll_roll_players(&mut self) -> bool {
+        let mut changed = false;
         if let Some(player) = &mut self.preroll {
-            if player.try_recv_latest_frame().is_some() {
-                changed = true;
-            }
+            changed |= player.try_recv_latest_frame().is_some();
             if player.is_completed() {
                 self.preroll = None;
                 self.notify_info("Pre-roll finished: stream is now live!");
                 changed = true;
             }
         }
-
         let mut outro_finished = false;
         if let Some(player) = &mut self.outro {
-            if player.try_recv_latest_frame().is_some() {
-                changed = true;
-            }
+            changed |= player.try_recv_latest_frame().is_some();
             if player.is_completed() {
                 outro_finished = true;
                 changed = true;
@@ -984,94 +988,100 @@ impl TwitchState {
         if outro_finished {
             self.stop_broadcast();
         }
-
         if self.broadcast.is_none() && (self.preroll.is_some() || self.outro.is_some()) {
-            if let Some(mut player) = self.preroll.take() {
-                player.stop();
-            }
-            if let Some(mut player) = self.outro.take() {
-                player.stop();
-            }
+            self.stop_active_rolls();
             changed = true;
         }
+        changed
+    }
 
+    fn poll_irc_events(&mut self, now: Instant, ctx: &egui::Context) -> bool {
         let events: Vec<IrcEvent> = self
+            .internal
             .worker
             .as_ref()
             .map(|w| w.events.try_iter().collect())
             .unwrap_or_default();
+        let changed = !events.is_empty();
         for event in events {
-            changed = true;
             match event {
                 IrcEvent::Status(status) => self.status = status,
                 IrcEvent::Message(msg) => self.handle_irc(&msg, now),
-                IrcEvent::TokenRefreshed(token) => {
-                    self.apply_refreshed_token(token, ctx);
-                }
-                IrcEvent::TokenInvalid(reason) => {
-                    self.handle_token_invalid(&reason, ctx);
-                }
+                IrcEvent::TokenRefreshed(token) => self.apply_refreshed_token(token, ctx),
+                IrcEvent::TokenInvalid(reason) => self.handle_token_invalid(&reason, ctx),
             }
         }
-        changed |= self.emotes.poll(ctx);
-        self.sync_live_poller(ctx);
-        if let Some(poller) = &self.live_poller {
-            if let Some(status) = poller.results.try_iter().last() {
-                self.stream_status = status;
-                changed = true;
-            }
-        }
+        changed
+    }
 
+    fn poll_live_and_warmup(&mut self, now: Instant, ctx: &egui::Context) -> bool {
+        let mut changed = false;
+        self.sync_live_poller(ctx);
+        if let Some(status) = self
+            .internal
+            .live_poller
+            .as_ref()
+            .and_then(|p| p.results.try_iter().last())
+        {
+            self.stream_status = status;
+            changed = true;
+        }
         let is_live_now = self.is_own_live_stream();
-        if is_live_now && !self.was_stream_live {
-            self.was_stream_live = true;
-            let deadline = now + Duration::from_secs(10);
+        if is_live_now && !self.internal.was_stream_live {
+            self.internal.was_stream_live = true;
             tracing::info!(
                 "Twitch stream detected as live. Scheduling warm-up clip in 10s (preempting first-clip bug #935)..."
             );
-            self.warmup_clip_deadline = Some(deadline);
+            self.internal.warmup_clip_deadline = Some(now + Duration::from_secs(10));
             ctx.request_repaint_after(Duration::from_secs(10));
-        } else if !is_live_now && self.was_stream_live {
-            self.was_stream_live = false;
-            self.warmup_clip_deadline = None;
+        } else if !is_live_now && self.internal.was_stream_live {
+            self.internal.was_stream_live = false;
+            self.internal.warmup_clip_deadline = None;
         }
+        self.poll_warmup_deadline(now, ctx);
+        changed
+    }
 
-        if let Some(deadline) = self.warmup_clip_deadline {
-            if now >= deadline {
-                self.warmup_clip_deadline = None;
-                if let Some(token) = &self.token {
-                    if !token.user_id.is_empty() && self.is_own_live_stream() {
-                        clips::trigger_warmup_clip(token.user_id.clone(), token.clone());
-                    }
-                }
-            } else {
-                ctx.request_repaint_after(deadline.saturating_duration_since(now));
-            }
+    fn poll_warmup_deadline(&mut self, now: Instant, ctx: &egui::Context) {
+        let Some(deadline) = self.internal.warmup_clip_deadline else {
+            return;
+        };
+        if now < deadline {
+            ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            return;
         }
+        self.internal.warmup_clip_deadline = None;
+        if let Some(token) = self
+            .token
+            .as_ref()
+            .filter(|t| !t.user_id.is_empty() && self.is_own_live_stream())
+        {
+            clips::trigger_warmup_clip(token.user_id.clone(), token.clone());
+        }
+    }
+
+    fn poll_eventsub_and_alerts(&mut self, now: Instant, ctx: &egui::Context) -> bool {
         self.sync_eventsub(ctx);
         let es_events: Vec<eventsub::EventSubMsg> = self
+            .internal
             .eventsub
             .as_ref()
             .map(|es| es.events.try_iter().collect())
             .unwrap_or_default();
-        if !es_events.is_empty() {
-            for msg in es_events {
-                match msg {
-                    eventsub::EventSubMsg::Alert(ev) => self.enqueue_alert(ev),
-                    eventsub::EventSubMsg::TokenRefreshed(token) => {
-                        self.apply_refreshed_token(token, ctx);
-                    }
-                    eventsub::EventSubMsg::TokenInvalid(reason) => {
-                        self.handle_token_invalid(&reason, ctx);
-                    }
-                    eventsub::EventSubMsg::Revoked(reason) => {
-                        self.notify_error(format!(
-                            "Twitch EventSub subscription revoked: {reason}"
-                        ));
-                    }
+        let mut changed = !es_events.is_empty();
+        for msg in es_events {
+            match msg {
+                eventsub::EventSubMsg::Alert(ev) => self.enqueue_alert(ev),
+                eventsub::EventSubMsg::TokenRefreshed(token) => {
+                    self.apply_refreshed_token(token, ctx);
+                }
+                eventsub::EventSubMsg::TokenInvalid(reason) => {
+                    self.handle_token_invalid(&reason, ctx);
+                }
+                eventsub::EventSubMsg::Revoked(reason) => {
+                    self.notify_error(format!("Twitch EventSub subscription revoked: {reason}"));
                 }
             }
-            changed = true;
         }
         if let Some(refreshed) = self.auth_token_store.take_refreshed_token() {
             self.apply_refreshed_token(refreshed, ctx);
@@ -1087,7 +1097,11 @@ impl TwitchState {
         {
             self.play_alert_sound();
         }
+        changed
+    }
 
+    fn poll_clip_events(&mut self) -> bool {
+        let mut changed = false;
         for event in self.clips.poll() {
             changed = true;
             match event {
@@ -1102,13 +1116,34 @@ impl TwitchState {
                         self.ready_mined_clips.push((created_at, clip_url));
                     }
                 }
-                clips::ClipEvent::Failed { title, error, .. } => {
+                clips::ClipEvent::Failed { title, error } => {
                     tracing::error!("Twitch clip creation failed for '{title}': {error}");
                     self.notify_error(format!("Failed to create clip for '{title}': {error}"));
                 }
             }
         }
+        changed
+    }
 
+    /// Per-frame update. Returns true if a repaint is useful.
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        let now = Instant::now();
+        let mut changed = self.poll_token_state(now, ctx);
+        changed |= self.poll_auth_flow(ctx);
+        self.sync_connection(ctx);
+        if self.token.is_some() && !self.stream_info_loaded {
+            self.stream_info_loaded = true;
+            self.maybe_fetch_stream_info(ctx);
+        }
+        changed |= self.stream_info.poll(ctx);
+        changed |= self.poll_broadcast_and_dialogs();
+        changed |= self.poll_stream_key_result();
+        changed |= self.poll_roll_players();
+        changed |= self.poll_irc_events(now, ctx);
+        changed |= self.emotes.poll(ctx);
+        changed |= self.poll_live_and_warmup(now, ctx);
+        changed |= self.poll_eventsub_and_alerts(now, ctx);
+        changed |= self.poll_clip_events();
         self.trim_messages(now);
         self.trim_comments(now);
         changed
@@ -1118,19 +1153,26 @@ impl TwitchState {
         let wanted =
             self.config.alerts_enabled && self.config.alert_follows && self.token.is_some();
         if !wanted {
-            self.eventsub = None;
+            self.internal.eventsub = None;
             return;
         }
         let Some(token) = &self.token else {
-            self.eventsub = None;
+            self.internal.eventsub = None;
             return;
         };
         let up_to_date = self
+            .internal
             .eventsub
             .as_ref()
-            .map_or(false, |es| es.access_token == token.access_token);
+            .is_some_and(|es| es.access_token == token.access_token);
         if !up_to_date {
-            self.eventsub = Some(eventsub::spawn(token.clone(), Some(ctx.clone())));
+            self.internal.eventsub = Some(eventsub::spawn(token.clone(), Some(ctx.clone())));
+        }
+    }
+
+    fn set_unknown_stream_status(&mut self, msg: &str) {
+        if !matches!(&self.stream_status, StreamStatus::Unknown(s) if s == msg) {
+            self.stream_status = StreamStatus::Unknown(msg.to_string());
         }
     }
 
@@ -1143,35 +1185,33 @@ impl TwitchState {
             || self.config.share_mined_words_to_chat)
             && !self.config.channel.is_empty();
         if !wanted {
-            self.live_poller = None;
-            if !matches!(&self.stream_status, StreamStatus::Unknown(s) if s.is_empty()) {
-                self.stream_status = StreamStatus::Unknown(String::new());
-            }
+            self.internal.live_poller = None;
+            self.set_unknown_stream_status("");
             return;
         }
         let Some(token) = self.token.as_ref() else {
-            self.live_poller = None;
-            const LOGIN_MSG: &str = "log in to Twitch to see live status";
-            if !matches!(&self.stream_status, StreamStatus::Unknown(s) if s == LOGIN_MSG) {
-                self.stream_status = StreamStatus::Unknown(LOGIN_MSG.into());
-            }
+            self.internal.live_poller = None;
+            self.set_unknown_stream_status("log in to Twitch to see live status");
             return;
         };
         let channel = self.config.channel.as_str();
-        let up_to_date = self.live_poller.as_ref().map_or(false, |p| {
-            p.channel == channel && p.access_token == token.access_token
-        });
+        let up_to_date = self
+            .internal
+            .live_poller
+            .as_ref()
+            .is_some_and(|p| p.channel == channel && p.access_token == token.access_token);
         if !up_to_date {
             let channel_changed = self
+                .internal
                 .live_poller
                 .as_ref()
-                .map_or(true, |p| p.channel != channel);
+                .is_none_or(|p| p.channel != channel);
             let channel_owned = channel.to_string();
             let token_owned = token.clone();
             if channel_changed {
                 self.stream_status = StreamStatus::Unknown("checking…".into());
             }
-            self.live_poller = Some(live::spawn(channel_owned, token_owned, ctx.clone()));
+            self.internal.live_poller = Some(live::spawn(channel_owned, token_owned, ctx.clone()));
         }
     }
 
@@ -1183,11 +1223,17 @@ impl TwitchState {
             || self.config.share_mined_words_to_chat)
             && !channel.is_empty();
         let login = self.token.as_ref().map(|t| t.login.as_str());
-        let up_to_date = self.worker.as_ref().map_or(false, |w| {
-            w.channel == channel && w.login.as_deref() == login
-        });
+        let up_to_date = self
+            .internal
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.channel == channel && w.login.as_deref() == login);
         if wanted && !up_to_date {
-            let channel_changed = self.worker.as_ref().map_or(true, |w| w.channel != channel);
+            let channel_changed = self
+                .internal
+                .worker
+                .as_ref()
+                .is_none_or(|w| w.channel != channel);
             let channel_owned = channel.to_string();
             let token_owned = self.token.clone();
             if channel_changed {
@@ -1198,10 +1244,10 @@ impl TwitchState {
                     Instant::now(),
                 ));
             }
-            self.worker = Some(irc::spawn(channel_owned, token_owned, Some(ctx.clone())));
+            self.internal.worker = Some(irc::spawn(channel_owned, token_owned, Some(ctx.clone())));
             self.status = ConnectionStatus::Connecting;
-        } else if !wanted && self.worker.is_some() {
-            self.worker = None;
+        } else if !wanted && self.internal.worker.is_some() {
+            self.internal.worker = None;
             self.comments.clear();
             self.status = ConnectionStatus::Disabled;
         }
@@ -1223,27 +1269,21 @@ impl TwitchState {
         if !channel.is_empty() && chat.login.eq_ignore_ascii_case(&channel) {
             return true;
         }
-        if let Some(token) = &self.token {
-            if !token.login.is_empty() && chat.login.eq_ignore_ascii_case(&token.login) {
-                return true;
-            }
-        }
-        if let Some(worker) = &self.worker {
-            if let Some(login) = &worker.login {
-                if !login.is_empty() && chat.login.eq_ignore_ascii_case(login) {
-                    return true;
-                }
-            }
-        }
-        if let Some(self_name) = &self.self_display_name {
-            if !self_name.is_empty()
-                && (chat.login.eq_ignore_ascii_case(self_name)
-                    || chat.display_name.eq_ignore_ascii_case(self_name))
-            {
-                return true;
-            }
-        }
-        false
+        let matches_token = self
+            .token
+            .as_ref()
+            .is_some_and(|t| !t.login.is_empty() && chat.login.eq_ignore_ascii_case(&t.login));
+        let matches_worker = self
+            .internal
+            .worker
+            .as_ref()
+            .and_then(|w| w.login.as_deref())
+            .is_some_and(|login| !login.is_empty() && chat.login.eq_ignore_ascii_case(login));
+        let matches_self = self.internal.self_display_name.as_deref().is_some_and(|n| {
+            !n.is_empty()
+                && (chat.login.eq_ignore_ascii_case(n) || chat.display_name.eq_ignore_ascii_case(n))
+        });
+        matches_token || matches_worker || matches_self
     }
 
     /// Store a chat message, firing it as a niconico comment if enabled.
@@ -1257,21 +1297,7 @@ impl TwitchState {
         self.messages.push_back(chat);
     }
 
-    pub fn spawn_comment(&mut self, chat: &ChatMessage, now: Instant, rng: &mut impl rand::Rng) {
-        if self.is_streamer(chat) {
-            return;
-        }
-        let has_content = chat.fragments.iter().any(|f| match f {
-            Fragment::Text(t) => !t.trim().is_empty(),
-            Fragment::Emote { .. } => true,
-        });
-        if !has_content {
-            return;
-        }
-        let base = self.config.niconico_duration_secs.clamp(2.0, 30.0);
-        let duration = Duration::from_secs_f32(base * rng.gen_range(0.75..1.3));
-        // Pick the candidate row least crowded by comments still entering
-        // from the right, so new comments rarely sit on top of each other.
+    fn pick_comment_y_norm(&self, now: Instant, rng: &mut impl rand::Rng) -> f32 {
         let entering: Vec<f32> = self
             .comments
             .iter()
@@ -1290,12 +1316,29 @@ impl TwitchState {
                 }
             }
         }
+        best.1
+    }
+
+    pub fn spawn_comment(&mut self, chat: &ChatMessage, now: Instant, rng: &mut impl rand::Rng) {
+        if self.is_streamer(chat) {
+            return;
+        }
+        let has_content = chat.fragments.iter().any(|f| match f {
+            Fragment::Text(t) => !t.trim().is_empty(),
+            Fragment::Emote { .. } => true,
+        });
+        if !has_content {
+            return;
+        }
+        let base = self.config.niconico_duration_secs.clamp(2.0, 30.0);
+        let duration = Duration::from_secs_f32(base * rng.gen_range(0.75..1.3));
+        let y_norm = self.pick_comment_y_norm(now, rng);
         self.comments.push_back(Comment {
             id: chat.id.clone(),
             login: chat.login.clone(),
             fragments: chat.fragments.clone(),
             spawned: now,
-            y_norm: best.1,
+            y_norm,
             duration,
         });
         let max = self.config.niconico_max_comments as usize;
@@ -1313,173 +1356,91 @@ impl TwitchState {
         self.comments.retain(|c| c.progress(now) < 1.0);
     }
 
+    fn maybe_enqueue_bits_alert(&mut self, msg: &IrcMessage, chat: &ChatMessage) {
+        if !self.config.alerts_enabled || !self.config.alert_bits {
+            return;
+        }
+        let Some(bits) = msg.tag("bits").and_then(|s| s.parse::<u32>().ok()) else {
+            return;
+        };
+        if bits < self.config.alert_min_bits {
+            return;
+        }
+        let raw_text = msg.params.get(1).map(String::as_str).unwrap_or("");
+        let text = raw_text
+            .strip_prefix("\u{1}ACTION ")
+            .map(|t| t.trim_end_matches('\u{1}'))
+            .unwrap_or(raw_text)
+            .trim()
+            .to_string();
+        self.enqueue_alert(AlertEvent {
+            id: msg
+                .tag("id")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("bits-{}-{}", chat.login, alerts::next_alert_seq())),
+            kind: AlertKind::Bits {
+                user: chat.display_name.clone(),
+                amount: bits,
+                message: (!text.is_empty()).then_some(text),
+            },
+        });
+    }
+
+    fn handle_usernotice_alert(&mut self, msg: &IrcMessage) {
+        if !self.config.alerts_enabled {
+            return;
+        }
+        let event = match msg.tag("msg-id").unwrap_or_default() {
+            "sub" | "resub" if self.config.alert_subs => Some(build_sub_alert(msg)),
+            "subgift" | "submysterygift" if self.config.alert_subs => {
+                Some(build_gift_sub_alert(msg))
+            }
+            "raid" if self.config.alert_raids => Some(build_raid_alert(msg)),
+            _ => None,
+        };
+        if let Some(ev) = event {
+            self.enqueue_alert(ev);
+        }
+    }
+
+    fn handle_clearchat(&mut self, msg: &IrcMessage, now: Instant) {
+        match msg.params.get(1) {
+            Some(login) => {
+                let login = login.to_ascii_lowercase();
+                self.messages.retain(|m| m.login != login);
+                self.comments.retain(|c| c.login != login);
+            }
+            None => {
+                self.messages.clear();
+                self.comments.clear();
+                self.messages
+                    .push_back(ChatMessage::system("Chat was cleared by a moderator", now));
+            }
+        }
+    }
+
+    fn handle_usernotice(&mut self, msg: &IrcMessage, now: Instant) {
+        self.handle_usernotice_alert(msg);
+        if let Some(system) = msg.tag("system-msg") {
+            self.messages.push_back(ChatMessage::system(system, now));
+        }
+        if msg.params.len() >= 2 {
+            if let Some(chat) = self.chat_from_privmsg(msg, now) {
+                self.push_chat(chat, now);
+            }
+        }
+    }
+
     pub fn handle_irc(&mut self, msg: &IrcMessage, now: Instant) {
         match msg.command.as_str() {
             "PRIVMSG" => {
                 if let Some(chat) = self.chat_from_privmsg(msg, now) {
-                    if self.config.alerts_enabled && self.config.alert_bits {
-                        if let Some(bits_str) = msg.tag("bits") {
-                            if let Ok(bits) = bits_str.parse::<u32>() {
-                                if bits >= self.config.alert_min_bits {
-                                    let raw_text =
-                                        msg.params.get(1).map(String::as_str).unwrap_or("");
-                                    let text = raw_text
-                                        .strip_prefix("\u{1}ACTION ")
-                                        .map(|t| t.trim_end_matches('\u{1}'))
-                                        .unwrap_or(raw_text)
-                                        .trim()
-                                        .to_string();
-                                    self.enqueue_alert(AlertEvent {
-                                        id: msg.tag("id").map(str::to_string).unwrap_or_else(
-                                            || {
-                                                format!(
-                                                    "bits-{}-{}",
-                                                    chat.login,
-                                                    alerts::next_alert_seq()
-                                                )
-                                            },
-                                        ),
-                                        kind: AlertKind::Bits {
-                                            user: chat.display_name.clone(),
-                                            amount: bits,
-                                            message: if text.is_empty() {
-                                                None
-                                            } else {
-                                                Some(text)
-                                            },
-                                        },
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    self.maybe_enqueue_bits_alert(msg, &chat);
                     self.push_chat(chat, now);
                 }
             }
-            "USERNOTICE" => {
-                if self.config.alerts_enabled {
-                    let msg_id = msg.tag("msg-id").unwrap_or_default();
-                    match msg_id {
-                        "sub" | "resub" => {
-                            if self.config.alert_subs {
-                                let user = msg
-                                    .tag("display-name")
-                                    .or_else(|| msg.tag("login"))
-                                    .unwrap_or("Someone")
-                                    .to_string();
-                                let tier = match msg.tag("msg-param-sub-plan") {
-                                    Some("2000") => "Tier 2".to_string(),
-                                    Some("3000") => "Tier 3".to_string(),
-                                    Some("Prime") => "Prime".to_string(),
-                                    _ => "Tier 1".to_string(),
-                                };
-                                let months = msg
-                                    .tag("msg-param-cumulative-months")
-                                    .and_then(|m| m.parse::<u32>().ok())
-                                    .unwrap_or(1);
-                                let message = msg
-                                    .trailing()
-                                    .filter(|m| !m.trim().is_empty())
-                                    .map(str::to_string);
-                                self.enqueue_alert(AlertEvent {
-                                    id: msg.tag("id").map(str::to_string).unwrap_or_else(|| {
-                                        format!("sub-{user}-{}", alerts::next_alert_seq())
-                                    }),
-                                    kind: AlertKind::Subscription {
-                                        user,
-                                        tier,
-                                        months,
-                                        is_gift: false,
-                                        gifter: None,
-                                        message,
-                                    },
-                                });
-                            }
-                        }
-                        "subgift" | "submysterygift" => {
-                            if self.config.alert_subs {
-                                let gifter = msg
-                                    .tag("display-name")
-                                    .or_else(|| msg.tag("login"))
-                                    .unwrap_or("An anonymous gifter")
-                                    .to_string();
-                                let recipient = msg
-                                    .tag("msg-param-recipient-display-name")
-                                    .or_else(|| msg.tag("msg-param-recipient-user-name"))
-                                    .map(str::to_string);
-                                let count = msg
-                                    .tag("msg-param-mass-gift-count")
-                                    .and_then(|c| c.parse::<u32>().ok());
-                                let tier = match msg.tag("msg-param-sub-plan") {
-                                    Some("2000") => "Tier 2".to_string(),
-                                    Some("3000") => "Tier 3".to_string(),
-                                    _ => "Tier 1".to_string(),
-                                };
-                                self.enqueue_alert(AlertEvent {
-                                    id: msg.tag("id").map(str::to_string).unwrap_or_else(|| {
-                                        format!("gift-{gifter}-{}", alerts::next_alert_seq())
-                                    }),
-                                    kind: AlertKind::Subscription {
-                                        user: recipient.unwrap_or_else(|| {
-                                            format!("{} community members", count.unwrap_or(1))
-                                        }),
-                                        tier,
-                                        months: 1,
-                                        is_gift: true,
-                                        gifter: Some(gifter),
-                                        message: None,
-                                    },
-                                });
-                            }
-                        }
-                        "raid" => {
-                            if self.config.alert_raids {
-                                let raider = msg
-                                    .tag("msg-param-displayName")
-                                    .or_else(|| msg.tag("msg-param-login"))
-                                    .unwrap_or("A raider")
-                                    .to_string();
-                                let viewers = msg
-                                    .tag("msg-param-viewerCount")
-                                    .and_then(|v| v.parse::<u32>().ok())
-                                    .unwrap_or(0);
-                                self.enqueue_alert(AlertEvent {
-                                    id: msg.tag("id").map(str::to_string).unwrap_or_else(|| {
-                                        format!("raid-{raider}-{}", alerts::next_alert_seq())
-                                    }),
-                                    kind: AlertKind::Raid {
-                                        user: raider,
-                                        viewers,
-                                    },
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(system) = msg.tag("system-msg") {
-                    self.messages.push_back(ChatMessage::system(system, now));
-                }
-                // Resub/announcement messages may carry user text as well.
-                if msg.params.len() >= 2 {
-                    if let Some(chat) = self.chat_from_privmsg(msg, now) {
-                        self.push_chat(chat, now);
-                    }
-                }
-            }
-            "CLEARCHAT" => match msg.params.get(1) {
-                Some(login) => {
-                    let login = login.to_ascii_lowercase();
-                    self.messages.retain(|m| m.login != login);
-                    self.comments.retain(|c| c.login != login);
-                }
-                None => {
-                    self.messages.clear();
-                    self.comments.clear();
-                    self.messages
-                        .push_back(ChatMessage::system("Chat was cleared by a moderator", now));
-                }
-            },
+            "USERNOTICE" => self.handle_usernotice(msg, now),
+            "CLEARCHAT" => self.handle_clearchat(msg, now),
             "CLEARMSG" => {
                 if let Some(target) = msg.tag("target-msg-id") {
                     self.messages.retain(|m| m.id.as_deref() != Some(target));
@@ -1493,14 +1454,43 @@ impl TwitchState {
             }
             "GLOBALUSERSTATE" | "USERSTATE" => {
                 if let Some(name) = msg.tag("display-name") {
-                    self.self_display_name = Some(name.to_string());
+                    self.internal.self_display_name = Some(name.to_string());
                 }
                 if let Some(color) = parse_color(msg.tag("color")) {
-                    self.self_color = Some(color);
+                    self.internal.self_color = Some(color);
                 }
             }
             _ => {}
         }
+    }
+
+    fn is_privmsg_from_streamer(&self, msg: &IrcMessage, login: &str) -> bool {
+        let channel_param = msg
+            .params
+            .first()
+            .map(|p| p.trim_start_matches('#'))
+            .unwrap_or("");
+        let is_broadcaster_badge = msg
+            .tag("badges")
+            .is_some_and(|badges| badges.split(',').any(|b| b.starts_with("broadcaster/")));
+        let is_room_owner = match (msg.tag("room-id"), msg.tag("user-id")) {
+            (Some(room), Some(user)) => !room.is_empty() && room == user,
+            _ => false,
+        };
+        let channel = if !self.config.channel.is_empty() {
+            normalize_channel(&self.config.channel)
+        } else {
+            normalize_channel(&self.channel_input)
+        };
+        is_broadcaster_badge
+            || is_room_owner
+            || (!login.is_empty()
+                && !channel_param.is_empty()
+                && login.eq_ignore_ascii_case(channel_param))
+            || (!login.is_empty() && !channel.is_empty() && login.eq_ignore_ascii_case(&channel))
+            || self.token.as_ref().is_some_and(|t| {
+                !t.login.is_empty() && !login.is_empty() && login.eq_ignore_ascii_case(&t.login)
+            })
     }
 
     fn chat_from_privmsg(&mut self, msg: &IrcMessage, now: Instant) -> Option<ChatMessage> {
@@ -1519,32 +1509,7 @@ impl TwitchState {
             .to_ascii_lowercase();
         let fragments = emotes::split_fragments(text, msg.tag("emotes"));
         self.emotes.learn(&fragments);
-        let channel_param = msg
-            .params
-            .first()
-            .map(|p| p.trim_start_matches('#'))
-            .unwrap_or("");
-        let is_broadcaster_badge = msg.tag("badges").map_or(false, |badges| {
-            badges.split(',').any(|b| b.starts_with("broadcaster/"))
-        });
-        let is_room_owner = match (msg.tag("room-id"), msg.tag("user-id")) {
-            (Some(room), Some(user)) => !room.is_empty() && room == user,
-            _ => false,
-        };
-        let channel = if !self.config.channel.is_empty() {
-            normalize_channel(&self.config.channel)
-        } else {
-            normalize_channel(&self.channel_input)
-        };
-        let is_streamer = is_broadcaster_badge
-            || is_room_owner
-            || (!login.is_empty()
-                && !channel_param.is_empty()
-                && login.eq_ignore_ascii_case(channel_param))
-            || (!login.is_empty() && !channel.is_empty() && login.eq_ignore_ascii_case(&channel))
-            || self.token.as_ref().map_or(false, |t| {
-                !t.login.is_empty() && !login.is_empty() && login.eq_ignore_ascii_case(&t.login)
-            });
+        let is_streamer = self.is_privmsg_from_streamer(msg, &login);
 
         Some(ChatMessage {
             id: msg.tag("id").map(str::to_string),
@@ -1567,7 +1532,7 @@ impl TwitchState {
         if text.is_empty() || !self.can_send() {
             return false;
         }
-        let Some(worker) = &self.worker else {
+        let Some(worker) = &self.internal.worker else {
             return false;
         };
         worker.send_privmsg(text);
@@ -1584,11 +1549,12 @@ impl TwitchState {
         let chat = ChatMessage {
             id: None,
             display_name: self
+                .internal
                 .self_display_name
                 .clone()
                 .unwrap_or_else(|| login.clone()),
             login,
-            color: self.self_color,
+            color: self.internal.self_color,
             fragments: emotes::split_by_known_names(body, &self.emotes.names),
             kind,
             received: now,
@@ -1663,23 +1629,60 @@ impl TwitchState {
         self.cancel_login();
         let cancel = Arc::new(AtomicBool::new(false));
         self.auth_generation = self.auth_token_store.advance_generation();
-        self.auth_rx_generation = Some(self.auth_generation);
-        self.auth_rx = Some(auth::start_device_flow(
+        self.internal.auth_rx_generation = Some(self.auth_generation);
+        self.internal.auth_rx = Some(auth::start_device_flow(
             self.client_id(),
             cancel.clone(),
             ctx.clone(),
         ));
-        self.auth_cancel = Some(cancel);
+        self.internal.auth_cancel = Some(cancel);
         self.auth_flow = AuthFlow::Requesting;
     }
 
     pub fn cancel_login(&mut self) {
-        if let Some(cancel) = self.auth_cancel.take() {
+        if let Some(cancel) = self.internal.auth_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
-        self.auth_rx = None;
-        self.auth_rx_generation = None;
+        self.internal.auth_rx = None;
+        self.internal.auth_rx_generation = None;
         self.auth_flow = AuthFlow::Idle;
+    }
+
+    fn clear_fetched_stream_key_if_owner(&mut self, new_owner: Option<&str>) {
+        let should_clear = match (&self.internal.fetched_stream_key, new_owner) {
+            (Some((prev_owner, _)), Some(owner)) => prev_owner != owner,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !should_clear {
+            return;
+        }
+        if let Some((_, fetched_key)) = self.internal.fetched_stream_key.take() {
+            if self.config.stream_key == fetched_key {
+                self.config.stream_key.clear();
+            }
+            if self.stream_key_input == fetched_key {
+                self.stream_key_input.clear();
+            }
+        }
+    }
+
+    fn reset_account_workers(&mut self) {
+        self.internal.self_display_name = None;
+        self.internal.self_color = None;
+        self.internal.eventsub = None;
+        self.internal.live_poller = None;
+        if self
+            .internal
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.login.is_some())
+        {
+            self.internal.worker = None;
+            self.status = ConnectionStatus::Disabled;
+        }
+        self.internal.was_stream_live = false;
+        self.internal.warmup_clip_deadline = None;
     }
 
     /// Replaces the active authenticated account, advancing `auth_generation`,
@@ -1691,23 +1694,14 @@ impl TwitchState {
             .as_ref()
             .is_some_and(|prev| !auth::same_account(prev, &token));
         self.cancel_login();
-        self.stream_key_receiver = None;
-        let new_owner = account_identity_key(&token.user_id, &token.login);
-        if let Some((ref prev_owner, ref fetched_key)) = self.fetched_stream_key {
-            if *prev_owner != new_owner {
-                if self.config.stream_key == *fetched_key {
-                    self.config.stream_key.clear();
-                }
-                if self.stream_key_input == *fetched_key {
-                    self.stream_key_input.clear();
-                }
-                self.fetched_stream_key = None;
-            }
-        }
+        self.internal.stream_key_receiver = None;
+        let new_owner = account_identity_key(&AccountIdentity {
+            user_id: token.user_id.clone(),
+            login: token.login.clone(),
+        });
+        self.clear_fetched_stream_key_if_owner(Some(&new_owner));
         match self.auth_token_store.save_token(&token) {
-            Ok(gen) => {
-                self.auth_generation = gen;
-            }
+            Ok(gen) => self.auth_generation = gen,
             Err(e) => {
                 self.auth_generation = self.auth_token_store.set_active_token(&token);
                 if !cfg!(test) {
@@ -1716,97 +1710,168 @@ impl TwitchState {
             }
         }
         self.token = Some(token);
-        self.token_loaded = true;
-        self.last_token_check = Some(Instant::now());
+        self.internal.token_loaded = true;
+        self.internal.last_token_check = Some(Instant::now());
         self.stream_info = StreamInfoState::default();
         self.stream_info_loaded = false;
         if account_changed {
-            self.self_display_name = None;
-            self.self_color = None;
-            self.eventsub = None;
-            self.live_poller = None;
-            if self.worker.as_ref().is_some_and(|w| w.login.is_some()) {
-                self.worker = None;
-                self.status = ConnectionStatus::Disabled;
-            }
-            self.was_stream_live = false;
-            self.warmup_clip_deadline = None;
+            self.reset_account_workers();
         }
     }
 
     pub fn logout(&mut self) {
         self.cancel_login();
         let old_token = self.token.take();
-        self.stream_key_receiver = None;
-        if let Some((_owner, fetched_key)) = self.fetched_stream_key.take() {
-            if self.config.stream_key == fetched_key {
-                self.config.stream_key.clear();
-            }
-            if self.stream_key_input == fetched_key {
-                self.stream_key_input.clear();
-            }
-        }
+        self.internal.stream_key_receiver = None;
+        self.clear_fetched_stream_key_if_owner(None);
         self.auth_generation = self.auth_token_store.delete_token();
         if let Some(token) = old_token {
             if !cfg!(test) {
                 auth::revoke_in_background(token);
             }
         }
-        self.eventsub = None;
-        self.live_poller = None;
-        if self.worker.as_ref().is_some_and(|w| w.login.is_some()) {
-            self.worker = None;
-            self.status = ConnectionStatus::Disabled;
-        }
+        self.reset_account_workers();
         self.stream_status = StreamStatus::Unknown("log in to Twitch to see live status".into());
-        self.last_token_check = None;
-        self.self_display_name = None;
-        self.self_color = None;
+        self.internal.last_token_check = None;
         self.stream_info = StreamInfoState::default();
         self.stream_info_loaded = false;
-        self.was_stream_live = false;
-        self.warmup_clip_deadline = None;
+    }
+
+    fn handle_device_flow_event(&mut self, event: DeviceFlowEvent, ctx: &egui::Context) {
+        match event {
+            DeviceFlowEvent::Code {
+                user_code,
+                verification_uri,
+                expires_in,
+            } => {
+                open_in_browser(ctx, &verification_uri);
+                self.auth_flow = AuthFlow::AwaitingUser {
+                    user_code,
+                    verification_uri,
+                    expires_at: Instant::now() + expires_in,
+                };
+            }
+            DeviceFlowEvent::Success(token) => {
+                let login_name = token.login.clone();
+                self.set_authenticated_token(token);
+                self.notify_info(format!("Logged in to Twitch as {login_name}."));
+            }
+            DeviceFlowEvent::Failed(reason) => {
+                self.notify_error(format!("Twitch login failed: {reason}"));
+                self.internal.auth_rx = None;
+                self.internal.auth_rx_generation = None;
+                self.internal.auth_cancel = None;
+                self.auth_flow = AuthFlow::Idle;
+            }
+        }
     }
 
     fn poll_auth_flow(&mut self, ctx: &egui::Context) -> bool {
-        let Some(rx) = &self.auth_rx else {
+        let Some(rx) = &self.internal.auth_rx else {
             return false;
         };
-        let rx_gen = self.auth_rx_generation;
+        let rx_gen = self.internal.auth_rx_generation;
         let events: Vec<DeviceFlowEvent> = rx.try_iter().collect();
         let changed = !events.is_empty();
         for event in events {
             if rx_gen.is_some_and(|g| g != self.auth_generation) {
                 continue;
             }
-            match event {
-                DeviceFlowEvent::Code {
-                    user_code,
-                    verification_uri,
-                    expires_in,
-                } => {
-                    open_in_browser(ctx, &verification_uri);
-                    self.auth_flow = AuthFlow::AwaitingUser {
-                        user_code,
-                        verification_uri,
-                        expires_at: Instant::now() + expires_in,
-                    };
-                }
-                DeviceFlowEvent::Success(token) => {
-                    let login_name = token.login.clone();
-                    self.set_authenticated_token(token);
-                    self.notify_info(format!("Logged in to Twitch as {login_name}."));
-                }
-                DeviceFlowEvent::Failed(reason) => {
-                    self.notify_error(format!("Twitch login failed: {reason}"));
-                    self.auth_rx = None;
-                    self.auth_rx_generation = None;
-                    self.auth_cancel = None;
-                    self.auth_flow = AuthFlow::Idle;
-                }
-            }
+            self.handle_device_flow_event(event, ctx);
         }
         changed
+    }
+}
+
+fn build_sub_alert(msg: &IrcMessage) -> AlertEvent {
+    let user = msg
+        .tag("display-name")
+        .or_else(|| msg.tag("login"))
+        .unwrap_or("Someone")
+        .to_string();
+    let tier = match msg.tag("msg-param-sub-plan") {
+        Some("2000") => "Tier 2".to_string(),
+        Some("3000") => "Tier 3".to_string(),
+        Some("Prime") => "Prime".to_string(),
+        _ => "Tier 1".to_string(),
+    };
+    let months = msg
+        .tag("msg-param-cumulative-months")
+        .and_then(|m| m.parse::<u32>().ok())
+        .unwrap_or(1);
+    let message = msg
+        .trailing()
+        .filter(|m| !m.trim().is_empty())
+        .map(str::to_string);
+    AlertEvent {
+        id: msg
+            .tag("id")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("sub-{user}-{}", alerts::next_alert_seq())),
+        kind: AlertKind::Subscription {
+            user,
+            tier,
+            months,
+            is_gift: false,
+            gifter: None,
+            message,
+        },
+    }
+}
+
+fn build_gift_sub_alert(msg: &IrcMessage) -> AlertEvent {
+    let gifter = msg
+        .tag("display-name")
+        .or_else(|| msg.tag("login"))
+        .unwrap_or("An anonymous gifter")
+        .to_string();
+    let recipient = msg
+        .tag("msg-param-recipient-display-name")
+        .or_else(|| msg.tag("msg-param-recipient-user-name"))
+        .map(str::to_string);
+    let count = msg
+        .tag("msg-param-mass-gift-count")
+        .and_then(|c| c.parse::<u32>().ok());
+    let tier = match msg.tag("msg-param-sub-plan") {
+        Some("2000") => "Tier 2".to_string(),
+        Some("3000") => "Tier 3".to_string(),
+        _ => "Tier 1".to_string(),
+    };
+    AlertEvent {
+        id: msg
+            .tag("id")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("gift-{gifter}-{}", alerts::next_alert_seq())),
+        kind: AlertKind::Subscription {
+            user: recipient.unwrap_or_else(|| format!("{} community members", count.unwrap_or(1))),
+            tier,
+            months: 1,
+            is_gift: true,
+            gifter: Some(gifter),
+            message: None,
+        },
+    }
+}
+
+fn build_raid_alert(msg: &IrcMessage) -> AlertEvent {
+    let raider = msg
+        .tag("msg-param-displayName")
+        .or_else(|| msg.tag("msg-param-login"))
+        .unwrap_or("A raider")
+        .to_string();
+    let viewers = msg
+        .tag("msg-param-viewerCount")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    AlertEvent {
+        id: msg
+            .tag("id")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("raid-{raider}-{}", alerts::next_alert_seq())),
+        kind: AlertKind::Raid {
+            user: raider,
+            viewers,
+        },
     }
 }
 
@@ -1953,12 +2018,17 @@ mod tests {
     #[test]
     fn live_status_is_unknown_without_login() {
         let ctx = egui::Context::default();
-        let mut state = TwitchState::default();
-        state.token_loaded = true;
+        let mut state = TwitchState {
+            internal: TwitchInternal {
+                token_loaded: true,
+                ..TwitchInternal::default()
+            },
+            ..TwitchState::default()
+        };
         state.config.channel = "someone".into();
         state.config.chat_overlay_enabled = true;
         state.sync_live_poller(&ctx);
-        assert!(state.live_poller.is_none());
+        assert!(state.internal.live_poller.is_none());
         assert!(
             matches!(state.stream_status, StreamStatus::Unknown(ref r) if r.contains("log in"))
         );
@@ -1974,8 +2044,10 @@ mod tests {
 
     #[test]
     fn cannot_send_without_login_or_connection() {
-        let mut state = TwitchState::default();
-        state.input = "hello".into();
+        let mut state = TwitchState {
+            input: "hello".into(),
+            ..TwitchState::default()
+        };
         state.send_input();
         assert!(state.messages.is_empty());
         assert_eq!(state.input, "hello");
@@ -2304,13 +2376,6 @@ mod tests {
     #[test]
     fn test_poll_clip_events_dispatches_chat_and_error() {
         let ctx = egui::Context::default();
-        let mut state = TwitchState::default();
-        state.token_loaded = true;
-        state.config.channel = "streamer".into();
-        state.config.chat_overlay_enabled = true;
-        state.status = ConnectionStatus::Connected {
-            authenticated: true,
-        };
         let token = StoredToken {
             access_token: "tok".into(),
             refresh_token: None,
@@ -2318,9 +2383,21 @@ mod tests {
             user_id: "999".into(),
             client_id: "cid".into(),
         };
-        state.token = Some(token);
         let (worker, cmd_rx) = irc::WorkerHandle::mock("streamer".into(), Some("streamer".into()));
-        state.worker = Some(worker);
+        let mut state = TwitchState {
+            status: ConnectionStatus::Connected {
+                authenticated: true,
+            },
+            token: Some(token),
+            internal: TwitchInternal {
+                token_loaded: true,
+                worker: Some(worker),
+                ..TwitchInternal::default()
+            },
+            ..TwitchState::default()
+        };
+        state.config.channel = "streamer".into();
+        state.config.chat_overlay_enabled = true;
 
         // Trigger Ready clip event with mined word binding
         state.clips.send_event_for_test(clips::ClipEvent::Ready {
@@ -2356,7 +2433,6 @@ mod tests {
         state.clips.send_event_for_test(clips::ClipEvent::Failed {
             title: "飽きる(あきる)".into(),
             error: "Something went wrong".into(),
-            mined_created_at: Some(12345),
         });
 
         state.poll(&ctx);
@@ -2370,10 +2446,6 @@ mod tests {
     #[test]
     fn test_warmup_clip_scheduled_on_stream_live() {
         let ctx = egui::Context::default();
-        let mut state = TwitchState::default();
-        state.token_loaded = true;
-        state.config.channel = "morgstream".into();
-        state.config.chat_overlay_enabled = true;
         let token = StoredToken {
             access_token: "tok".into(),
             refresh_token: None,
@@ -2381,17 +2453,25 @@ mod tests {
             user_id: "12345".into(),
             client_id: "cid".into(),
         };
-        state.token = Some(token.clone());
-
         let (tx, rx) = crossbeam_channel::unbounded();
-        state.live_poller = Some(live::LivePoller::mock(
-            "morgstream".into(),
-            token.access_token.clone(),
-            rx,
-        ));
+        let mut state = TwitchState {
+            token: Some(token.clone()),
+            internal: TwitchInternal {
+                token_loaded: true,
+                live_poller: Some(live::LivePoller::mock(
+                    "morgstream".into(),
+                    token.access_token.clone(),
+                    rx,
+                )),
+                ..TwitchInternal::default()
+            },
+            ..TwitchState::default()
+        };
+        state.config.channel = "morgstream".into();
+        state.config.chat_overlay_enabled = true;
 
         assert!(!state.is_stream_live());
-        assert!(state.warmup_clip_deadline.is_none());
+        assert!(state.internal.warmup_clip_deadline.is_none());
 
         // Channel goes live via poller
         tx.send(StreamStatus::Live {
@@ -2401,15 +2481,15 @@ mod tests {
         .unwrap();
         state.poll(&ctx);
         assert!(state.is_stream_live());
-        assert!(state.was_stream_live);
-        assert!(state.warmup_clip_deadline.is_some());
+        assert!(state.internal.was_stream_live);
+        assert!(state.internal.warmup_clip_deadline.is_some());
 
         // Channel goes offline via poller -> timer is cleared
         tx.send(StreamStatus::Offline).unwrap();
         state.poll(&ctx);
         assert!(!state.is_stream_live());
-        assert!(!state.was_stream_live);
-        assert!(state.warmup_clip_deadline.is_none());
+        assert!(!state.internal.was_stream_live);
+        assert!(state.internal.warmup_clip_deadline.is_none());
 
         // Another streamer's channel goes live -> warm-up clip must NOT be scheduled
         tx.send(StreamStatus::Live {
@@ -2420,8 +2500,8 @@ mod tests {
         state.poll(&ctx);
         assert!(state.is_stream_live());
         assert!(!state.is_own_live_stream());
-        assert!(!state.was_stream_live);
-        assert!(state.warmup_clip_deadline.is_none());
+        assert!(!state.internal.was_stream_live);
+        assert!(state.internal.warmup_clip_deadline.is_none());
     }
 
     fn make_mock_roll_player(
@@ -2446,11 +2526,16 @@ mod tests {
     #[test]
     fn test_outro_ending_not_clickable_during_intro_and_abrupt_ending_stops_immediately() {
         let ctx = egui::Context::default();
-        let mut state = TwitchState::default();
-        state.token_loaded = true;
         let tap = Arc::new(crate::replay::AudioTap::default());
-        state.audio_tap = Some(tap.clone());
-        state.broadcast = Some(BroadcastHandle::mock_live(tap.clone()));
+        let mut state = TwitchState {
+            audio_tap: Some(tap.clone()),
+            broadcast: Some(BroadcastHandle::mock_live(tap.clone())),
+            internal: TwitchInternal {
+                token_loaded: true,
+                ..TwitchInternal::default()
+            },
+            ..TwitchState::default()
+        };
 
         // While pre-roll (intro) is playing, ending with outro is not clickable / ignored
         state.preroll = Some(make_mock_roll_player(
@@ -2474,11 +2559,16 @@ mod tests {
     #[test]
     fn test_outro_ending_without_video_stops_immediately() {
         let ctx = egui::Context::default();
-        let mut state = TwitchState::default();
-        state.token_loaded = true;
         let tap = Arc::new(crate::replay::AudioTap::default());
-        state.audio_tap = Some(tap.clone());
-        state.broadcast = Some(BroadcastHandle::mock_live(tap.clone()));
+        let mut state = TwitchState {
+            audio_tap: Some(tap.clone()),
+            broadcast: Some(BroadcastHandle::mock_live(tap.clone())),
+            internal: TwitchInternal {
+                token_loaded: true,
+                ..TwitchInternal::default()
+            },
+            ..TwitchState::default()
+        };
 
         // No outro video configured -> stop_broadcast_with_outro ends stream immediately
         assert!(state.can_end_with_outro());
@@ -2490,11 +2580,16 @@ mod tests {
     #[test]
     fn test_outro_lifecycle_mutes_audio_and_stops_broadcast_on_completion() {
         let ctx = egui::Context::default();
-        let mut state = TwitchState::default();
-        state.token_loaded = true;
         let tap = Arc::new(crate::replay::AudioTap::default());
-        state.audio_tap = Some(tap.clone());
-        state.broadcast = Some(BroadcastHandle::mock_live(tap.clone()));
+        let mut state = TwitchState {
+            audio_tap: Some(tap.clone()),
+            broadcast: Some(BroadcastHandle::mock_live(tap.clone())),
+            internal: TwitchInternal {
+                token_loaded: true,
+                ..TwitchInternal::default()
+            },
+            ..TwitchState::default()
+        };
 
         // Simulate starting outro playback
         state.outro = Some(make_mock_roll_player(preroll::RollMode::Outro, tap.clone()));
@@ -2673,7 +2768,7 @@ mod tests {
 
         // Also queue a stale IrcEvent::TokenRefreshed for Account A
         let (irc_worker, _cmd_rx) = irc::WorkerHandle::mock("alice".into(), Some("alice".into()));
-        state.worker = Some(irc_worker);
+        state.internal.worker = Some(irc_worker);
 
         // User logs out of Account A and logs in as Account B
         state.logout();
@@ -2815,7 +2910,7 @@ mod tests {
 
         state.config.channel = "retro_streamer".into();
         state.studio_active = true;
-        state.token_loaded = true;
+        state.internal.token_loaded = true;
 
         // Logged-out steady poll sets Unknown status once and reuses its String allocation.
         state.poll(&ctx);
@@ -2845,17 +2940,27 @@ mod tests {
         state.config.channel = "retro_streamer".into();
         state.studio_active = true;
         let (_tx, rx) = crossbeam_channel::unbounded();
-        state.live_poller = Some(live::LivePoller::mock(
+        state.internal.live_poller = Some(live::LivePoller::mock(
             "retro_streamer".into(),
             "access_tok".into(),
             rx,
         ));
-        let poller_channel_ptr = state.live_poller.as_ref().unwrap().channel.as_ptr();
+        let poller_channel_ptr = state
+            .internal
+            .live_poller
+            .as_ref()
+            .unwrap()
+            .channel
+            .as_ptr();
 
         state.poll(&ctx);
         state.poll(&ctx);
         assert_eq!(
-            state.live_poller.as_ref().map(|p| p.channel.as_ptr()),
+            state
+                .internal
+                .live_poller
+                .as_ref()
+                .map(|p| p.channel.as_ptr()),
             Some(poller_channel_ptr),
             "steady-state poll must keep the existing LivePoller without respawning"
         );

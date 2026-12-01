@@ -1,4 +1,4 @@
-use super::Pc98State;
+use super::{Pc98InputState, Pc98State};
 use eframe::egui;
 
 pub const RETRO_DEVICE_NONE: u32 = 0;
@@ -165,86 +165,131 @@ pub fn top_row_digit_to_retrok(key: egui::Key) -> Option<u32> {
     }
 }
 
+const EGUI_NON_DIGIT_KEY_MAP: &[(egui::Key, u32)] = &[
+    (egui::Key::ArrowDown, RETROK_DOWN),
+    (egui::Key::ArrowLeft, RETROK_LEFT),
+    (egui::Key::ArrowRight, RETROK_RIGHT),
+    (egui::Key::ArrowUp, RETROK_UP),
+    (egui::Key::Escape, RETROK_ESCAPE),
+    (egui::Key::Tab, RETROK_TAB),
+    (egui::Key::Backspace, RETROK_BACKSPACE),
+    (egui::Key::Enter, RETROK_RETURN),
+    (egui::Key::Space, RETROK_SPACE),
+    (egui::Key::Insert, RETROK_INSERT),
+    (egui::Key::Delete, RETROK_DELETE),
+    (egui::Key::Home, RETROK_HOME),
+    (egui::Key::End, RETROK_END),
+    (egui::Key::PageUp, RETROK_PAGEUP),
+    (egui::Key::PageDown, RETROK_PAGEDOWN),
+    (egui::Key::Colon, RETROK_QUOTE),
+    (egui::Key::Comma, RETROK_COMMA),
+    (egui::Key::Backslash, RETROK_BACKSLASH),
+    (egui::Key::Slash, RETROK_SLASH),
+    (egui::Key::Minus, RETROK_MINUS),
+    (egui::Key::Period, RETROK_PERIOD),
+    (egui::Key::Plus, RETROK_KP_PLUS),
+    (egui::Key::Equals, RETROK_EQUALS),
+    (egui::Key::Semicolon, RETROK_SEMICOLON),
+    (egui::Key::OpenBracket, RETROK_LEFTBRACKET),
+    (egui::Key::CloseBracket, RETROK_RIGHTBRACKET),
+    (egui::Key::Backtick, RETROK_BACKQUOTE),
+    (egui::Key::A, RETROK_A),
+    (egui::Key::B, RETROK_B),
+    (egui::Key::C, RETROK_C),
+    (egui::Key::D, RETROK_D),
+    (egui::Key::E, RETROK_E),
+    (egui::Key::F, RETROK_F),
+    (egui::Key::G, RETROK_G),
+    (egui::Key::H, RETROK_H),
+    (egui::Key::I, RETROK_I),
+    (egui::Key::J, RETROK_J),
+    (egui::Key::K, RETROK_K),
+    (egui::Key::L, RETROK_L),
+    (egui::Key::M, RETROK_M),
+    (egui::Key::N, RETROK_N),
+    (egui::Key::O, RETROK_O),
+    (egui::Key::P, RETROK_P),
+    (egui::Key::Q, RETROK_Q),
+    (egui::Key::R, RETROK_R),
+    (egui::Key::S, RETROK_S),
+    (egui::Key::T, RETROK_T),
+    (egui::Key::U, RETROK_U),
+    (egui::Key::V, RETROK_V),
+    (egui::Key::W, RETROK_W),
+    (egui::Key::X, RETROK_X),
+    (egui::Key::Y, RETROK_Y),
+    (egui::Key::Z, RETROK_Z),
+    (egui::Key::F1, RETROK_F1),
+    (egui::Key::F2, RETROK_F2),
+    (egui::Key::F3, RETROK_F3),
+    (egui::Key::F4, RETROK_F4),
+    (egui::Key::F5, RETROK_F5),
+    (egui::Key::F6, RETROK_F6),
+    (egui::Key::F7, RETROK_F7),
+    (egui::Key::F8, RETROK_F8),
+    (egui::Key::F9, RETROK_F9),
+    (egui::Key::F10, RETROK_F10),
+    (egui::Key::F11, RETROK_F11),
+    (egui::Key::F12, RETROK_F12),
+];
+
 pub fn egui_key_to_retrok(key: egui::Key) -> Option<u32> {
-    use egui::Key;
-    match key {
-        Key::ArrowDown => Some(RETROK_DOWN),
-        Key::ArrowLeft => Some(RETROK_LEFT),
-        Key::ArrowRight => Some(RETROK_RIGHT),
-        Key::ArrowUp => Some(RETROK_UP),
-        Key::Escape => Some(RETROK_ESCAPE),
-        Key::Tab => Some(RETROK_TAB),
-        Key::Backspace => Some(RETROK_BACKSPACE),
-        Key::Enter => Some(RETROK_RETURN),
-        Key::Space => Some(RETROK_SPACE),
-        Key::Insert => Some(RETROK_INSERT),
-        Key::Delete => Some(RETROK_DELETE),
-        Key::Home => Some(RETROK_HOME),
-        Key::End => Some(RETROK_END),
-        Key::PageUp => Some(RETROK_PAGEUP),
-        Key::PageDown => Some(RETROK_PAGEDOWN),
-        Key::Colon => Some(RETROK_QUOTE),
-        Key::Comma => Some(RETROK_COMMA),
-        Key::Backslash => Some(RETROK_BACKSLASH),
-        Key::Slash => Some(RETROK_SLASH),
-        Key::Minus => Some(RETROK_MINUS),
-        Key::Period => Some(RETROK_PERIOD),
-        Key::Plus => Some(RETROK_KP_PLUS),
-        Key::Equals => Some(RETROK_EQUALS),
-        Key::Semicolon => Some(RETROK_SEMICOLON),
-        Key::OpenBracket => Some(RETROK_LEFTBRACKET),
-        Key::CloseBracket => Some(RETROK_RIGHTBRACKET),
-        Key::Backtick => Some(RETROK_BACKQUOTE),
-        Key::Num0 => Some(RETROK_KP0),
-        Key::Num1 => Some(RETROK_KP1),
-        Key::Num2 => Some(RETROK_KP2),
-        Key::Num3 => Some(RETROK_KP3),
-        Key::Num4 => Some(RETROK_KP4),
-        Key::Num5 => Some(RETROK_KP5),
-        Key::Num6 => Some(RETROK_KP6),
-        Key::Num7 => Some(RETROK_KP7),
-        Key::Num8 => Some(RETROK_KP8),
-        Key::Num9 => Some(RETROK_KP9),
-        Key::A => Some(RETROK_A),
-        Key::B => Some(RETROK_B),
-        Key::C => Some(RETROK_C),
-        Key::D => Some(RETROK_D),
-        Key::E => Some(RETROK_E),
-        Key::F => Some(RETROK_F),
-        Key::G => Some(RETROK_G),
-        Key::H => Some(RETROK_H),
-        Key::I => Some(RETROK_I),
-        Key::J => Some(RETROK_J),
-        Key::K => Some(RETROK_K),
-        Key::L => Some(RETROK_L),
-        Key::M => Some(RETROK_M),
-        Key::N => Some(RETROK_N),
-        Key::O => Some(RETROK_O),
-        Key::P => Some(RETROK_P),
-        Key::Q => Some(RETROK_Q),
-        Key::R => Some(RETROK_R),
-        Key::S => Some(RETROK_S),
-        Key::T => Some(RETROK_T),
-        Key::U => Some(RETROK_U),
-        Key::V => Some(RETROK_V),
-        Key::W => Some(RETROK_W),
-        Key::X => Some(RETROK_X),
-        Key::Y => Some(RETROK_Y),
-        Key::Z => Some(RETROK_Z),
-        Key::F1 => Some(RETROK_F1),
-        Key::F2 => Some(RETROK_F2),
-        Key::F3 => Some(RETROK_F3),
-        Key::F4 => Some(RETROK_F4),
-        Key::F5 => Some(RETROK_F5),
-        Key::F6 => Some(RETROK_F6),
-        Key::F7 => Some(RETROK_F7),
-        Key::F8 => Some(RETROK_F8),
-        Key::F9 => Some(RETROK_F9),
-        Key::F10 => Some(RETROK_F10),
-        Key::F11 => Some(RETROK_F11),
-        Key::F12 => Some(RETROK_F12),
-        _ => None,
+    numpad_digit_to_retrok(key).or_else(|| {
+        EGUI_NON_DIGIT_KEY_MAP
+            .iter()
+            .find(|&&(candidate, _)| candidate == key)
+            .map(|&(_, code)| code)
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Pc98KeyEvent {
+    pub key: egui::Key,
+    pub physical_key: Option<egui::Key>,
+    pub pressed: bool,
+    pub modifiers: egui::Modifiers,
+    pub numpad_arrow_keys: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DualKeyBinding {
+    primary: u32,
+    secondary: u32,
+    prefer_primary: bool,
+}
+
+fn apply_dual_key_binding(keys: &mut [bool; 512], binding: DualKeyBinding, pressed: bool) {
+    if !pressed {
+        keys[binding.primary as usize] = false;
+        keys[binding.secondary as usize] = false;
+        return;
     }
+    let chosen = if binding.prefer_primary {
+        binding.primary
+    } else {
+        binding.secondary
+    };
+    keys[chosen as usize] = true;
+}
+
+fn arrow_key_binding(key: egui::Key, numpad_arrow_keys: bool) -> Option<DualKeyBinding> {
+    let (primary, secondary) = match key {
+        egui::Key::ArrowUp => (RETROK_KP8, RETROK_UP),
+        egui::Key::ArrowDown => (RETROK_KP2, RETROK_DOWN),
+        egui::Key::ArrowLeft => (RETROK_KP4, RETROK_LEFT),
+        egui::Key::ArrowRight => (RETROK_KP6, RETROK_RIGHT),
+        _ => return None,
+    };
+    Some(DualKeyBinding {
+        primary,
+        secondary,
+        prefer_primary: numpad_arrow_keys,
+    })
+}
+
+fn physical_numpad_override(key: egui::Key, physical_key: Option<egui::Key>) -> Option<u32> {
+    let phys = physical_key.filter(|&p| p != key)?;
+    numpad_digit_to_retrok(phys)
 }
 
 /// Applies an `egui::Event::Key` to the PC-98 key state array, translating:
@@ -256,110 +301,131 @@ pub fn egui_key_to_retrok(key: egui::Key) -> Option<u32> {
 /// - Unshifted `Num0..9` to `RETROK_KP0..9` (so 8-way Numpad movement works in games while
 ///   still producing ASCII `'0'..'9'` in DOS), and shifted `Num0..9` to `RETROK_0..9` for
 ///   top-row punctuation (`! " # $ % & ' ( )`).
-pub fn apply_pc98_key_event(
-    keys: &mut [bool; 512],
-    key: egui::Key,
-    physical_key: Option<egui::Key>,
-    pressed: bool,
-    modifiers: egui::Modifiers,
-    numpad_arrow_keys: bool,
-) {
-    use egui::Key;
-
-    // 1. Physical Numpad with host NumLock OFF (`physical_key == Some(Key::Num0..9)` while
-    // logical `key` is a navigation key like `ArrowUp`, `Home`, `Insert`, etc.)
-    if let Some(phys) = physical_key {
-        if phys != key {
-            if let Some(kp_code) = numpad_digit_to_retrok(phys) {
-                keys[kp_code as usize] = pressed;
-                return;
-            }
-        }
+pub fn apply_pc98_key_event(keys: &mut [bool; 512], event: Pc98KeyEvent) {
+    if let Some(kp_code) = physical_numpad_override(event.key, event.physical_key) {
+        keys[kp_code as usize] = event.pressed;
+        return;
     }
+    if let Some(binding) = arrow_key_binding(event.key, event.numpad_arrow_keys) {
+        apply_dual_key_binding(keys, binding, event.pressed);
+        return;
+    }
+    if let (Some(kp_code), Some(top_code)) = (
+        numpad_digit_to_retrok(event.key),
+        top_row_digit_to_retrok(event.key),
+    ) {
+        let binding = DualKeyBinding {
+            primary: top_code,
+            secondary: kp_code,
+            prefer_primary: event.modifiers.shift,
+        };
+        apply_dual_key_binding(keys, binding, event.pressed);
+        return;
+    }
+    if let Some(code) = egui_key_to_retrok(event.key)
+        .or_else(|| event.physical_key.and_then(egui_key_to_retrok))
+        .filter(|&c| (c as usize) < keys.len())
+    {
+        keys[code as usize] = event.pressed;
+    }
+}
 
-    // 2. Dedicated Arrow keys
-    match key {
-        Key::ArrowUp => {
-            if pressed {
-                if numpad_arrow_keys {
-                    keys[RETROK_KP8 as usize] = true;
-                } else {
-                    keys[RETROK_UP as usize] = true;
-                }
-            } else {
-                keys[RETROK_KP8 as usize] = false;
-                keys[RETROK_UP as usize] = false;
-            }
-            return;
-        }
-        Key::ArrowDown => {
-            if pressed {
-                if numpad_arrow_keys {
-                    keys[RETROK_KP2 as usize] = true;
-                } else {
-                    keys[RETROK_DOWN as usize] = true;
-                }
-            } else {
-                keys[RETROK_KP2 as usize] = false;
-                keys[RETROK_DOWN as usize] = false;
-            }
-            return;
-        }
-        Key::ArrowLeft => {
-            if pressed {
-                if numpad_arrow_keys {
-                    keys[RETROK_KP4 as usize] = true;
-                } else {
-                    keys[RETROK_LEFT as usize] = true;
-                }
-            } else {
-                keys[RETROK_KP4 as usize] = false;
-                keys[RETROK_LEFT as usize] = false;
-            }
-            return;
-        }
-        Key::ArrowRight => {
-            if pressed {
-                if numpad_arrow_keys {
-                    keys[RETROK_KP6 as usize] = true;
-                } else {
-                    keys[RETROK_RIGHT as usize] = true;
-                }
-            } else {
-                keys[RETROK_KP6 as usize] = false;
-                keys[RETROK_RIGHT as usize] = false;
-            }
-            return;
+#[derive(Debug, Clone, Copy)]
+struct RetroInputForwardConfig {
+    mouse_sensitivity: f32,
+    numpad_arrow_keys: bool,
+}
+
+fn read_relative_mouse_motion(ctx: &egui::Context) -> egui::Vec2 {
+    ctx.input(|i| {
+        i.pointer
+            .motion()
+            .filter(|m| m.x != 0.0 || m.y != 0.0)
+            .unwrap_or_else(|| i.pointer.delta())
+    })
+}
+
+fn apply_mouse_motion(state: &mut Pc98InputState, raw_motion: egui::Vec2, sensitivity: f32) {
+    if raw_motion.x == 0.0 && raw_motion.y == 0.0 {
+        return;
+    }
+    let sens = sensitivity.clamp(0.05, 5.0);
+    state.mouse_rem_x += raw_motion.x * sens;
+    state.mouse_rem_y += raw_motion.y * sens;
+    let dx = state.mouse_rem_x.trunc() as i32;
+    let dy = state.mouse_rem_y.trunc() as i32;
+    state.mouse_rem_x -= dx as f32;
+    state.mouse_rem_y -= dy as f32;
+    state.mouse_dx = state.mouse_dx.saturating_add(dx);
+    state.mouse_dy = state.mouse_dy.saturating_add(dy);
+}
+
+fn apply_modifier_keys(state: &mut Pc98InputState, mods: egui::Modifiers) {
+    state.keys[RETROK_LSHIFT as usize] = mods.shift;
+    state.keys[RETROK_LCTRL as usize] = mods.ctrl;
+    state.keys[RETROK_RCTRL as usize] = mods.ctrl;
+    state.keys[RETROK_LALT as usize] = mods.alt;
+    state.keys[RETROK_LSUPER as usize] = mods.mac_cmd;
+}
+
+fn is_reserved_shortcut(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    modifiers.shift
+        && matches!(
+            key,
+            egui::Key::Tab | egui::Key::F5 | egui::Key::F6 | egui::Key::F7 | egui::Key::F9
+        )
+}
+
+fn apply_egui_event(state: &mut Pc98InputState, event: egui::Event, numpad_arrow_keys: bool) {
+    match event {
+        egui::Event::PointerButton {
+            button, pressed, ..
+        } => match button {
+            egui::PointerButton::Primary => state.mouse_left = pressed,
+            egui::PointerButton::Secondary => state.mouse_right = pressed,
+            egui::PointerButton::Middle => state.mouse_middle = pressed,
+            _ => {}
+        },
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed,
+            modifiers,
+            ..
+        } if !is_reserved_shortcut(key, modifiers) => {
+            apply_pc98_key_event(
+                &mut state.keys,
+                Pc98KeyEvent {
+                    key,
+                    physical_key,
+                    pressed,
+                    modifiers,
+                    numpad_arrow_keys,
+                },
+            );
         }
         _ => {}
     }
+}
 
-    // 3. Number keys (`Num0..9`): use top-row `RETROK_0..9` when Shift is held (for `!`..`)`),
-    // and PC-98 Tenkey `RETROK_KP0..9` when unshifted.
-    if let (Some(kp_code), Some(top_code)) =
-        (numpad_digit_to_retrok(key), top_row_digit_to_retrok(key))
-    {
-        if pressed {
-            if modifiers.shift {
-                keys[top_code as usize] = true;
-            } else {
-                keys[kp_code as usize] = true;
-            }
-        } else {
-            keys[kp_code as usize] = false;
-            keys[top_code as usize] = false;
-        }
-        return;
-    }
+fn forward_retro_inputs(
+    state: &mut Pc98InputState,
+    ctx: &egui::Context,
+    config: RetroInputForwardConfig,
+) -> egui::Modifiers {
+    apply_mouse_motion(
+        state,
+        read_relative_mouse_motion(ctx),
+        config.mouse_sensitivity,
+    );
+    let mods = ctx.input(|i| i.modifiers);
+    apply_modifier_keys(state, mods);
 
-    // 4. All other keys (with fallback to `physical_key` if shifted symbol changed logical `key`)
-    if let Some(code) =
-        egui_key_to_retrok(key).or_else(|| physical_key.and_then(egui_key_to_retrok))
-    {
-        if (code as usize) < keys.len() {
-            keys[code as usize] = pressed;
-        }
+    let events = ctx.input(|i| i.events.clone());
+    for event in events {
+        apply_egui_event(state, event, config.numpad_arrow_keys);
     }
+    mods
 }
 
 /// Forwards keyboard, modifier, and relative mouse inputs to the active PC-98 emulator instance.
@@ -372,88 +438,14 @@ pub fn forward_pc98_inputs(
     if !pc98.is_active || !pc98.passthrough_enabled {
         return;
     }
-
     let Ok(mut state) = pc98.input_state.lock() else {
         return;
     };
-
-    // 1. Relative mouse motion (under CursorGrab::Locked, pointer.motion() provides raw deltas
-    // while pointer position is locked inside the window)
-    let raw_motion = ctx.input(|i| {
-        if let Some(m) = i.pointer.motion() {
-            if m.x != 0.0 || m.y != 0.0 {
-                return m;
-            }
-        }
-        i.pointer.delta()
-    });
-
-    if raw_motion.x != 0.0 || raw_motion.y != 0.0 {
-        let sens = pc98.config.mouse_sensitivity.clamp(0.05, 5.0);
-        state.mouse_rem_x += raw_motion.x * sens;
-        state.mouse_rem_y += raw_motion.y * sens;
-        let dx = state.mouse_rem_x.trunc() as i32;
-        let dy = state.mouse_rem_y.trunc() as i32;
-        state.mouse_rem_x -= dx as f32;
-        state.mouse_rem_y -= dy as f32;
-        state.mouse_dx = state.mouse_dx.saturating_add(dx);
-        state.mouse_dy = state.mouse_dy.saturating_add(dy);
-    }
-
-    // 2. Modifier keys
-    let mods = ctx.input(|i| i.modifiers);
-    state.keys[RETROK_LSHIFT as usize] = mods.shift;
-    state.keys[RETROK_LCTRL as usize] = mods.ctrl;
-    state.keys[RETROK_RCTRL as usize] = mods.ctrl;
-    state.keys[RETROK_LALT as usize] = mods.alt;
-    state.keys[RETROK_LSUPER as usize] = mods.mac_cmd;
-    pc98.prev_modifiers = mods;
-
-    // 3. Discrete keyboard & mouse button events
-    let numpad_arrow_keys = pc98.config.numpad_arrow_keys;
-    let events = ctx.input(|i| i.events.clone());
-    for event in events {
-        match event {
-            egui::Event::PointerButton {
-                button, pressed, ..
-            } => match button {
-                egui::PointerButton::Primary => state.mouse_left = pressed,
-                egui::PointerButton::Secondary => state.mouse_right = pressed,
-                egui::PointerButton::Middle => state.mouse_middle = pressed,
-                _ => {}
-            },
-            egui::Event::Key {
-                key,
-                physical_key,
-                pressed,
-                modifiers,
-                ..
-            } => {
-                // Shift+Tab (passthrough toggle) and Shift+F5/F6/F7/F9 (Quick Save/Load/Slot) are reserved
-                if modifiers.shift
-                    && matches!(
-                        key,
-                        egui::Key::Tab
-                            | egui::Key::F5
-                            | egui::Key::F6
-                            | egui::Key::F7
-                            | egui::Key::F9
-                    )
-                {
-                    continue;
-                }
-                apply_pc98_key_event(
-                    &mut state.keys,
-                    key,
-                    physical_key,
-                    pressed,
-                    modifiers,
-                    numpad_arrow_keys,
-                );
-            }
-            _ => {}
-        }
-    }
+    let config = RetroInputForwardConfig {
+        mouse_sensitivity: pc98.config.mouse_sensitivity,
+        numpad_arrow_keys: pc98.config.numpad_arrow_keys,
+    };
+    pc98.prev_modifiers = forward_retro_inputs(&mut state, ctx, config);
 }
 
 /// Forwards keyboard, modifier, and relative mouse inputs to the active PC-88 emulator instance.
@@ -466,82 +458,14 @@ pub fn forward_pc88_inputs(
     if !pc88.is_active || !pc88.passthrough_enabled {
         return;
     }
-
     let Ok(mut state) = pc88.input_state.lock() else {
         return;
     };
-
-    let raw_motion = ctx.input(|i| {
-        if let Some(m) = i.pointer.motion() {
-            if m.x != 0.0 || m.y != 0.0 {
-                return m;
-            }
-        }
-        i.pointer.delta()
-    });
-
-    if raw_motion.x != 0.0 || raw_motion.y != 0.0 {
-        let sens = pc88.config.mouse_sensitivity.clamp(0.05, 5.0);
-        state.mouse_rem_x += raw_motion.x * sens;
-        state.mouse_rem_y += raw_motion.y * sens;
-        let dx = state.mouse_rem_x.trunc() as i32;
-        let dy = state.mouse_rem_y.trunc() as i32;
-        state.mouse_rem_x -= dx as f32;
-        state.mouse_rem_y -= dy as f32;
-        state.mouse_dx = state.mouse_dx.saturating_add(dx);
-        state.mouse_dy = state.mouse_dy.saturating_add(dy);
-    }
-
-    let mods = ctx.input(|i| i.modifiers);
-    state.keys[RETROK_LSHIFT as usize] = mods.shift;
-    state.keys[RETROK_LCTRL as usize] = mods.ctrl;
-    state.keys[RETROK_RCTRL as usize] = mods.ctrl;
-    state.keys[RETROK_LALT as usize] = mods.alt;
-    state.keys[RETROK_LSUPER as usize] = mods.mac_cmd;
-
-    let numpad_arrow_keys = pc88.config.numpad_arrow_keys;
-    let events = ctx.input(|i| i.events.clone());
-    for event in events {
-        match event {
-            egui::Event::PointerButton {
-                button, pressed, ..
-            } => match button {
-                egui::PointerButton::Primary => state.mouse_left = pressed,
-                egui::PointerButton::Secondary => state.mouse_right = pressed,
-                egui::PointerButton::Middle => state.mouse_middle = pressed,
-                _ => {}
-            },
-            egui::Event::Key {
-                key,
-                physical_key,
-                pressed,
-                modifiers,
-                ..
-            } => {
-                if modifiers.shift
-                    && matches!(
-                        key,
-                        egui::Key::Tab
-                            | egui::Key::F5
-                            | egui::Key::F6
-                            | egui::Key::F7
-                            | egui::Key::F9
-                    )
-                {
-                    continue;
-                }
-                apply_pc98_key_event(
-                    &mut state.keys,
-                    key,
-                    physical_key,
-                    pressed,
-                    modifiers,
-                    numpad_arrow_keys,
-                );
-            }
-            _ => {}
-        }
-    }
+    let config = RetroInputForwardConfig {
+        mouse_sensitivity: pc88.config.mouse_sensitivity,
+        numpad_arrow_keys: pc88.config.numpad_arrow_keys,
+    };
+    let _ = forward_retro_inputs(&mut state, ctx, config);
 }
 
 #[cfg(test)]
@@ -566,53 +490,63 @@ mod tests {
 
         apply_pc98_key_event(
             &mut keys,
-            egui::Key::ArrowUp,
-            Some(egui::Key::ArrowUp),
-            true,
-            mods,
-            true,
+            Pc98KeyEvent {
+                key: egui::Key::ArrowUp,
+                physical_key: Some(egui::Key::ArrowUp),
+                pressed: true,
+                modifiers: mods,
+                numpad_arrow_keys: true,
+            },
         );
         assert!(keys[RETROK_KP8 as usize]);
         assert!(!keys[RETROK_UP as usize]);
 
         apply_pc98_key_event(
             &mut keys,
-            egui::Key::ArrowDown,
-            Some(egui::Key::ArrowDown),
-            true,
-            mods,
-            true,
+            Pc98KeyEvent {
+                key: egui::Key::ArrowDown,
+                physical_key: Some(egui::Key::ArrowDown),
+                pressed: true,
+                modifiers: mods,
+                numpad_arrow_keys: true,
+            },
         );
         assert!(keys[RETROK_KP2 as usize]);
 
         apply_pc98_key_event(
             &mut keys,
-            egui::Key::ArrowLeft,
-            Some(egui::Key::ArrowLeft),
-            true,
-            mods,
-            true,
+            Pc98KeyEvent {
+                key: egui::Key::ArrowLeft,
+                physical_key: Some(egui::Key::ArrowLeft),
+                pressed: true,
+                modifiers: mods,
+                numpad_arrow_keys: true,
+            },
         );
         assert!(keys[RETROK_KP4 as usize]);
 
         apply_pc98_key_event(
             &mut keys,
-            egui::Key::ArrowRight,
-            Some(egui::Key::ArrowRight),
-            true,
-            mods,
-            true,
+            Pc98KeyEvent {
+                key: egui::Key::ArrowRight,
+                physical_key: Some(egui::Key::ArrowRight),
+                pressed: true,
+                modifiers: mods,
+                numpad_arrow_keys: true,
+            },
         );
         assert!(keys[RETROK_KP6 as usize]);
 
         // Releasing clears both KP and cursor arrow slots
         apply_pc98_key_event(
             &mut keys,
-            egui::Key::ArrowUp,
-            Some(egui::Key::ArrowUp),
-            false,
-            mods,
-            false,
+            Pc98KeyEvent {
+                key: egui::Key::ArrowUp,
+                physical_key: Some(egui::Key::ArrowUp),
+                pressed: false,
+                modifiers: mods,
+                numpad_arrow_keys: false,
+            },
         );
         assert!(!keys[RETROK_KP8 as usize]);
         assert!(!keys[RETROK_UP as usize]);
@@ -627,22 +561,26 @@ mod tests {
         // and Numpad 8 (ArrowUp when NumLock off) map to RETROK_KP7 and RETROK_KP8.
         apply_pc98_key_event(
             &mut keys,
-            egui::Key::Home,
-            Some(egui::Key::Num7),
-            true,
-            mods,
-            false,
+            Pc98KeyEvent {
+                key: egui::Key::Home,
+                physical_key: Some(egui::Key::Num7),
+                pressed: true,
+                modifiers: mods,
+                numpad_arrow_keys: false,
+            },
         );
         assert!(keys[RETROK_KP7 as usize]);
         assert!(!keys[RETROK_HOME as usize]);
 
         apply_pc98_key_event(
             &mut keys,
-            egui::Key::ArrowUp,
-            Some(egui::Key::Num8),
-            true,
-            mods,
-            false,
+            Pc98KeyEvent {
+                key: egui::Key::ArrowUp,
+                physical_key: Some(egui::Key::Num8),
+                pressed: true,
+                modifiers: mods,
+                numpad_arrow_keys: false,
+            },
         );
         assert!(keys[RETROK_KP8 as usize]);
         assert!(!keys[RETROK_UP as usize]);

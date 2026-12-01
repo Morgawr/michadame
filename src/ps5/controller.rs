@@ -21,9 +21,18 @@ pub const SONY_VENDOR_ID: u16 = 0x054c;
 pub const DUALSENSE_PRODUCT_ID: u16 = 0x0ce6;
 pub const DUALSENSE_EDGE_PRODUCT_ID: u16 = 0x0df2;
 
-pub fn is_supported_ps5_controller_vid_pid(vendor_id: u16, product_id: u16) -> bool {
-    vendor_id == SONY_VENDOR_ID
-        && matches!(product_id, DUALSENSE_PRODUCT_ID | DUALSENSE_EDGE_PRODUCT_ID)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbDeviceId {
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+pub fn is_supported_ps5_controller_vid_pid(device: UsbDeviceId) -> bool {
+    device.vendor_id == SONY_VENDOR_ID
+        && matches!(
+            device.product_id,
+            DUALSENSE_PRODUCT_ID | DUALSENSE_EDGE_PRODUCT_ID
+        )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +47,13 @@ pub struct Ps5DualSenseStatus {
 }
 
 impl Ps5DualSenseStatus {
+    pub fn usb_id(&self) -> UsbDeviceId {
+        UsbDeviceId {
+            vendor_id: self.vendor_id,
+            product_id: self.product_id,
+        }
+    }
+
     pub fn short_label(&self) -> String {
         if !self.connected {
             return "No PS5 Controller".to_string();
@@ -141,6 +157,16 @@ pub struct DualSenseMonitor {
     worker: Option<JoinHandle<()>>,
 }
 
+struct DualSenseWorkerContext {
+    rx: Receiver<ControllerCommand>,
+    stop_flag: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
+    #[cfg(feature = "ps5-remote-play")]
+    status: Arc<Mutex<Ps5DualSenseStatus>>,
+    #[cfg(feature = "ps5-remote-play")]
+    request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 impl DualSenseMonitor {
     pub fn start(request_repaint: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         // Bounded queue prevents unbounded memory growth if haptics audio arrives faster than consumed.
@@ -155,15 +181,22 @@ impl DualSenseMonitor {
             status: Arc::clone(&status),
         };
 
-        let stop_clone = Arc::clone(&stop_flag);
-        let conn_clone = Arc::clone(&connected);
-        let status_clone = Arc::clone(&status);
+        #[cfg(not(feature = "ps5-remote-play"))]
+        let _ = request_repaint;
+
+        let worker_ctx = DualSenseWorkerContext {
+            rx,
+            stop_flag: Arc::clone(&stop_flag),
+            connected: Arc::clone(&connected),
+            #[cfg(feature = "ps5-remote-play")]
+            status: Arc::clone(&status),
+            #[cfg(feature = "ps5-remote-play")]
+            request_repaint,
+        };
 
         let worker = thread::Builder::new()
             .name("ps5-dualsense-monitor".to_string())
-            .spawn(move || {
-                run_dualsense_thread(rx, stop_clone, conn_clone, status_clone, request_repaint);
-            })
+            .spawn(move || run_dualsense_thread(worker_ctx))
             .ok();
 
         Self {
@@ -197,13 +230,81 @@ impl Drop for DualSenseMonitor {
 }
 
 #[cfg(feature = "ps5-remote-play")]
-fn run_dualsense_thread(
-    rx: Receiver<ControllerCommand>,
-    stop_flag: Arc<AtomicBool>,
-    connected: Arc<AtomicBool>,
-    status: Arc<Mutex<Ps5DualSenseStatus>>,
-    request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+fn status_from_raw(raw: &ffi::RawDualSenseInfo) -> Ps5DualSenseStatus {
+    Ps5DualSenseStatus {
+        connected: raw.connected,
+        is_edge: raw.is_edge,
+        is_wireless: raw.is_wireless,
+        haptics_audio_connected: raw.haptics_audio_connected,
+        vendor_id: raw.vendor_id,
+        product_id: raw.product_id,
+        name: ffi::c_char_buf_to_string(&raw.name),
+    }
+}
+
+#[cfg(feature = "ps5-remote-play")]
+fn drain_pending_commands(
+    ds: *mut ffi::MichadameDualSense,
+    ctx: &DualSenseWorkerContext,
+    active_session_ptr: &mut usize,
+) -> bool {
+    let wait = if *active_session_ptr != 0 {
+        Duration::from_millis(4)
+    } else {
+        Duration::from_millis(200)
+    };
+
+    let first = match ctx.rx.recv_timeout(wait) {
+        Ok(cmd) => cmd,
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => return false,
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return true,
+    };
+
+    if handle_cmd(ds, first, active_session_ptr) {
+        return true;
+    }
+    while let Ok(cmd) = ctx.rx.try_recv() {
+        if handle_cmd(ds, cmd, active_session_ptr) {
+            ctx.stop_flag.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "ps5-remote-play")]
+fn poll_and_publish_status(
+    ds: *mut ffi::MichadameDualSense,
+    active_session_ptr: usize,
+    ctx: &DualSenseWorkerContext,
+    prev_status: &mut Ps5DualSenseStatus,
 ) {
+    let mut raw_info = ffi::RawDualSenseInfo::default();
+    unsafe {
+        ffi::michadame_ds_poll(
+            ds,
+            active_session_ptr as *mut ffi::MichadamePs5Session,
+            &mut raw_info,
+        );
+    }
+
+    let new_status = status_from_raw(&raw_info);
+    ctx.connected.store(new_status.connected, Ordering::Release);
+    if new_status == *prev_status {
+        return;
+    }
+
+    *prev_status = new_status.clone();
+    if let Ok(mut guard) = ctx.status.lock() {
+        *guard = new_status;
+    }
+    if let Some(ref repaint) = ctx.request_repaint {
+        repaint();
+    }
+}
+
+#[cfg(feature = "ps5-remote-play")]
+fn run_dualsense_thread(ctx: DualSenseWorkerContext) {
     let ds = unsafe { ffi::michadame_ds_create() };
     if ds.is_null() {
         tracing::warn!("Failed to initialize DualSense SDL monitor");
@@ -213,70 +314,21 @@ fn run_dualsense_thread(
     let mut active_session_ptr: usize = 0;
     let mut prev_status = Ps5DualSenseStatus::default();
 
-    while !stop_flag.load(Ordering::Acquire) {
-        let wait = if active_session_ptr != 0 {
-            Duration::from_millis(4)
-        } else {
-            Duration::from_millis(200)
-        };
-
-        // Block briefly or drain immediately on incoming commands
-        match rx.recv_timeout(wait) {
-            Ok(first) => {
-                if handle_cmd(ds, first, &mut active_session_ptr) {
-                    break;
-                }
-                while let Ok(cmd) = rx.try_recv() {
-                    if handle_cmd(ds, cmd, &mut active_session_ptr) {
-                        stop_flag.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-
-        if stop_flag.load(Ordering::Acquire) {
+    while !ctx.stop_flag.load(Ordering::Acquire) {
+        if drain_pending_commands(ds, &ctx, &mut active_session_ptr) {
             break;
         }
-
-        let mut raw_info = ffi::RawDualSenseInfo::default();
-        unsafe {
-            ffi::michadame_ds_poll(
-                ds,
-                active_session_ptr as *mut ffi::MichadamePs5Session,
-                &mut raw_info,
-            );
+        if ctx.stop_flag.load(Ordering::Acquire) {
+            break;
         }
-
-        let new_status = Ps5DualSenseStatus {
-            connected: raw_info.connected,
-            is_edge: raw_info.is_edge,
-            is_wireless: raw_info.is_wireless,
-            haptics_audio_connected: raw_info.haptics_audio_connected,
-            vendor_id: raw_info.vendor_id,
-            product_id: raw_info.product_id,
-            name: ffi::c_char_buf_to_string(&raw_info.name),
-        };
-
-        connected.store(new_status.connected, Ordering::Release);
-        if new_status != prev_status {
-            prev_status = new_status.clone();
-            if let Ok(mut guard) = status.lock() {
-                *guard = new_status;
-            }
-            if let Some(ref repaint) = request_repaint {
-                repaint();
-            }
-        }
+        poll_and_publish_status(ds, active_session_ptr, &ctx, &mut prev_status);
     }
 
     unsafe {
         ffi::michadame_ds_stop_haptics(ds);
         ffi::michadame_ds_destroy(ds);
     }
-    connected.store(false, Ordering::Release);
+    ctx.connected.store(false, Ordering::Release);
 }
 
 #[cfg(feature = "ps5-remote-play")]
@@ -285,87 +337,80 @@ fn handle_cmd(
     cmd: ControllerCommand,
     active_session_ptr: &mut usize,
 ) -> bool {
-    unsafe {
-        match cmd {
-            ControllerCommand::AttachSession {
-                session_ptr,
-                enable_haptics,
-                ack,
-            } => {
-                *active_session_ptr = session_ptr;
+    match cmd {
+        ControllerCommand::AttachSession {
+            session_ptr,
+            enable_haptics,
+            ack,
+        } => {
+            *active_session_ptr = session_ptr;
+            unsafe {
                 if enable_haptics {
                     ffi::michadame_ds_start_haptics(ds);
                 } else {
                     ffi::michadame_ds_stop_haptics(ds);
                 }
-                let _ = ack.send(());
-                false
             }
-            ControllerCommand::DetachSession { ack } => {
-                *active_session_ptr = 0;
-                ffi::michadame_ds_stop_haptics(ds);
-                let _ = ack.send(());
-                false
-            }
+            let _ = ack.send(());
+            false
+        }
+        ControllerCommand::DetachSession { ack } => {
+            *active_session_ptr = 0;
+            unsafe { ffi::michadame_ds_stop_haptics(ds) };
+            let _ = ack.send(());
+            false
+        }
+        ControllerCommand::Shutdown => true,
+        other => {
+            apply_controller_effect(ds, other);
+            false
+        }
+    }
+}
+
+#[cfg(feature = "ps5-remote-play")]
+fn apply_controller_effect(ds: *mut ffi::MichadameDualSense, cmd: ControllerCommand) {
+    unsafe {
+        match cmd {
             ControllerCommand::SetRumble { left, right } => {
                 ffi::michadame_ds_set_rumble(ds, left, right);
-                false
             }
             ControllerCommand::SetTriggerEffects {
                 type_left,
                 left,
                 type_right,
                 right,
-            } => {
-                ffi::michadame_ds_set_trigger_effects(
-                    ds,
-                    type_left,
-                    left.as_ptr(),
-                    type_right,
-                    right.as_ptr(),
-                );
-                false
+            } => ffi::michadame_ds_set_trigger_effects(
+                ds,
+                type_left,
+                left.as_ptr(),
+                type_right,
+                right.as_ptr(),
+            ),
+            ControllerCommand::SetLed { r, g, b } => ffi::michadame_ds_set_led(ds, r, g, b),
+            ControllerCommand::SetPlayerIndex(idx) => ffi::michadame_ds_set_player_index(ds, idx),
+            ControllerCommand::SetHapticIntensity(v) => {
+                ffi::michadame_ds_set_haptic_intensity(ds, v);
             }
-            ControllerCommand::SetLed { r, g, b } => {
-                ffi::michadame_ds_set_led(ds, r, g, b);
-                false
+            ControllerCommand::SetTriggerIntensity(v) => {
+                ffi::michadame_ds_set_trigger_intensity(ds, v);
             }
-            ControllerCommand::SetPlayerIndex(idx) => {
-                ffi::michadame_ds_set_player_index(ds, idx);
-                false
-            }
-            ControllerCommand::SetHapticIntensity(intensity) => {
-                ffi::michadame_ds_set_haptic_intensity(ds, intensity);
-                false
-            }
-            ControllerCommand::SetTriggerIntensity(intensity) => {
-                ffi::michadame_ds_set_trigger_intensity(ds, intensity);
-                false
-            }
-            ControllerCommand::ResetMotion => {
-                ffi::michadame_ds_reset_motion(ds);
-                false
-            }
+            ControllerCommand::ResetMotion => ffi::michadame_ds_reset_motion(ds),
             ControllerCommand::PushHaptics(bytes) => {
                 ffi::michadame_ds_push_haptics(ds, bytes.as_ptr(), bytes.len());
-                false
             }
-            ControllerCommand::Shutdown => true,
+            ControllerCommand::AttachSession { .. }
+            | ControllerCommand::DetachSession { .. }
+            | ControllerCommand::Shutdown => {}
         }
     }
 }
 
 #[cfg(not(feature = "ps5-remote-play"))]
-fn run_dualsense_thread(
-    rx: Receiver<ControllerCommand>,
-    stop_flag: Arc<AtomicBool>,
-    connected: Arc<AtomicBool>,
-    _status: Arc<Mutex<Ps5DualSenseStatus>>,
-    _request_repaint: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
-    connected.store(false, Ordering::Release);
-    while !stop_flag.load(Ordering::Acquire) {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+fn run_dualsense_thread(ctx: DualSenseWorkerContext) {
+    ctx.connected.store(false, Ordering::Release);
+    while !ctx.stop_flag.load(Ordering::Acquire) {
+        match ctx.rx.recv_timeout(Duration::from_millis(250)) {
             Ok(ControllerCommand::AttachSession { ack, .. })
             | Ok(ControllerCommand::DetachSession { ack }) => {
                 let _ = ack.send(());

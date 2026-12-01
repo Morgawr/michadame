@@ -62,10 +62,53 @@ pub const CONFLICTING_9801_EXPANSION_ROMS: &[&str] = &[
     "SCSI.ROM",
 ];
 
-fn is_conflicting_expansion_rom_for_model(file_name: &str, model: &str) -> bool {
-    let model_upper = model.trim().to_ascii_uppercase();
-    let is_9821 = model_upper.contains("9821");
-    if is_9821 && file_name.eq_ignore_ascii_case("bios9821.rom") {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pc98ModelFamily {
+    Pc9801,
+    Pc9821,
+}
+
+impl Pc98ModelFamily {
+    fn from_model(model: &str) -> Self {
+        if model.trim().to_ascii_uppercase().contains("9821") {
+            Self::Pc9821
+        } else {
+            Self::Pc9801
+        }
+    }
+}
+
+const OPTIONAL_ROM_FILENAMES: &[(&str, &str)] = &[
+    ("FONT.ROM", "FONT.ROM"),
+    ("font.rom", "font.rom"),
+    ("font.bmp", "font.bmp"),
+    ("font.tmp", "font.bmp"),
+    ("bios.rom", "bios.rom"),
+    ("BIOS.ROM", "bios.rom"),
+    ("sound.rom", "sound.rom"),
+    ("SOUND.ROM", "sound.rom"),
+    ("itf.rom", "itf.rom"),
+    ("ITF.ROM", "itf.rom"),
+    ("fddseek.wav", "fddseek.wav"),
+    ("FDDSEEK.WAV", "fddseek.wav"),
+    ("fddseek1.wav", "fddseek1.wav"),
+    ("FDDSEEK1.WAV", "fddseek1.wav"),
+    ("2608_bd.wav", "2608_bd.wav"),
+    ("2608_sd.wav", "2608_sd.wav"),
+    ("2608_top.wav", "2608_top.wav"),
+    ("2608_hh.wav", "2608_hh.wav"),
+    ("2608_tom.wav", "2608_tom.wav"),
+    ("2608_rim.wav", "2608_rim.wav"),
+    ("bios_NEC_PC-98_2608_bd.wav", "2608_bd.wav"),
+    ("bios_NEC_PC-98_2608_sd.wav", "2608_sd.wav"),
+    ("bios_NEC_PC-98_2608_top.wav", "2608_top.wav"),
+    ("bios_NEC_PC-98_2608_hh.wav", "2608_hh.wav"),
+    ("bios_NEC_PC-98_2608_tom.wav", "2608_tom.wav"),
+    ("bios_NEC_PC-98_2608_rim.wav", "2608_rim.wav"),
+];
+
+fn is_conflicting_expansion_rom_for_model(file_name: &str, model_family: Pc98ModelFamily) -> bool {
+    if model_family == Pc98ModelFamily::Pc9821 && file_name.eq_ignore_ascii_case("bios9821.rom") {
         return false;
     }
     CONFLICTING_9801_EXPANSION_ROMS
@@ -104,6 +147,69 @@ pub fn ensure_system_dir_for_model(model: &str) -> Result<PathBuf> {
     prepare_system_dir_in(&pc98_base_dir(), model, true)
 }
 
+fn seed_embedded_assets(np2_source_dir: &Path) {
+    let assets = [
+        ("default.ttf", EMBEDDED_JP_FONT),
+        ("fddseek.wav", EMBEDDED_FDDSEEK_WAV),
+        ("fddseek1.wav", EMBEDDED_FDDSEEK1_WAV),
+    ];
+    for (file_name, bytes) in assets {
+        let path = np2_source_dir.join(file_name);
+        if !path.exists() {
+            let _ = fs::write(&path, bytes);
+        }
+    }
+}
+
+fn file_needs_copy(src_path: &Path, dst_path: &Path) -> bool {
+    match (fs::metadata(src_path), fs::metadata(dst_path)) {
+        (Ok(src_m), Ok(dst_m)) => src_m.len() != dst_m.len(),
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+fn clean_runtime_np2_dir(
+    np2_source_dir: &Path,
+    runtime_np2_dir: &Path,
+    model_family: Pc98ModelFamily,
+) {
+    let Ok(entries) = fs::read_dir(runtime_np2_dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let src_path = np2_source_dir.join(fname);
+        if !src_path.is_file() || is_conflicting_expansion_rom_for_model(fname, model_family) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn sync_runtime_np2_dir(
+    np2_source_dir: &Path,
+    runtime_np2_dir: &Path,
+    model_family: Pc98ModelFamily,
+) {
+    let Ok(entries) = fs::read_dir(np2_source_dir) else {
+        return;
+    };
+    for src_path in entries.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+        let Some(fname) = src_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if is_conflicting_expansion_rom_for_model(fname, model_family) {
+            continue;
+        }
+        let dst_path = runtime_np2_dir.join(fname);
+        if file_needs_copy(&src_path, &dst_path) {
+            let _ = fs::copy(&src_path, &dst_path);
+        }
+    }
+}
+
 /// Prepares the PC-98 system directory inside `base_dir` for `model`.
 /// All user-supplied ROM files in `<base_dir>/system/np2kai` are preserved intact.
 /// Returns the model-specific runtime system root (`<base_dir>/runtime_system/<model_slug>`) whose
@@ -121,30 +227,13 @@ pub fn prepare_system_dir_in(
     fs::create_dir_all(&save_dir)
         .with_context(|| format!("Failed to create PC-98 saves dir {:?}", save_dir))?;
 
-    // 1. Seed default.ttf in source dir if missing
-    let default_ttf = np2_source_dir.join("default.ttf");
-    if !default_ttf.exists() {
-        let _ = fs::write(&default_ttf, EMBEDDED_JP_FONT);
-    }
-
-    // 2. Opportunistically seed FONT.ROM / font.bmp / sound.rom / BIOS ROMs if missing (never overwrites or deletes)
+    seed_embedded_assets(&np2_source_dir);
     if seed_from_host {
         seed_optional_rom_files(&np2_source_dir);
     }
 
-    // 3. Seed authentic NP2 floppy stepper motor seek WAV samples if missing
-    let fddseek_wav = np2_source_dir.join("fddseek.wav");
-    if !fddseek_wav.exists() {
-        let _ = fs::write(&fddseek_wav, EMBEDDED_FDDSEEK_WAV);
-    }
-    let fddseek1_wav = np2_source_dir.join("fddseek1.wav");
-    if !fddseek1_wav.exists() {
-        let _ = fs::write(&fddseek1_wav, EMBEDDED_FDDSEEK1_WAV);
-    }
-
-    // 4. Construct a model-specific runtime directory that exposes only compatible ROMs
-    // while keeping every user file in `np2_source_dir` completely untouched.
     let model_slug = sanitize_model_dir_slug(model);
+    let model_family = Pc98ModelFamily::from_model(model);
     let runtime_sys_dir = base_dir.join("runtime_system").join(&model_slug);
     let runtime_np2_dir = runtime_sys_dir.join("np2kai");
     fs::create_dir_all(&runtime_np2_dir).with_context(|| {
@@ -154,127 +243,50 @@ pub fn prepare_system_dir_in(
         )
     })?;
 
-    // Clean any previously synced files in the owned runtime directory that are incompatible or stale
-    if let Ok(entries) = fs::read_dir(&runtime_np2_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let src_path = np2_source_dir.join(fname);
-            if !src_path.is_file() || is_conflicting_expansion_rom_for_model(fname, model) {
-                let _ = fs::remove_file(&path);
-            }
-        }
-    }
-
-    // Sync compatible files from `np2_source_dir` into `runtime_np2_dir`
-    if let Ok(entries) = fs::read_dir(&np2_source_dir) {
-        for entry in entries.flatten() {
-            let src_path = entry.path();
-            if !src_path.is_file() {
-                continue;
-            }
-            let Some(fname) = src_path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if is_conflicting_expansion_rom_for_model(fname, model) {
-                continue;
-            }
-            let dst_path = runtime_np2_dir.join(fname);
-            let needs_copy = match (fs::metadata(&src_path), fs::metadata(&dst_path)) {
-                (Ok(src_m), Ok(dst_m)) => src_m.len() != dst_m.len(),
-                (Ok(_), Err(_)) => true,
-                _ => false,
-            };
-            if needs_copy {
-                let _ = fs::copy(&src_path, &dst_path);
-            }
-        }
-    }
+    clean_runtime_np2_dir(&np2_source_dir, &runtime_np2_dir, model_family);
+    sync_runtime_np2_dir(&np2_source_dir, &runtime_np2_dir, model_family);
 
     Ok(runtime_sys_dir)
 }
 
-fn seed_optional_rom_files(np2_dir: &Path) {
+fn optional_rom_candidate_dirs(np2_dir: &Path) -> Vec<PathBuf> {
     let mut candidate_dirs = vec![np2_dir.to_path_buf()];
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home);
-        candidate_dirs.push(home_path.join("Games/NekoProject2"));
-        candidate_dirs.push(home_path.join("Games/NekoProject2/np21w-0.86-rev92/bin"));
-        candidate_dirs.push(home_path.join(".config/retroarch/system/np2kai"));
-        candidate_dirs.push(home_path.join(".config/np2kai"));
-        candidate_dirs.push(home_path.join(".config/xnp2"));
+        candidate_dirs.extend([
+            home_path.join("Games/NekoProject2"),
+            home_path.join("Games/NekoProject2/np21w-0.86-rev92/bin"),
+            home_path.join(".config/retroarch/system/np2kai"),
+            home_path.join(".config/np2kai"),
+            home_path.join(".config/xnp2"),
+        ]);
     }
+    candidate_dirs
+}
 
-    let rom_filenames = [
-        ("FONT.ROM", "FONT.ROM"),
-        ("font.rom", "font.rom"),
-        ("font.bmp", "font.bmp"),
-        ("font.tmp", "font.bmp"),
-        ("bios.rom", "bios.rom"),
-        ("BIOS.ROM", "bios.rom"),
-        ("sound.rom", "sound.rom"),
-        ("SOUND.ROM", "sound.rom"),
-        ("itf.rom", "itf.rom"),
-        ("ITF.ROM", "itf.rom"),
-        ("fddseek.wav", "fddseek.wav"),
-        ("FDDSEEK.WAV", "fddseek.wav"),
-        ("fddseek1.wav", "fddseek1.wav"),
-        ("FDDSEEK1.WAV", "fddseek1.wav"),
-        ("2608_bd.wav", "2608_bd.wav"),
-        ("2608_sd.wav", "2608_sd.wav"),
-        ("2608_top.wav", "2608_top.wav"),
-        ("2608_hh.wav", "2608_hh.wav"),
-        ("2608_tom.wav", "2608_tom.wav"),
-        ("2608_rim.wav", "2608_rim.wav"),
-        ("bios_NEC_PC-98_2608_bd.wav", "2608_bd.wav"),
-        ("bios_NEC_PC-98_2608_sd.wav", "2608_sd.wav"),
-        ("bios_NEC_PC-98_2608_top.wav", "2608_top.wav"),
-        ("bios_NEC_PC-98_2608_hh.wav", "2608_hh.wav"),
-        ("bios_NEC_PC-98_2608_tom.wav", "2608_tom.wav"),
-        ("bios_NEC_PC-98_2608_rim.wav", "2608_rim.wav"),
-    ];
-
-    for dir in candidate_dirs {
-        if !dir.is_dir() {
+fn seed_rom_dir(src_dir: &Path, np2_dir: &Path) {
+    for &(src_name, dst_name) in OPTIONAL_ROM_FILENAMES {
+        let dst = np2_dir.join(dst_name);
+        if dst.exists() {
             continue;
         }
-        for &(src_name, dst_name) in &rom_filenames {
-            let dst = np2_dir.join(dst_name);
-            if dst.exists() {
-                continue;
-            }
-            let src = dir.join(src_name);
-            if src.is_file() {
-                if fs::copy(&src, &dst).is_ok() {
-                    tracing::info!("Seeded PC-98 system file {:?} from {:?}", dst, src);
-                }
-            }
+        let src = src_dir.join(src_name);
+        if src.is_file() && fs::copy(&src, &dst).is_ok() {
+            tracing::info!("Seeded PC-98 system file {:?} from {:?}", dst, src);
         }
     }
 }
 
-/// Ensures `np2kai_libretro.so` is present in `~/.local/share/michadame/pc98/cores/`,
-/// downloading and extracting it from the official Libretro buildbot if needed.
-pub fn ensure_np2kai_core(event_tx: Option<&Sender<Pc98Event>>) -> Result<PathBuf> {
-    let dir = cores_dir();
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("Failed to create cores directory {:?}", dir))?;
-
-    let target_so = dir.join("np2kai_libretro.so");
-    if target_so.is_file()
-        && fs::metadata(&target_so)
-            .map(|m| m.len() > 100_000)
-            .unwrap_or(false)
+fn seed_optional_rom_files(np2_dir: &Path) {
+    for dir in optional_rom_candidate_dirs(np2_dir)
+        .into_iter()
+        .filter(|d| d.is_dir())
     {
-        return Ok(target_so);
+        seed_rom_dir(&dir, np2_dir);
     }
+}
 
-    // Check if RetroArch or system libretro already has np2kai_libretro.so installed
+fn copy_local_np2kai_core(target_so: &Path) -> Option<PathBuf> {
     let mut local_candidates = vec![
         PathBuf::from("/usr/lib/libretro/np2kai_libretro.so"),
         PathBuf::from("/usr/lib64/libretro/np2kai_libretro.so"),
@@ -284,14 +296,15 @@ pub fn ensure_np2kai_core(event_tx: Option<&Sender<Pc98Event>>) -> Result<PathBu
             .push(PathBuf::from(home).join(".config/retroarch/cores/np2kai_libretro.so"));
     }
     for cand in local_candidates {
-        if cand.is_file() {
-            if fs::copy(&cand, &target_so).is_ok() {
-                set_executable(&target_so);
-                return Ok(target_so);
-            }
+        if cand.is_file() && fs::copy(&cand, target_so).is_ok() {
+            set_executable(target_so);
+            return Some(target_so.to_path_buf());
         }
     }
+    None
+}
 
+fn download_np2kai_core_zip(event_tx: Option<&Sender<Pc98Event>>) -> Result<Vec<u8>> {
     if let Some(tx) = event_tx {
         let _ = tx.send(Pc98Event::SyncProgress(
             "Downloading NP2kai PC-98 core from Libretro buildbot...".to_string(),
@@ -310,7 +323,30 @@ pub fn ensure_np2kai_core(event_tx: Option<&Sender<Pc98Event>>) -> Result<PathBu
         .take(25 * 1024 * 1024)
         .read_to_end(&mut zip_bytes)
         .context("Failed to read np2kai_libretro.so.zip stream")?;
+    Ok(zip_bytes)
+}
 
+/// Ensures `np2kai_libretro.so` is present in `~/.local/share/michadame/pc98/cores/`,
+/// downloading and extracting it from the official Libretro buildbot if needed.
+pub fn ensure_np2kai_core(event_tx: Option<&Sender<Pc98Event>>) -> Result<PathBuf> {
+    let dir = cores_dir();
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create cores directory {:?}", dir))?;
+
+    let target_so = dir.join("np2kai_libretro.so");
+    if target_so.is_file()
+        && fs::metadata(&target_so)
+            .map(|m| m.len() > 100_000)
+            .unwrap_or(false)
+    {
+        return Ok(target_so);
+    }
+
+    if let Some(copied) = copy_local_np2kai_core(&target_so) {
+        return Ok(copied);
+    }
+
+    let zip_bytes = download_np2kai_core_zip(event_tx)?;
     extract_core_zip(&zip_bytes, &target_so)?;
     Ok(target_so)
 }

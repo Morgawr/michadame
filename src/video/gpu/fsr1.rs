@@ -1,4 +1,8 @@
-use super::programs::VS_SRC;
+use super::geometry::TexDims;
+use super::programs::{
+    bind_fbo_color_texture, compile_program, configure_tex_2d_sampling, create_fullscreen_quad,
+    ShaderSourcePair, VS_SRC,
+};
 use eframe::glow::{self, HasContext};
 
 /// Default RCAS sharpening intensity on a 0.0..=1.0 scale (~AMD's 0.2-stop recommendation).
@@ -14,6 +18,103 @@ pub struct Fsr1RunInfo {
     pub run_count: u64,
 }
 
+/// Per-frame upscale request for `Fsr1Upscaler::upscale`.
+#[derive(Clone, Copy, Debug)]
+pub struct Fsr1UpscaleRequest {
+    pub input_tex: glow::Texture,
+    pub source: TexDims,
+    pub target: TexDims,
+    pub sharpness: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Fsr1PassPlan {
+    input_tex: glow::Texture,
+    output: TexDims,
+    run_easu: bool,
+    rcas_sharpness: f32,
+}
+
+#[derive(Clone, Copy)]
+struct RcasPassParams {
+    input_tex: glow::Texture,
+    sharpness: f32,
+    input_is_linear: bool,
+}
+
+struct SavedFsr1GlState {
+    draw_fbo: i32,
+    vao: i32,
+    viewport: [i32; 4],
+    blend_enabled: bool,
+}
+
+impl SavedFsr1GlState {
+    unsafe fn capture(gl: &glow::Context) -> Self {
+        let mut draw_fbo = [0i32; 1];
+        gl.get_parameter_i32_slice(glow::DRAW_FRAMEBUFFER_BINDING, &mut draw_fbo);
+        let vao = gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING);
+        let mut viewport = [0i32; 4];
+        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        let blend_enabled = gl.is_enabled(glow::BLEND);
+        gl.disable(glow::BLEND);
+        Self {
+            draw_fbo: draw_fbo[0],
+            vao,
+            viewport,
+            blend_enabled,
+        }
+    }
+
+    unsafe fn restore(self, gl: &glow::Context) {
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+        gl.use_program(None);
+
+        let fbo = std::num::NonZero::new(self.draw_fbo as u32)
+            .map(|nz| glow::Framebuffer::from(glow::NativeFramebuffer(nz)));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
+
+        let vao = std::num::NonZero::new(self.vao as u32)
+            .map(|nz| glow::VertexArray::from(glow::NativeVertexArray(nz)));
+        gl.bind_vertex_array(vao);
+
+        gl.viewport(
+            self.viewport[0],
+            self.viewport[1],
+            self.viewport[2],
+            self.viewport[3],
+        );
+        if self.blend_enabled {
+            gl.enable(glow::BLEND);
+        }
+    }
+}
+
+fn sanitize_sharpness(sharpness: f32) -> f32 {
+    if sharpness.is_finite() {
+        sharpness.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_FSR1_SHARPNESS
+    }
+}
+
+unsafe fn compile_bound_input_program(gl: &glow::Context, fragment: &'static str) -> glow::Program {
+    let prog = compile_program(
+        gl,
+        ShaderSourcePair {
+            vertex: VS_SRC,
+            fragment,
+        },
+    );
+    gl.use_program(Some(prog));
+    if let Some(loc) = gl.get_uniform_location(prog, "input_tex") {
+        gl.uniform_1_i32(Some(&loc), 1);
+    }
+    prog
+}
+
 struct Fsr1Gpu {
     easu_prog: glow::Program,
     easu_output_size_loc: Option<glow::UniformLocation>,
@@ -24,88 +125,44 @@ struct Fsr1Gpu {
     easu_tex: glow::Texture,
     rcas_fbo: glow::Framebuffer,
     rcas_tex: glow::Texture,
-    output_size: (u32, u32),
+    output_size: TexDims,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
 }
 
 impl Fsr1Gpu {
     unsafe fn new(gl: &glow::Context) -> Self {
-        let easu_src = include_str!("../shaders/fs_fsr1_easu.glsl");
-        let rcas_src = include_str!("../shaders/fs_fsr1_rcas.glsl");
-
-        let easu_prog = super::programs::compile_program(gl, VS_SRC, easu_src);
-        gl.use_program(Some(easu_prog));
-        if let Some(loc) = gl.get_uniform_location(easu_prog, "input_tex") {
-            gl.uniform_1_i32(Some(&loc), 1);
-        }
+        let easu_prog =
+            compile_bound_input_program(gl, include_str!("../shaders/fs_fsr1_easu.glsl"));
         let easu_output_size_loc = gl.get_uniform_location(easu_prog, "output_size");
 
-        let rcas_prog = super::programs::compile_program(gl, VS_SRC, rcas_src);
-        gl.use_program(Some(rcas_prog));
-        if let Some(loc) = gl.get_uniform_location(rcas_prog, "input_tex") {
-            gl.uniform_1_i32(Some(&loc), 1);
-        }
+        let rcas_prog =
+            compile_bound_input_program(gl, include_str!("../shaders/fs_fsr1_rcas.glsl"));
         let rcas_sharpness_loc = gl.get_uniform_location(rcas_prog, "rcas_sharpness");
         let rcas_input_is_linear_loc = gl.get_uniform_location(rcas_prog, "input_is_linear");
         gl.use_program(None);
 
-        let easu_tex = gl.create_texture().unwrap();
-        let easu_fbo = gl.create_framebuffer().unwrap();
-        let rcas_tex = gl.create_texture().unwrap();
-        let rcas_fbo = gl.create_framebuffer().unwrap();
-
-        let vao = gl.create_vertex_array().unwrap();
-        let vbo = gl.create_buffer().unwrap();
-
-        gl.bind_vertex_array(Some(vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-
-        let sq: [f32; 16] = [
-            -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        ];
-        gl.buffer_data_u8_slice(
-            glow::ARRAY_BUFFER,
-            bytemuck::cast_slice(&sq),
-            glow::STATIC_DRAW,
-        );
-
-        let stride = 4 * std::mem::size_of::<f32>() as i32;
-        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(
-            1,
-            2,
-            glow::FLOAT,
-            false,
-            stride,
-            2 * std::mem::size_of::<f32>() as i32,
-        );
-        gl.enable_vertex_attrib_array(1);
-        gl.bind_buffer(glow::ARRAY_BUFFER, None);
-        gl.bind_vertex_array(None);
-
+        let (vao, vbo) = create_fullscreen_quad(gl);
         Self {
             easu_prog,
             easu_output_size_loc,
             rcas_prog,
             rcas_sharpness_loc,
             rcas_input_is_linear_loc,
-            easu_fbo,
-            easu_tex,
-            rcas_fbo,
-            rcas_tex,
-            output_size: (0, 0),
+            easu_fbo: gl.create_framebuffer().unwrap(),
+            easu_tex: gl.create_texture().unwrap(),
+            rcas_fbo: gl.create_framebuffer().unwrap(),
+            rcas_tex: gl.create_texture().unwrap(),
+            output_size: TexDims::default(),
             vao,
             vbo,
         }
     }
 
-    unsafe fn ensure_targets(&mut self, gl: &glow::Context, out_w: u32, out_h: u32) {
-        if self.output_size == (out_w, out_h) {
+    unsafe fn ensure_targets(&mut self, gl: &glow::Context, output: TexDims) {
+        if self.output_size == output {
             return;
         }
-
         for &(tex, fbo) in &[
             (self.easu_tex, self.easu_fbo),
             (self.rcas_tex, self.rcas_fbo),
@@ -115,45 +172,70 @@ impl Fsr1Gpu {
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA16F as i32,
-                out_w as i32,
-                out_h as i32,
+                output.width as i32,
+                output.height as i32,
                 0,
                 glow::RGBA,
                 glow::HALF_FLOAT,
                 None,
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(tex),
-                0,
-            );
+            configure_tex_2d_sampling(gl, glow::LINEAR);
+            bind_fbo_color_texture(gl, fbo, tex);
         }
+        self.output_size = output;
+    }
 
-        self.output_size = (out_w, out_h);
+    unsafe fn run_easu(
+        &self,
+        gl: &glow::Context,
+        input_tex: glow::Texture,
+        output: TexDims,
+    ) -> glow::Texture {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.easu_fbo));
+        gl.use_program(Some(self.easu_prog));
+        gl.uniform_2_f32(
+            self.easu_output_size_loc.as_ref(),
+            output.width as f32,
+            output.height as f32,
+        );
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(input_tex));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        self.easu_tex
+    }
+
+    unsafe fn run_rcas(&self, gl: &glow::Context, pass: RcasPassParams) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.rcas_fbo));
+        gl.use_program(Some(self.rcas_prog));
+        gl.uniform_1_f32(self.rcas_sharpness_loc.as_ref(), pass.sharpness);
+        gl.uniform_1_i32(
+            self.rcas_input_is_linear_loc.as_ref(),
+            i32::from(pass.input_is_linear),
+        );
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(pass.input_tex));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    }
+
+    unsafe fn execute_plan(&mut self, gl: &glow::Context, plan: Fsr1PassPlan) -> glow::Texture {
+        self.ensure_targets(gl, plan.output);
+        gl.bind_vertex_array(Some(self.vao));
+        gl.viewport(0, 0, plan.output.width as i32, plan.output.height as i32);
+
+        let rcas_input_tex = if plan.run_easu {
+            self.run_easu(gl, plan.input_tex, plan.output)
+        } else {
+            plan.input_tex
+        };
+        self.run_rcas(
+            gl,
+            RcasPassParams {
+                input_tex: rcas_input_tex,
+                sharpness: plan.rcas_sharpness,
+                input_is_linear: !plan.run_easu,
+            },
+        );
+        self.rcas_tex
     }
 
     unsafe fn destroy(&self, gl: &glow::Context) {
@@ -187,130 +269,45 @@ impl Fsr1Upscaler {
         self.last_run
     }
 
-    pub fn get_upscaled_size(
-        &self,
-        width: u32,
-        height: u32,
-        target_width: u32,
-        target_height: u32,
-    ) -> (u32, u32) {
-        super::geometry::fsr1_size((width, height), (target_width, target_height))
+    pub fn get_upscaled_size(&self, source: TexDims, target: TexDims) -> (u32, u32) {
+        super::geometry::fsr1_size(source.as_tuple(), target.as_tuple())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn upscale(
         &mut self,
         gl: &glow::Context,
-        input_tex: glow::Texture,
-        width: u32,
-        height: u32,
-        target_width: u32,
-        target_height: u32,
-        sharpness: f32,
+        req: Fsr1UpscaleRequest,
     ) -> (glow::Texture, u32, u32) {
-        let (out_w, out_h) = self.get_upscaled_size(width, height, target_width, target_height);
-        if out_w == 0 || out_h == 0 || width == 0 || height == 0 {
-            return (input_tex, width, height);
+        let output = TexDims::from(self.get_upscaled_size(req.source, req.target));
+        let invalid = output.width == 0
+            || output.height == 0
+            || req.source.width == 0
+            || req.source.height == 0;
+        if invalid {
+            return (req.input_tex, req.source.width, req.source.height);
         }
 
-        let run_easu = out_w > width || out_h > height;
-        let rcas_sharpness = if sharpness.is_finite() {
-            sharpness.clamp(0.0, 1.0)
-        } else {
-            DEFAULT_FSR1_SHARPNESS
+        let plan = Fsr1PassPlan {
+            input_tex: req.input_tex,
+            output,
+            run_easu: output.width > req.source.width || output.height > req.source.height,
+            rcas_sharpness: sanitize_sharpness(req.sharpness),
         };
-
         unsafe {
-            // Save caller GL state before any lazy initialization or target allocation.
-            let mut current_fbo = [0i32; 1];
-            gl.get_parameter_i32_slice(glow::DRAW_FRAMEBUFFER_BINDING, &mut current_fbo);
-            let old_vao = gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING);
-            let mut old_viewport = [0i32; 4];
-            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut old_viewport);
-            let blend_enabled = gl.is_enabled(glow::BLEND);
-            gl.disable(glow::BLEND);
-
+            let saved = SavedFsr1GlState::capture(gl);
             let gpu = self.gpu.get_or_insert_with(|| Fsr1Gpu::new(gl));
-            gpu.ensure_targets(gl, out_w, out_h);
-
-            gl.bind_vertex_array(Some(gpu.vao));
-            gl.viewport(0, 0, out_w as i32, out_h as i32);
-
-            let rcas_input_tex = if run_easu {
-                // Pass 1: EASU (linear RGB -> perceptual sRGB at output resolution)
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gpu.easu_fbo));
-                gl.use_program(Some(gpu.easu_prog));
-                gl.uniform_2_f32(
-                    gpu.easu_output_size_loc.as_ref(),
-                    out_w as f32,
-                    out_h as f32,
-                );
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(input_tex));
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                gpu.easu_tex
-            } else {
-                input_tex
-            };
-
-            // Pass 2: RCAS (perceptual sRGB sharpening -> linear RGB output)
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gpu.rcas_fbo));
-            gl.use_program(Some(gpu.rcas_prog));
-            gl.uniform_1_f32(gpu.rcas_sharpness_loc.as_ref(), rcas_sharpness);
-            gl.uniform_1_i32(
-                gpu.rcas_input_is_linear_loc.as_ref(),
-                if run_easu { 0 } else { 1 },
-            );
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(rcas_input_tex));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            // Clean up texture bindings and restore caller GL state.
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-            gl.use_program(None);
-
-            if current_fbo[0] == 0 {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            } else {
-                gl.bind_framebuffer(
-                    glow::FRAMEBUFFER,
-                    Some(glow::Framebuffer::from(glow::NativeFramebuffer(
-                        std::num::NonZero::new(current_fbo[0] as u32).unwrap(),
-                    ))),
-                );
-            }
-
-            if old_vao == 0 {
-                gl.bind_vertex_array(None);
-            } else {
-                gl.bind_vertex_array(Some(glow::VertexArray::from(glow::NativeVertexArray(
-                    std::num::NonZero::new(old_vao as u32).unwrap(),
-                ))));
-            }
-
-            gl.viewport(
-                old_viewport[0],
-                old_viewport[1],
-                old_viewport[2],
-                old_viewport[3],
-            );
-
-            if blend_enabled {
-                gl.enable(glow::BLEND);
-            }
+            let out_tex = gpu.execute_plan(gl, plan);
+            saved.restore(gl);
 
             self.run_count = self.run_count.wrapping_add(1);
             self.last_run = Some(Fsr1RunInfo {
-                input_size: (width, height),
-                output_size: (out_w, out_h),
-                easu_ran: run_easu,
-                rcas_sharpness,
+                input_size: req.source.as_tuple(),
+                output_size: output.as_tuple(),
+                easu_ran: plan.run_easu,
+                rcas_sharpness: plan.rcas_sharpness,
                 run_count: self.run_count,
             });
-
-            (gpu.rcas_tex, out_w, out_h)
+            (out_tex, output.width, output.height)
         }
     }
 
@@ -320,5 +317,19 @@ impl Fsr1Upscaler {
                 gpu.destroy(gl);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_sharpness_clamps_and_replaces_non_finite() {
+        assert_eq!(sanitize_sharpness(0.5), 0.5);
+        assert_eq!(sanitize_sharpness(-1.0), 0.0);
+        assert_eq!(sanitize_sharpness(2.5), 1.0);
+        assert_eq!(sanitize_sharpness(f32::NAN), DEFAULT_FSR1_SHARPNESS);
+        assert_eq!(sanitize_sharpness(f32::INFINITY), DEFAULT_FSR1_SHARPNESS);
     }
 }

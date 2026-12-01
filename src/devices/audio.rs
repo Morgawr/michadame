@@ -130,6 +130,27 @@ impl AudioCaptureProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl PcmFormat {
+    fn ms_to_frames(self, ms: u32) -> usize {
+        ((self.sample_rate.max(1) as u64 * ms as u64) / 1000).max(1) as usize
+    }
+
+    #[cfg(any(feature = "ps5-remote-play", test))]
+    fn optional_ms_to_frames(self, ms: u32) -> usize {
+        if ms == 0 {
+            0
+        } else {
+            self.ms_to_frames(ms)
+        }
+    }
+}
+
 /// First-order high-precision IIR high-pass filter (~5 Hz cutoff) removing steady DC bias from
 /// capture hardware so silence never carries a non-zero offset that could click across transitions.
 struct DcBlocker {
@@ -140,9 +161,9 @@ struct DcBlocker {
 }
 
 impl DcBlocker {
-    fn new(sample_rate: u32, channels: u16) -> Self {
-        let ch = (channels as usize).max(1);
-        let sr = sample_rate.max(1) as f64;
+    fn new(format: PcmFormat) -> Self {
+        let ch = (format.channels as usize).max(1);
+        let sr = format.sample_rate.max(1) as f64;
         let pole = (-2.0 * std::f64::consts::PI * DC_BLOCKER_CUTOFF_HZ / sr).exp();
         Self {
             pole,
@@ -192,18 +213,122 @@ impl DcBlocker {
     }
 }
 
+pub(crate) struct LiveSourceControls {
+    pub statistics: Arc<PlaybackStatistics>,
+    pub audio_latency_ms: Arc<AtomicU64>,
+    pub capture_delay_ms: Arc<AtomicU64>,
+    pub stop_playback: Arc<AtomicBool>,
+    pub volume_bits: Arc<AtomicU32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveSourceConfig {
+    pub format: PcmFormat,
+    pub buffer_size: u32,
+}
+
+#[cfg(any(feature = "ps5-remote-play", test))]
+pub(crate) struct NetworkStreamTuning {
+    pub format: PcmFormat,
+    pub target_ms: u32,
+    pub adaptive_step_ms: u32,
+    pub max_adaptive_bonus_ms: u32,
+    pub min_max_drift_ms: u32,
+    pub live_target_ms: Option<Arc<AtomicU32>>,
+    pub effective_target_ms: Option<Arc<AtomicU32>>,
+}
+
+struct NetworkTargetState {
+    base_target_ms: u32,
+    adaptive_target_step_frames: usize,
+    adaptive_target_bonus_frames: usize,
+    max_adaptive_bonus_frames: usize,
+    live_target_ms: Option<Arc<AtomicU32>>,
+    effective_target_ms: Option<Arc<AtomicU32>>,
+}
+
+struct LiveSourceThresholds {
+    prebuffer_frames: usize,
+    rebuffer_frames: usize,
+    target_frames: usize,
+    network: NetworkTargetState,
+    max_drift_frames: usize,
+}
+
+struct RefillPlan {
+    step_fp: u64,
+    prime_frames: usize,
+    out_frames: usize,
+    total_read_frames: usize,
+}
+
+struct VolumeSmoother {
+    current_volume: f32,
+    slew_alpha: f32,
+}
+
+impl VolumeSmoother {
+    fn new(volume_bits: &AtomicU32, sample_rate: u32) -> Self {
+        Self {
+            current_volume: f32::from_bits(volume_bits.load(Ordering::Relaxed)),
+            // ~4 ms exponential smoothing time constant for zipper-free volume changes
+            slew_alpha: (1.0 / (0.004 * sample_rate.max(1) as f32)).clamp(0.0005, 1.0),
+        }
+    }
+
+    fn step(&mut self, volume_bits: &AtomicU32) {
+        let target_vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+        let diff = target_vol - self.current_volume;
+        if diff.abs() <= 1e-6 {
+            self.current_volume = target_vol;
+        } else {
+            self.current_volume += diff * self.slew_alpha;
+        }
+    }
+}
+
+struct ResamplerScratchSpec {
+    out_chunk_frames: usize,
+    channels: usize,
+    target_frames: usize,
+}
+
+struct ResamplerScratch {
+    staging_buf: Vec<f32>,
+    resample_hist: Vec<f32>,
+    ema_queued_frames: f64,
+    integral_trim: f64,
+    resample_pos_fp: u64,
+    resample_primed: bool,
+}
+
+impl ResamplerScratch {
+    fn new(spec: ResamplerScratchSpec) -> Self {
+        Self {
+            staging_buf: vec![0.0; (spec.out_chunk_frames + 16) * spec.channels],
+            resample_hist: vec![0.0; 4 * spec.channels],
+            ema_queued_frames: spec.target_frames as f64,
+            integral_trim: 0.0,
+            resample_pos_fp: 0,
+            resample_primed: false,
+        }
+    }
+}
+
+struct LatencyMetrics {
+    audio_latency_ms: Arc<AtomicU64>,
+    capture_delay_ms: Arc<AtomicU64>,
+}
+
 pub(crate) struct LiveSource {
     statistics: Arc<PlaybackStatistics>,
     consumer: Consumer<f32>,
     channels: u16,
     sample_rate: u32,
-    audio_latency_ms: Arc<AtomicU64>,
-    capture_delay_ms: Arc<AtomicU64>,
+    latency: LatencyMetrics,
     stop_playback: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU32>,
-    current_volume: f32,
-    volume_slew_alpha: f32,
-    staging_buf: Vec<f32>,
+    volume: VolumeSmoother,
     local_buf: Vec<f32>,
     local_idx: usize,
     valid_len: usize,
@@ -212,20 +337,11 @@ pub(crate) struct LiveSource {
     prebuffer_frames: usize,
     rebuffer_frames: usize,
     target_frames: usize,
-    base_target_ms: u32,
-    adaptive_target_step_frames: usize,
-    adaptive_target_bonus_frames: usize,
-    max_adaptive_bonus_frames: usize,
-    live_target_ms: Option<Arc<AtomicU32>>,
-    effective_target_ms: Option<Arc<AtomicU32>>,
+    network: NetworkTargetState,
     max_drift_frames: usize,
     adaptive_resampling: bool,
-    ema_queued_frames: f64,
-    integral_trim: f64,
     resample_step: f64,
-    resample_pos_fp: u64,
-    resample_hist: Vec<f32>,
-    resample_primed: bool,
+    scratch: ResamplerScratch,
     last_output_frame: Vec<f32>,
     declick_next_audio: bool,
 }
@@ -246,19 +362,13 @@ impl Iterator for LiveSource {
         }
 
         if channel == 0 {
-            let target_vol = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
-            let diff = target_vol - self.current_volume;
-            if diff.abs() <= 1e-6 {
-                self.current_volume = target_vol;
-            } else {
-                self.current_volume += diff * self.volume_slew_alpha;
-            }
+            self.volume.step(&self.volume_bits);
         }
 
         let raw_sample = self.local_buf[self.local_idx];
         self.last_output_frame[channel] = raw_sample;
         self.local_idx += 1;
-        Some(raw_sample * self.current_volume)
+        Some(raw_sample * self.volume.current_volume)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -270,91 +380,180 @@ impl Iterator for LiveSource {
     }
 }
 
-impl LiveSource {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        statistics: Arc<PlaybackStatistics>,
-        consumer: Consumer<f32>,
-        channels: u16,
-        sample_rate: u32,
-        buffer_size: u32,
-        audio_latency_ms: Arc<AtomicU64>,
-        capture_delay_ms: Arc<AtomicU64>,
-        stop_playback: Arc<AtomicBool>,
-        volume_bits: Arc<AtomicU32>,
-    ) -> Self {
-        let channels = channels.max(1);
-        let ch = channels as usize;
-        let sr = sample_rate.max(1) as usize;
-        let ring_capacity_frames = (consumer.buffer().capacity() / ch).max(1);
+fn compute_capture_thresholds(
+    config: LiveSourceConfig,
+    ring_capacity_frames: usize,
+) -> LiveSourceThresholds {
+    let sr = config.format.sample_rate.max(1) as usize;
+    let capture_period_frames = (config.buffer_size as usize).max(1);
+    // CPAL's Linux ALSA backend uses a 25 ms output period by default (`sr / 40`), pulling an
+    // entire 25 ms burst synchronously in one callback. Prebuffering `P + C + margin` ensures
+    // the trough at the end of any output callback stays strictly positive across all beat
+    // phases between capture periods and playback callbacks.
+    let output_burst_frames = (sr / 40).max(1);
+    let jitter_margin_frames = (sr * 15 / 1000).max(1);
+    let max_safe_prebuffer = (ring_capacity_frames / 2).max(1);
+    let prebuffer_frames = (capture_period_frames + output_burst_frames + jitter_margin_frames)
+        .min(max_safe_prebuffer);
+    let target_frames = (jitter_margin_frames + (capture_period_frames + output_burst_frames) / 2)
+        .min(prebuffer_frames)
+        .max(1);
+    let desired_max_drift =
+        (sr * 150 / 1000).max(prebuffer_frames + capture_period_frames * 2 + output_burst_frames);
+    let max_drift_frames = desired_max_drift
+        .min(ring_capacity_frames.saturating_sub(capture_period_frames))
+        .max(prebuffer_frames + 1);
 
-        let declick_frames =
-            ((sr as f64 * AUDIO_DECLICK_DURATION.as_secs_f64()).round() as usize).max(1);
-        let out_chunk_frames = (sr / 200).max(declick_frames).max(256);
-
-        let capture_period_frames = (buffer_size as usize).max(1);
-        // CPAL's Linux ALSA backend uses a 25 ms output period by default (`sr / 40`), pulling an
-        // entire 25 ms burst synchronously in one callback. Prebuffering `P + C + margin` ensures
-        // the trough at the end of any output callback stays strictly positive across all beat
-        // phases between capture periods and playback callbacks.
-        let output_burst_frames = (sr / 40).max(1);
-        let jitter_margin_frames = (sr * 15 / 1000).max(1);
-
-        let max_safe_prebuffer = (ring_capacity_frames / 2).max(1);
-        let prebuffer_frames = (capture_period_frames + output_burst_frames + jitter_margin_frames)
-            .min(max_safe_prebuffer);
-        let target_frames = (jitter_margin_frames
-            + (capture_period_frames + output_burst_frames) / 2)
-            .min(prebuffer_frames)
-            .max(1);
-        let desired_max_drift = (sr * 150 / 1000)
-            .max(prebuffer_frames + capture_period_frames * 2 + output_burst_frames);
-        let max_drift_frames = desired_max_drift
-            .min(ring_capacity_frames.saturating_sub(capture_period_frames))
-            .max(prebuffer_frames + 1);
-
-        let adaptive_resampling = prebuffer_frames >= 8 && ring_capacity_frames >= 16;
-        let initial_vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-        // ~4 ms exponential smoothing time constant for zipper-free volume changes
-        let volume_slew_alpha = (1.0 / (0.004 * sr as f32)).clamp(0.0005, 1.0);
-
-        Self {
-            statistics,
-            consumer,
-            channels,
-            sample_rate: sample_rate.max(1),
-            audio_latency_ms,
-            capture_delay_ms,
-            stop_playback,
-            volume_bits,
-            current_volume: initial_vol,
-            volume_slew_alpha,
-            staging_buf: vec![0.0; (out_chunk_frames + 16) * ch],
-            local_buf: vec![0.0; out_chunk_frames * ch],
-            local_idx: 0,
-            valid_len: 0,
-            buffering: true,
-            has_started_playback: false,
-            prebuffer_frames,
-            rebuffer_frames: prebuffer_frames,
-            target_frames,
+    LiveSourceThresholds {
+        prebuffer_frames,
+        rebuffer_frames: prebuffer_frames,
+        target_frames,
+        network: NetworkTargetState {
             base_target_ms: 0,
             adaptive_target_step_frames: 0,
             adaptive_target_bonus_frames: 0,
             max_adaptive_bonus_frames: 0,
             live_target_ms: None,
             effective_target_ms: None,
-            max_drift_frames,
+        },
+        max_drift_frames,
+    }
+}
+
+#[cfg(any(feature = "ps5-remote-play", test))]
+fn compute_network_thresholds(
+    tuning: NetworkStreamTuning,
+    ring_capacity_frames: usize,
+) -> LiveSourceThresholds {
+    let fmt = tuning.format;
+    let base_target_ms = tuning.target_ms.clamp(40, 250);
+    let max_safe_prebuffer = (ring_capacity_frames / 2).max(1);
+    let prebuffer_frames = fmt.ms_to_frames(base_target_ms).min(max_safe_prebuffer);
+    let rebuffer_ms = (base_target_ms / 2).clamp(40, 65).min(base_target_ms);
+    let rebuffer_frames = fmt.ms_to_frames(rebuffer_ms).min(prebuffer_frames).max(1);
+    let adaptive_target_step_frames = fmt.optional_ms_to_frames(tuning.adaptive_step_ms);
+    let max_adaptive_bonus_frames = fmt.optional_ms_to_frames(tuning.max_adaptive_bonus_ms);
+    let desired_drift_ms = tuning
+        .min_max_drift_ms
+        .max(base_target_ms + tuning.max_adaptive_bonus_ms + 140);
+    let max_drift_frames = fmt
+        .ms_to_frames(desired_drift_ms)
+        .min(ring_capacity_frames.saturating_sub(fmt.ms_to_frames(20)))
+        .max(prebuffer_frames + max_adaptive_bonus_frames + 1);
+
+    if let Some(ref eff) = tuning.effective_target_ms {
+        eff.store(base_target_ms, Ordering::Relaxed);
+    }
+    LiveSourceThresholds {
+        prebuffer_frames,
+        rebuffer_frames,
+        target_frames: prebuffer_frames,
+        network: NetworkTargetState {
+            base_target_ms,
+            adaptive_target_step_frames,
+            adaptive_target_bonus_frames: 0,
+            max_adaptive_bonus_frames,
+            live_target_ms: tuning.live_target_ms,
+            effective_target_ms: tuning.effective_target_ms,
+        },
+        max_drift_frames,
+    }
+}
+
+fn compute_out_chunk_frames(sample_rate: u32) -> usize {
+    let sr = sample_rate.max(1) as usize;
+    let declick_frames =
+        ((sr as f64 * AUDIO_DECLICK_DURATION.as_secs_f64()).round() as usize).max(1);
+    (sr / 200).max(declick_frames).max(256)
+}
+
+struct LiveSourceInitParts {
+    channels: u16,
+    sample_rate: u32,
+    volume: VolumeSmoother,
+    local_buf: Vec<f32>,
+    adaptive_resampling: bool,
+    scratch: ResamplerScratch,
+    last_output_frame: Vec<f32>,
+}
+
+impl LiveSourceInitParts {
+    fn new(
+        consumer: &Consumer<f32>,
+        format: PcmFormat,
+        thresholds: &LiveSourceThresholds,
+        volume_bits: &AtomicU32,
+    ) -> Self {
+        let channels = format.channels.max(1);
+        let ch = channels as usize;
+        let sample_rate = format.sample_rate.max(1);
+        let ring_capacity_frames = (consumer.buffer().capacity() / ch).max(1);
+        let out_chunk_frames = compute_out_chunk_frames(sample_rate);
+        let adaptive_resampling = thresholds.prebuffer_frames >= 8 && ring_capacity_frames >= 16;
+        let scratch = ResamplerScratch::new(ResamplerScratchSpec {
+            out_chunk_frames,
+            channels: ch,
+            target_frames: thresholds.target_frames,
+        });
+        Self {
+            channels,
+            sample_rate,
+            volume: VolumeSmoother::new(volume_bits, sample_rate),
+            local_buf: vec![0.0; out_chunk_frames * ch],
             adaptive_resampling,
-            ema_queued_frames: target_frames as f64,
-            integral_trim: 0.0,
-            resample_step: 1.0,
-            resample_pos_fp: 0,
-            resample_hist: vec![0.0; 4 * ch],
-            resample_primed: false,
+            scratch,
             last_output_frame: vec![0.0; ch],
+        }
+    }
+}
+
+impl LiveSource {
+    fn from_parts(
+        consumer: Consumer<f32>,
+        format: PcmFormat,
+        thresholds: LiveSourceThresholds,
+        controls: LiveSourceControls,
+    ) -> Self {
+        let init = LiveSourceInitParts::new(&consumer, format, &thresholds, &controls.volume_bits);
+        Self {
+            statistics: controls.statistics,
+            consumer,
+            channels: init.channels,
+            sample_rate: init.sample_rate,
+            latency: LatencyMetrics {
+                audio_latency_ms: controls.audio_latency_ms,
+                capture_delay_ms: controls.capture_delay_ms,
+            },
+            stop_playback: controls.stop_playback,
+            volume_bits: controls.volume_bits,
+            volume: init.volume,
+            local_buf: init.local_buf,
+            local_idx: 0,
+            valid_len: 0,
+            buffering: true,
+            has_started_playback: false,
+            prebuffer_frames: thresholds.prebuffer_frames,
+            rebuffer_frames: thresholds.rebuffer_frames,
+            target_frames: thresholds.target_frames,
+            network: thresholds.network,
+            max_drift_frames: thresholds.max_drift_frames,
+            adaptive_resampling: init.adaptive_resampling,
+            resample_step: 1.0,
+            scratch: init.scratch,
+            last_output_frame: init.last_output_frame,
             declick_next_audio: true,
         }
+    }
+
+    pub(crate) fn new(
+        consumer: Consumer<f32>,
+        config: LiveSourceConfig,
+        controls: LiveSourceControls,
+    ) -> Self {
+        let ch = config.format.channels.max(1) as usize;
+        let ring_capacity_frames = (consumer.buffer().capacity() / ch).max(1);
+        let thresholds = compute_capture_thresholds(config, ring_capacity_frames);
+        Self::from_parts(consumer, config.format, thresholds, controls)
     }
 
     /// Creates a `LiveSource` tuned for jittery UDP network streams (such as PS5 Remote Play):
@@ -367,103 +566,21 @@ impl LiveSource {
     ///   the PI resampler rebuild the full cushion inaudibly instead of holding long silence.
     /// - Wide drift ceiling (`max_drift_ms`) so temporary catch-up bursts drain via adaptive
     ///   resampling instead of hard-dropping audio frames.
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(any(feature = "ps5-remote-play", test))]
     pub(crate) fn new_network_stream(
-        statistics: Arc<PlaybackStatistics>,
         consumer: Consumer<f32>,
-        channels: u16,
-        sample_rate: u32,
-        target_ms: u32,
-        adaptive_step_ms: u32,
-        max_adaptive_bonus_ms: u32,
-        min_max_drift_ms: u32,
-        live_target_ms: Option<Arc<AtomicU32>>,
-        effective_target_ms: Option<Arc<AtomicU32>>,
-        audio_latency_ms: Arc<AtomicU64>,
-        capture_delay_ms: Arc<AtomicU64>,
-        stop_playback: Arc<AtomicBool>,
-        volume_bits: Arc<AtomicU32>,
+        tuning: NetworkStreamTuning,
+        controls: LiveSourceControls,
     ) -> Self {
-        let channels = channels.max(1);
-        let ch = channels as usize;
-        let sr = sample_rate.max(1) as usize;
+        let format = tuning.format;
+        let ch = format.channels.max(1) as usize;
         let ring_capacity_frames = (consumer.buffer().capacity() / ch).max(1);
-
-        let ms_to_frames = |ms: u32| -> usize { ((sr as u64 * ms as u64) / 1000).max(1) as usize };
-        let base_target_ms = target_ms.clamp(40, 250);
-        let max_safe_prebuffer = (ring_capacity_frames / 2).max(1);
-
-        let prebuffer_frames = ms_to_frames(base_target_ms).min(max_safe_prebuffer);
-        let target_frames = prebuffer_frames;
-        let rebuffer_ms = (base_target_ms / 2).clamp(40, 65).min(base_target_ms);
-        let rebuffer_frames = ms_to_frames(rebuffer_ms).min(prebuffer_frames).max(1);
-        let adaptive_target_step_frames = if adaptive_step_ms == 0 {
-            0
-        } else {
-            ms_to_frames(adaptive_step_ms)
-        };
-        let max_adaptive_bonus_frames = if max_adaptive_bonus_ms == 0 {
-            0
-        } else {
-            ms_to_frames(max_adaptive_bonus_ms)
-        };
-        let desired_drift_ms = min_max_drift_ms.max(base_target_ms + max_adaptive_bonus_ms + 140);
-        let max_drift_frames = ms_to_frames(desired_drift_ms)
-            .min(ring_capacity_frames.saturating_sub(ms_to_frames(20)))
-            .max(prebuffer_frames + max_adaptive_bonus_frames + 1);
-
-        if let Some(ref eff) = effective_target_ms {
-            eff.store(base_target_ms, Ordering::Relaxed);
-        }
-
-        let declick_frames =
-            ((sr as f64 * AUDIO_DECLICK_DURATION.as_secs_f64()).round() as usize).max(1);
-        let out_chunk_frames = (sr / 200).max(declick_frames).max(256);
-        let adaptive_resampling = prebuffer_frames >= 8 && ring_capacity_frames >= 16;
-        let initial_vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-        let volume_slew_alpha = (1.0 / (0.004 * sr as f32)).clamp(0.0005, 1.0);
-
-        Self {
-            statistics,
-            consumer,
-            channels,
-            sample_rate: sample_rate.max(1),
-            audio_latency_ms,
-            capture_delay_ms,
-            stop_playback,
-            volume_bits,
-            current_volume: initial_vol,
-            volume_slew_alpha,
-            staging_buf: vec![0.0; (out_chunk_frames + 16) * ch],
-            local_buf: vec![0.0; out_chunk_frames * ch],
-            local_idx: 0,
-            valid_len: 0,
-            buffering: true,
-            has_started_playback: false,
-            prebuffer_frames,
-            rebuffer_frames,
-            target_frames,
-            base_target_ms,
-            adaptive_target_step_frames,
-            adaptive_target_bonus_frames: 0,
-            max_adaptive_bonus_frames,
-            live_target_ms,
-            effective_target_ms,
-            max_drift_frames,
-            adaptive_resampling,
-            ema_queued_frames: target_frames as f64,
-            integral_trim: 0.0,
-            resample_step: 1.0,
-            resample_pos_fp: 0,
-            resample_hist: vec![0.0; 4 * ch],
-            resample_primed: false,
-            last_output_frame: vec![0.0; ch],
-            declick_next_audio: true,
-        }
+        let thresholds = compute_network_thresholds(tuning, ring_capacity_frames);
+        Self::from_parts(consumer, format, thresholds, controls)
     }
 
     fn sync_network_target_from_atomic(&mut self) {
-        let Some(ref live) = self.live_target_ms else {
+        let Some(ref live) = self.network.live_target_ms else {
             return;
         };
         let requested = live.load(Ordering::Relaxed);
@@ -471,36 +588,43 @@ impl LiveSource {
             return;
         }
         let clamped_ms = requested.clamp(40, 250);
-        if clamped_ms == self.base_target_ms {
+        if clamped_ms == self.network.base_target_ms {
             return;
         }
-        self.base_target_ms = clamped_ms;
-        self.adaptive_target_bonus_frames = 0;
+        self.network.base_target_ms = clamped_ms;
+        self.network.adaptive_target_bonus_frames = 0;
         self.recompute_network_thresholds();
     }
 
     fn recompute_network_thresholds(&mut self) {
         let ch = self.channels as usize;
-        let sr = self.sample_rate.max(1) as usize;
+        let fmt = PcmFormat {
+            sample_rate: self.sample_rate.max(1),
+            channels: self.channels,
+        };
         let ring_capacity_frames = (self.consumer.buffer().capacity() / ch).max(1);
-        let ms_to_frames = |ms: u32| -> usize { ((sr as u64 * ms as u64) / 1000).max(1) as usize };
 
         let max_safe_target = ring_capacity_frames.saturating_mul(2) / 5;
-        let base_frames = ms_to_frames(self.base_target_ms).min(max_safe_target.max(1));
-        let effective_frames =
-            (base_frames + self.adaptive_target_bonus_frames).min(max_safe_target.max(base_frames));
+        let base_frames = fmt
+            .ms_to_frames(self.network.base_target_ms)
+            .min(max_safe_target.max(1));
+        let effective_frames = (base_frames + self.network.adaptive_target_bonus_frames)
+            .min(max_safe_target.max(base_frames));
         self.prebuffer_frames = effective_frames;
         self.target_frames = effective_frames;
-        let effective_ms = ((effective_frames as u64 * 1000) / sr as u64).max(1) as u32;
+        let effective_ms =
+            ((effective_frames as u64 * 1000) / fmt.sample_rate as u64).max(1) as u32;
         let rebuffer_ms = (effective_ms / 2).clamp(40, 65).min(effective_ms);
-        self.rebuffer_frames = ms_to_frames(rebuffer_ms).min(effective_frames).max(1);
-        let desired_drift_frames =
-            effective_frames + ms_to_frames(160).max(self.max_adaptive_bonus_frames);
+        self.rebuffer_frames = fmt.ms_to_frames(rebuffer_ms).min(effective_frames).max(1);
+        let desired_drift_frames = effective_frames
+            + fmt
+                .ms_to_frames(160)
+                .max(self.network.max_adaptive_bonus_frames);
         self.max_drift_frames = desired_drift_frames
-            .max(ms_to_frames(300))
-            .min(ring_capacity_frames.saturating_sub(ms_to_frames(20)))
+            .max(fmt.ms_to_frames(300))
+            .min(ring_capacity_frames.saturating_sub(fmt.ms_to_frames(20)))
             .max(effective_frames + 1);
-        if let Some(ref eff) = self.effective_target_ms {
+        if let Some(ref eff) = self.network.effective_target_ms {
             eff.store(effective_ms, Ordering::Relaxed);
         }
     }
@@ -516,194 +640,231 @@ impl LiveSource {
         let sr = self.sample_rate as f64;
         let dt = out_frames as f64 / sr;
         let alpha = dt / (0.5 + dt);
-        self.ema_queued_frames += alpha * (mid_queued_frames - self.ema_queued_frames);
+        self.scratch.ema_queued_frames +=
+            alpha * (mid_queued_frames - self.scratch.ema_queued_frames);
 
-        let err_sec = (self.ema_queued_frames - self.target_frames as f64) / sr;
+        let err_sec = (self.scratch.ema_queued_frames - self.target_frames as f64) / sr;
         // Overdamped PI loop (`zeta > 1.2`) tracking hardware crystal skew with zero overshoot
         // or audible pitch modulation.
         const KP: f64 = 0.12;
         const KI: f64 = 0.0025;
 
-        self.integral_trim = (self.integral_trim + KI * err_sec * dt)
+        self.scratch.integral_trim = (self.scratch.integral_trim + KI * err_sec * dt)
             .clamp(-MAX_ADAPTIVE_RATE_TRIM, MAX_ADAPTIVE_RATE_TRIM);
-        let trim = (KP * err_sec + self.integral_trim)
+        let trim = (KP * err_sec + self.scratch.integral_trim)
             .clamp(-MAX_ADAPTIVE_RATE_TRIM, MAX_ADAPTIVE_RATE_TRIM);
         self.resample_step = 1.0 + trim;
+    }
+
+    fn publish_refill_telemetry(&self, queued_frames: usize) {
+        // Publish once per refill, never per sample; no locks or allocations.
+        self.statistics
+            .queued_frames
+            .store(queued_frames as u64, Ordering::Relaxed);
+        let ring_buffer_ms = (queued_frames as f64 / self.sample_rate as f64 * 1000.0) as u64;
+        let capture_ms = self.latency.capture_delay_ms.load(Ordering::Relaxed);
+        // Heuristic for playback latency: Rodio/CPAL usually buffers 2-3 periods (~20ms baseline).
+        let playback_ms = 20;
+        self.latency
+            .audio_latency_ms
+            .store(capture_ms + ring_buffer_ms + playback_ms, Ordering::Relaxed);
+    }
+
+    fn drop_excess_drift_frames(&mut self, queued_frames: &mut usize) -> bool {
+        if *queued_frames <= self.max_drift_frames {
+            return false;
+        }
+        let channels = self.channels as usize;
+        let keep_frames = self.prebuffer_frames.min(*queued_frames);
+        let drop_frames = queued_frames.saturating_sub(keep_frames);
+        if drop_frames == 0 {
+            return false;
+        }
+        let Ok(chunk) = self.consumer.read_chunk(drop_frames * channels) else {
+            return false;
+        };
+        chunk.commit_all();
+        self.statistics
+            .drift_dropped_frames
+            .fetch_add(drop_frames as u64, Ordering::Relaxed);
+        *queued_frames -= drop_frames;
+        self.scratch.resample_primed = false;
+        self.scratch.resample_pos_fp = 0;
+        self.scratch.ema_queued_frames = self.target_frames as f64;
+        true
+    }
+
+    fn ensure_buffering_ready(&mut self, queued_frames: usize) -> bool {
+        if !self.buffering {
+            return true;
+        }
+        let required_frames = if self.has_started_playback {
+            self.rebuffer_frames
+        } else {
+            self.prebuffer_frames
+        };
+        if queued_frames < required_frames {
+            self.emit_silence_or_fade_out(self.has_started_playback);
+            return false;
+        }
+        self.buffering = false;
+        self.scratch.ema_queued_frames = if self.rebuffer_frames < self.target_frames {
+            queued_frames as f64
+        } else {
+            self.target_frames as f64
+        };
+        true
+    }
+
+    fn compute_refill_plan(&self, queued_frames: usize) -> Option<RefillPlan> {
+        let channels = self.channels as usize;
+        let out_chunk_frames = (self.local_buf.len() / channels).max(1);
+        let step_fp = self.current_step_fp();
+        let prime_frames = if self.adaptive_resampling && !self.scratch.resample_primed {
+            3
+        } else {
+            0
+        };
+        if queued_frames < prime_frames {
+            return None;
+        }
+        let max_staging_frames = self.scratch.staging_buf.len() / channels;
+        let avail_after_prime =
+            (queued_frames - prime_frames).min(max_staging_frames.saturating_sub(prime_frames));
+        let out_frames = if self.adaptive_resampling {
+            let numer = ((avail_after_prime as u64 + 1) << 32)
+                .saturating_sub(1)
+                .saturating_sub(self.scratch.resample_pos_fp);
+            ((numer / step_fp) as usize).min(out_chunk_frames)
+        } else {
+            avail_after_prime.min(out_chunk_frames)
+        };
+        if out_frames == 0 {
+            return None;
+        }
+        let shift_frames = if self.adaptive_resampling {
+            ((self.scratch.resample_pos_fp + out_frames as u64 * step_fp) >> 32) as usize
+        } else {
+            out_frames
+        };
+        Some(RefillPlan {
+            step_fp,
+            prime_frames,
+            out_frames,
+            total_read_frames: prime_frames + shift_frames,
+        })
+    }
+
+    fn read_ring_into_target_buf(&mut self, total_read_samples: usize) -> bool {
+        if total_read_samples == 0 {
+            return true;
+        }
+        let Ok(chunk) = self.consumer.read_chunk(total_read_samples) else {
+            return false;
+        };
+        let (s1, s2) = chunk.as_slices();
+        let l1 = s1.len();
+        let dst = if self.adaptive_resampling {
+            &mut self.scratch.staging_buf
+        } else {
+            &mut self.local_buf
+        };
+        dst[..l1].copy_from_slice(s1);
+        if !s2.is_empty() {
+            dst[l1..total_read_samples].copy_from_slice(s2);
+        }
+        chunk.commit_all();
+        true
+    }
+
+    fn prime_resample_history(&mut self) {
+        let channels = self.channels as usize;
+        let (f0, rest) = self.scratch.staging_buf.split_at(channels);
+        let (f1, rest2) = rest.split_at(channels);
+        let f2 = &rest2[..channels];
+        self.scratch.resample_hist[0..channels].copy_from_slice(f0);
+        self.scratch.resample_hist[channels..2 * channels].copy_from_slice(f0);
+        self.scratch.resample_hist[2 * channels..3 * channels].copy_from_slice(f1);
+        self.scratch.resample_hist[3 * channels..4 * channels].copy_from_slice(f2);
+        self.scratch.resample_pos_fp = 0;
+        self.scratch.resample_primed = true;
+    }
+
+    fn write_interpolated_frame(&mut self, out_frame: usize, frac: f32) {
+        let channels = self.channels as usize;
+        let out_base = out_frame * channels;
+        if frac == 0.0 {
+            self.local_buf[out_base..out_base + channels]
+                .copy_from_slice(&self.scratch.resample_hist[channels..2 * channels]);
+            return;
+        }
+        for ch in 0..channels {
+            let ym1 = self.scratch.resample_hist[ch];
+            let y0 = self.scratch.resample_hist[channels + ch];
+            let y1 = self.scratch.resample_hist[2 * channels + ch];
+            let y2 = self.scratch.resample_hist[3 * channels + ch];
+            let a0 = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
+            let a1 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+            let a2 = -0.5 * ym1 + 0.5 * y1;
+            self.local_buf[out_base + ch] = ((a0 * frac + a1) * frac + a2) * frac + y0;
+        }
+    }
+
+    fn resample_staging_to_local(&mut self, plan: &RefillPlan, queued_frames: usize) {
+        let channels = self.channels as usize;
+        let mut staging_frame_idx = 0;
+        if plan.prime_frames > 0 {
+            self.prime_resample_history();
+            staging_frame_idx = 3;
+        }
+        for out_f in 0..plan.out_frames {
+            let frac = (self.scratch.resample_pos_fp as u32) as f32 * (1.0 / 4_294_967_296.0);
+            self.write_interpolated_frame(out_f, frac);
+
+            self.scratch.resample_pos_fp += plan.step_fp;
+            let shifts = (self.scratch.resample_pos_fp >> 32) as usize;
+            self.scratch.resample_pos_fp &= 0xFFFF_FFFF;
+            for _ in 0..shifts {
+                self.scratch
+                    .resample_hist
+                    .copy_within(channels..4 * channels, 0);
+                let src_base = staging_frame_idx * channels;
+                self.scratch.resample_hist[3 * channels..4 * channels]
+                    .copy_from_slice(&self.scratch.staging_buf[src_base..src_base + channels]);
+                staging_frame_idx += 1;
+            }
+        }
+        debug_assert_eq!(staging_frame_idx, plan.total_read_frames);
+
+        let mid_queued = queued_frames as f64 - 0.5 * plan.total_read_frames as f64;
+        self.update_adaptive_rate(mid_queued, plan.out_frames);
     }
 
     fn refill_local_buf(&mut self) {
         // This runs directly in CPAL's real-time output callback. It must never block or allocate.
         self.sync_network_target_from_atomic();
         let channels = self.channels as usize;
-        let out_chunk_frames = (self.local_buf.len() / channels).max(1);
+        let mut queued_frames = self.consumer.slots() / channels;
+        self.publish_refill_telemetry(queued_frames);
 
-        let queued_samples = self.consumer.slots();
-        let mut queued_frames = queued_samples / channels;
-
-        // Publish once per refill, never per sample; no locks or allocations.
-        self.statistics
-            .queued_frames
-            .store(queued_frames as u64, Ordering::Relaxed);
-
-        let ring_buffer_ms = (queued_frames as f64 / self.sample_rate as f64 * 1000.0) as u64;
-        let capture_ms = self.capture_delay_ms.load(Ordering::Relaxed);
-        // Heuristic for playback latency: Rodio/CPAL usually buffers 2-3 periods (~20ms baseline).
-        let playback_ms = 20;
-        self.audio_latency_ms
-            .store(capture_ms + ring_buffer_ms + playback_ms, Ordering::Relaxed);
-
-        // Emergency latency bound if an extreme stall builds a backlog beyond normal resampler range.
-        let mut skipped_audio = false;
-        if queued_frames > self.max_drift_frames {
-            let keep_frames = self.prebuffer_frames.min(queued_frames);
-            let drop_frames = queued_frames.saturating_sub(keep_frames);
-            if drop_frames > 0 {
-                if let Ok(chunk) = self.consumer.read_chunk(drop_frames * channels) {
-                    chunk.commit_all();
-                    self.statistics
-                        .drift_dropped_frames
-                        .fetch_add(drop_frames as u64, Ordering::Relaxed);
-                    queued_frames -= drop_frames;
-                    self.resample_primed = false;
-                    self.resample_pos_fp = 0;
-                    self.ema_queued_frames = self.target_frames as f64;
-                    skipped_audio = true;
-                }
-            }
+        let skipped_audio = self.drop_excess_drift_frames(&mut queued_frames);
+        if !self.ensure_buffering_ready(queued_frames) {
+            return;
         }
-
-        // Hold in non-blocking silence until the jitter/period cushion is established so playback
-        // does not scrape empty on every capture/playback beat cycle.
-        if self.buffering {
-            let required_frames = if self.has_started_playback {
-                self.rebuffer_frames
-            } else {
-                self.prebuffer_frames
-            };
-            if queued_frames < required_frames {
-                self.emit_silence_or_fade_out(self.has_started_playback);
-                return;
-            }
-            self.buffering = false;
-            self.ema_queued_frames = if self.rebuffer_frames < self.target_frames {
-                queued_frames as f64
-            } else {
-                self.target_frames as f64
-            };
-        }
-
-        let step_fp = self.current_step_fp();
-        let prime_frames = if self.adaptive_resampling && !self.resample_primed {
-            3
-        } else {
-            0
+        let Some(plan) = self.compute_refill_plan(queued_frames) else {
+            self.enter_underrun();
+            return;
         };
-
-        if queued_frames < prime_frames {
+        if !self.read_ring_into_target_buf(plan.total_read_frames * channels) {
             self.enter_underrun();
             return;
         }
-
-        let max_staging_frames = self.staging_buf.len() / channels;
-        let avail_after_prime =
-            (queued_frames - prime_frames).min(max_staging_frames.saturating_sub(prime_frames));
-
-        let out_frames = if self.adaptive_resampling {
-            let numer = ((avail_after_prime as u64 + 1) << 32)
-                .saturating_sub(1)
-                .saturating_sub(self.resample_pos_fp);
-            ((numer / step_fp) as usize).min(out_chunk_frames)
-        } else {
-            avail_after_prime.min(out_chunk_frames)
-        };
-
-        if out_frames == 0 {
-            self.enter_underrun();
-            return;
-        }
-
-        let shift_frames = if self.adaptive_resampling {
-            ((self.resample_pos_fp + out_frames as u64 * step_fp) >> 32) as usize
-        } else {
-            out_frames
-        };
-        let total_read_frames = prime_frames + shift_frames;
-        let total_read_samples = total_read_frames * channels;
-
-        if total_read_samples > 0 {
-            let Ok(chunk) = self.consumer.read_chunk(total_read_samples) else {
-                self.enter_underrun();
-                return;
-            };
-            let (s1, s2) = chunk.as_slices();
-            let l1 = s1.len();
-            if self.adaptive_resampling {
-                self.staging_buf[..l1].copy_from_slice(s1);
-                if !s2.is_empty() {
-                    self.staging_buf[l1..total_read_samples].copy_from_slice(s2);
-                }
-            } else {
-                self.local_buf[..l1].copy_from_slice(s1);
-                if !s2.is_empty() {
-                    self.local_buf[l1..total_read_samples].copy_from_slice(s2);
-                }
-            }
-            chunk.commit_all();
-        }
-
         if self.adaptive_resampling {
-            let mut staging_frame_idx = 0;
-            if prime_frames > 0 {
-                let (f0, rest) = self.staging_buf.split_at(channels);
-                let (f1, rest2) = rest.split_at(channels);
-                let f2 = &rest2[..channels];
-                self.resample_hist[0..channels].copy_from_slice(f0);
-                self.resample_hist[channels..2 * channels].copy_from_slice(f0);
-                self.resample_hist[2 * channels..3 * channels].copy_from_slice(f1);
-                self.resample_hist[3 * channels..4 * channels].copy_from_slice(f2);
-                self.resample_pos_fp = 0;
-                self.resample_primed = true;
-                staging_frame_idx = 3;
-            }
-
-            for out_f in 0..out_frames {
-                let frac = (self.resample_pos_fp as u32) as f32 * (1.0 / 4_294_967_296.0);
-                let out_base = out_f * channels;
-                if frac == 0.0 {
-                    self.local_buf[out_base..out_base + channels]
-                        .copy_from_slice(&self.resample_hist[channels..2 * channels]);
-                } else {
-                    for ch in 0..channels {
-                        let ym1 = self.resample_hist[ch];
-                        let y0 = self.resample_hist[channels + ch];
-                        let y1 = self.resample_hist[2 * channels + ch];
-                        let y2 = self.resample_hist[3 * channels + ch];
-                        let a0 = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
-                        let a1 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
-                        let a2 = -0.5 * ym1 + 0.5 * y1;
-                        self.local_buf[out_base + ch] = ((a0 * frac + a1) * frac + a2) * frac + y0;
-                    }
-                }
-
-                self.resample_pos_fp += step_fp;
-                let shifts = (self.resample_pos_fp >> 32) as usize;
-                self.resample_pos_fp &= 0xFFFF_FFFF;
-                for _ in 0..shifts {
-                    self.resample_hist.copy_within(channels..4 * channels, 0);
-                    let src_base = staging_frame_idx * channels;
-                    self.resample_hist[3 * channels..4 * channels]
-                        .copy_from_slice(&self.staging_buf[src_base..src_base + channels]);
-                    staging_frame_idx += 1;
-                }
-            }
-            debug_assert_eq!(staging_frame_idx, total_read_frames);
-
-            let mid_queued = queued_frames as f64 - 0.5 * total_read_frames as f64;
-            self.update_adaptive_rate(mid_queued, out_frames);
+            self.resample_staging_to_local(&plan, queued_frames);
         }
 
         self.has_started_playback = true;
-        self.valid_len = out_frames * channels;
+        self.valid_len = plan.out_frames * channels;
         self.local_idx = 0;
         if self.declick_next_audio || skipped_audio {
             self.declick_audio_start();
@@ -713,16 +874,16 @@ impl LiveSource {
 
     fn enter_underrun(&mut self) {
         self.buffering = true;
-        self.resample_primed = false;
-        self.resample_pos_fp = 0;
+        self.scratch.resample_primed = false;
+        self.scratch.resample_pos_fp = 0;
         self.declick_next_audio = true;
         if self.has_started_playback
-            && self.adaptive_target_step_frames > 0
-            && self.adaptive_target_bonus_frames < self.max_adaptive_bonus_frames
+            && self.network.adaptive_target_step_frames > 0
+            && self.network.adaptive_target_bonus_frames < self.network.max_adaptive_bonus_frames
         {
-            self.adaptive_target_bonus_frames = (self.adaptive_target_bonus_frames
-                + self.adaptive_target_step_frames)
-                .min(self.max_adaptive_bonus_frames);
+            self.network.adaptive_target_bonus_frames = (self.network.adaptive_target_bonus_frames
+                + self.network.adaptive_target_step_frames)
+                .min(self.network.max_adaptive_bonus_frames);
             self.recompute_network_thresholds();
         }
         self.emit_silence_or_fade_out(true);
@@ -841,111 +1002,110 @@ pub fn dbfs_to_vu_level(db: f32) -> f32 {
     }
 }
 
-pub fn is_usable_input_device(name: &str, desc: &str, direction: Option<alsa::Direction>) -> bool {
+const SKIPPED_ALSA_EXACT_NAMES: &[&str] = &[
+    "null",
+    "jack",
+    "oss",
+    "samplerate",
+    "speexrate",
+    "lavrate",
+    "speex",
+    "upmix",
+    "vdownmix",
+    "dmix",
+    "dsnoop",
+];
+
+const SKIPPED_ALSA_PREFIXES: &[&str] = &[
+    "jack:",
+    "surround",
+    "iec958",
+    "spdif",
+    "hdmi",
+    "usbstream",
+    "sysdefault",
+];
+
+#[derive(Clone, Debug)]
+pub struct AudioDeviceHint {
+    pub name: String,
+    pub desc: String,
+    pub direction: Option<alsa::Direction>,
+}
+
+pub fn is_usable_input_device(hint: &AudioDeviceHint) -> bool {
     // If ALSA explicitly flagged it as Playback (output), skip it
-    if direction == Some(alsa::Direction::Playback) {
+    if hint.direction == Some(alsa::Direction::Playback) {
         return false;
     }
+    let name_lower = hint.name.to_lowercase();
+    let desc_lower = hint.desc.to_lowercase();
 
-    let name_lower = name.to_lowercase();
-    let desc_lower = desc.to_lowercase();
-
-    // Skip ALSA internal plugins and virtual devices that are not physical/server capture endpoints
-    if name_lower == "null"
-        || name_lower == "jack"
-        || name_lower.starts_with("jack:")
-        || name_lower == "oss"
+    if SKIPPED_ALSA_EXACT_NAMES.contains(&name_lower.as_str())
         || name_lower.contains("oss")
-        || name_lower == "samplerate"
-        || name_lower == "speexrate"
-        || name_lower == "lavrate"
-        || name_lower == "speex"
-        || name_lower == "upmix"
-        || name_lower == "vdownmix"
-        || name_lower == "dmix"
-        || name_lower == "dsnoop"
+        || SKIPPED_ALSA_PREFIXES
+            .iter()
+            .any(|prefix| name_lower.starts_with(prefix))
     {
         return false;
     }
-
-    // Skip surround and playback-only profiles
-    if name_lower.starts_with("surround")
-        || name_lower.starts_with("iec958")
-        || name_lower.starts_with("spdif")
-        || name_lower.starts_with("hdmi")
-        || name_lower.starts_with("usbstream")
-    {
-        return false;
-    }
-
-    // Skip duplicate sysdefault (default:CARD=... already covers the card)
-    if name_lower.starts_with("sysdefault") {
-        return false;
-    }
-
     // If description explicitly indicates an output-only profile and not input, skip
-    if desc_lower.contains("output") && !desc_lower.contains("input") {
-        return false;
-    }
+    !(desc_lower.contains("output") && !desc_lower.contains("input"))
+}
 
-    true
+fn extract_alsa_card_key(name: &str) -> Option<String> {
+    let card_part = name.split(':').nth(1)?;
+    let mut parts = card_part.split(',');
+    let card = parts.next().unwrap_or("");
+    if !card.starts_with("CARD=") {
+        return None;
+    }
+    let dev = parts.find(|p| p.starts_with("DEV=")).unwrap_or("DEV=0");
+    Some(format!("{card}:{dev}"))
+}
+
+fn format_audio_display_name(desc: &str) -> String {
+    let Some((first, second)) = desc.split_once('\n') else {
+        return desc.replace('\n', " - ");
+    };
+    if second.trim() == "Default Audio Device" {
+        first.trim().to_string()
+    } else {
+        format!("{} - {}", first.trim(), second.trim())
+    }
 }
 
 pub fn filter_usable_audio_hints<I, F>(hints: I, mut can_open_capture: F) -> Vec<(String, String)>
 where
-    I: IntoIterator<Item = (String, String, Option<alsa::Direction>)>,
+    I: IntoIterator<Item = AudioDeviceHint>,
     F: FnMut(&str) -> bool,
 {
     let mut sources = Vec::new();
     let mut seen_card_keys = std::collections::HashSet::new();
     let mut seen_names = std::collections::HashSet::new();
 
-    for (name, desc, direction) in hints {
-        if !is_usable_input_device(&name, &desc, direction) {
+    for hint in hints {
+        if !is_usable_input_device(&hint)
+            || seen_names.contains(&hint.name)
+            || !can_open_capture(&hint.name)
+        {
             continue;
         }
-
-        if seen_names.contains(&name) {
-            continue;
-        }
-
-        if !can_open_capture(&name) {
-            continue;
-        }
-
         // Deduplicate multiple PCM interfaces for the same physical card/device (preferring default:CARD=...)
-        if let Some(card_part) = name.split(':').nth(1) {
-            let mut parts = card_part.split(',');
-            let card = parts.next().unwrap_or("");
-            if card.starts_with("CARD=") {
-                let dev = parts.find(|p| p.starts_with("DEV=")).unwrap_or("DEV=0");
-                let card_key = format!("{card}:{dev}");
-                if !seen_card_keys.insert(card_key) {
-                    continue;
-                }
+        if let Some(card_key) = extract_alsa_card_key(&hint.name) {
+            if !seen_card_keys.insert(card_key) {
+                continue;
             }
         }
-
-        seen_names.insert(name.clone());
-
-        let display_name = if let Some((first, second)) = desc.split_once('\n') {
-            if second.trim() == "Default Audio Device" {
-                first.trim().to_string()
-            } else {
-                format!("{} - {}", first.trim(), second.trim())
-            }
-        } else {
-            desc.replace('\n', " - ")
-        };
-
-        sources.push((display_name, name));
+        seen_names.insert(hint.name.clone());
+        sources.push((format_audio_display_name(&hint.desc), hint.name));
     }
 
     sources.sort_by(|(a, _), (b, _)| a.cmp(b));
     sources
 }
 
-pub fn find_audio_devices() -> Result<Vec<(String, String)>> {
+fn install_silent_alsa_error_handler() {
     static INIT_ALSA_ERROR_HANDLER: std::sync::Once = std::sync::Once::new();
     INIT_ALSA_ERROR_HANDLER.call_once(|| unsafe {
         use libc::{c_char, c_int};
@@ -964,246 +1124,363 @@ pub fn find_audio_devices() -> Result<Vec<(String, String)>> {
         }
         snd_lib_error_set_handler(michadame_alsa_silent_error_handler);
     });
+}
 
-    use alsa::pcm::PCM;
-    use alsa::Direction;
+fn can_open_alsa_capture(name: &str) -> bool {
+    match alsa::pcm::PCM::new(name, alsa::Direction::Capture, true) {
+        Ok(_) => true,
+        Err(e) if e.to_string().contains("busy") => true,
+        _ => false,
+    }
+}
 
-    let mut raw_hints = Vec::new();
-    if let Ok(hints) = HintIter::new_str(None, "pcm") {
-        for hint in hints {
-            if let (Some(name), Some(desc)) = (hint.name, hint.desc) {
-                raw_hints.push((name, desc, hint.direction));
-            }
+pub fn find_audio_devices() -> Result<Vec<(String, String)>> {
+    install_silent_alsa_error_handler();
+
+    let raw_hints: Vec<AudioDeviceHint> = HintIter::new_str(None, "pcm")
+        .into_iter()
+        .flatten()
+        .filter_map(|hint| {
+            Some(AudioDeviceHint {
+                name: hint.name?,
+                desc: hint.desc?,
+                direction: hint.direction,
+            })
+        })
+        .collect();
+
+    Ok(filter_usable_audio_hints(raw_hints, can_open_alsa_capture))
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioCaptureFormat {
+    pub buffer_size: u32,
+    pub sample_rate: u32,
+    pub sample_format: String,
+}
+
+pub struct AudioStreamParams {
+    pub source_name: String,
+    pub format: AudioCaptureFormat,
+    pub peak_amplitude_shared: Arc<AtomicU64>,
+    pub audio_latency_ms: Arc<AtomicU64>,
+    pub request_repaint: Arc<dyn Fn() + Send + Sync>,
+    pub replay: Arc<crate::replay::AudioTap>,
+}
+
+struct StreamStopFlags {
+    capture: Arc<AtomicBool>,
+    playback: Arc<AtomicBool>,
+}
+
+impl StreamStopFlags {
+    fn new() -> Self {
+        Self {
+            capture: Arc::new(AtomicBool::new(false)),
+            playback: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    Ok(filter_usable_audio_hints(
-        raw_hints,
-        |name| match PCM::new(name, Direction::Capture, true) {
-            Ok(_) => true,
-            Err(e) if e.to_string().contains("busy") => true,
-            _ => false,
-        },
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn start_audio_stream(
-    source_name: &str,
-    peak_amplitude_shared: Arc<AtomicU64>,
-    audio_latency_ms: Arc<AtomicU64>,
-    buffer_size: u32,
-    sample_rate: u32,
-    sample_format: String,
-    request_repaint: Arc<dyn Fn() + Send + Sync>,
-    replay: Arc<crate::replay::AudioTap>,
-) -> Result<AudioStreamHandle> {
-    let capture_delay_ms = Arc::new(AtomicU64::new(0));
-    let stop_capture = Arc::new(AtomicBool::new(false));
-    let stop_playback = Arc::new(AtomicBool::new(false));
-    let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-
-    let AlsaCapture {
-        thread: alsa_thread,
-        failure_receiver: capture_failure_receiver,
-        consumer,
-        channels: input_channels,
-        sample_rate: input_sample_rate,
-    } = start_alsa_capture(
-        source_name,
-        peak_amplitude_shared.clone(),
-        capture_delay_ms.clone(),
-        stop_capture.clone(),
-        buffer_size,
-        sample_rate,
-        sample_format,
-        request_repaint,
-        replay,
-    )?;
-    let mut alsa_thread = Some(alsa_thread);
-
-    // Playback via Rodio's lock-free DynamicMixer (`play_raw`) rather than `Sink` so `LiveSource`
-    // avoids `SourcesQueueOutput`'s 512-sample artificial frame truncation and 5ms mutex polling.
-    let (output_stream_guard, stream_handle) = match initialize_rodio_playback() {
-        Ok(stream) => stream,
-        Err(e) => {
-            stop_capture.store(true, Ordering::Relaxed);
-            stop_playback.store(true, Ordering::Relaxed);
-            if let Some(handle) = alsa_thread.take() {
-                reap_alsa_capture_thread(handle);
-            }
-            return Err(e);
-        }
-    };
-
-    let statistics = Arc::new(PlaybackStatistics::default());
-    let live_source = LiveSource::new(
-        statistics.clone(),
-        consumer,
-        input_channels,
-        input_sample_rate,
-        buffer_size,
-        audio_latency_ms,
-        capture_delay_ms,
-        stop_playback.clone(),
-        volume_bits.clone(),
-    );
-
-    if let Err(e) = stream_handle
-        .play_raw(live_source)
-        .context("Failed to start live audio playback")
-    {
-        stop_capture.store(true, Ordering::Relaxed);
-        stop_playback.store(true, Ordering::Relaxed);
+    fn abort(&self, alsa_thread: &mut Option<thread::JoinHandle<()>>) {
+        self.capture.store(true, Ordering::Relaxed);
+        self.playback.store(true, Ordering::Relaxed);
         if let Some(handle) = alsa_thread.take() {
             reap_alsa_capture_thread(handle);
         }
-        return Err(e);
     }
+}
+
+struct PlaybackLaunchConfig {
+    buffer_size: u32,
+    audio_latency_ms: Arc<AtomicU64>,
+    capture_delay_ms: Arc<AtomicU64>,
+    stop_flags: StreamStopFlags,
+}
+
+fn open_rodio_or_abort(
+    stop_flags: &StreamStopFlags,
+    alsa_thread: &mut Option<thread::JoinHandle<()>>,
+) -> Result<(SharedPlaybackGuard, rodio::OutputStreamHandle)> {
+    // Playback via Rodio's lock-free DynamicMixer (`play_raw`) rather than `Sink` so `LiveSource`
+    // avoids `SourcesQueueOutput`'s 512-sample artificial frame truncation and 5ms mutex polling.
+    initialize_rodio_playback().inspect_err(|_| stop_flags.abort(alsa_thread))
+}
+
+fn build_capture_live_source(
+    consumer: Consumer<f32>,
+    format: PcmFormat,
+    launch: &PlaybackLaunchConfig,
+    controls: LiveSourceControls,
+) -> LiveSource {
+    LiveSource::new(
+        consumer,
+        LiveSourceConfig {
+            format,
+            buffer_size: launch.buffer_size,
+        },
+        controls,
+    )
+}
+
+fn build_playback_controls(
+    statistics: &Arc<PlaybackStatistics>,
+    volume_bits: &Arc<AtomicU32>,
+    launch: &PlaybackLaunchConfig,
+) -> LiveSourceControls {
+    LiveSourceControls {
+        statistics: Arc::clone(statistics),
+        audio_latency_ms: Arc::clone(&launch.audio_latency_ms),
+        capture_delay_ms: Arc::clone(&launch.capture_delay_ms),
+        stop_playback: Arc::clone(&launch.stop_flags.playback),
+        volume_bits: Arc::clone(volume_bits),
+    }
+}
+
+fn play_source_or_abort(
+    stream_handle: &rodio::OutputStreamHandle,
+    live_source: LiveSource,
+    stop_flags: &StreamStopFlags,
+    alsa_thread: &mut Option<thread::JoinHandle<()>>,
+) -> Result<()> {
+    stream_handle
+        .play_raw(live_source)
+        .context("Failed to start live audio playback")
+        .inspect_err(|_| stop_flags.abort(alsa_thread))
+}
+
+fn attach_playback_to_capture(
+    capture: AlsaCapture,
+    launch: PlaybackLaunchConfig,
+) -> Result<AudioStreamHandle> {
+    let mut alsa_thread = Some(capture.thread);
+    let (output_stream_guard, stream_handle) =
+        open_rodio_or_abort(&launch.stop_flags, &mut alsa_thread)?;
+
+    let statistics = Arc::new(PlaybackStatistics::default());
+    let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+    let format = PcmFormat {
+        sample_rate: capture.sample_rate,
+        channels: capture.channels,
+    };
+    let controls = build_playback_controls(&statistics, &volume_bits, &launch);
+    let live_source = build_capture_live_source(capture.consumer, format, &launch, controls);
+    play_source_or_abort(
+        &stream_handle,
+        live_source,
+        &launch.stop_flags,
+        &mut alsa_thread,
+    )?;
 
     Ok(AudioStreamHandle {
         statistics,
-        sample_rate: input_sample_rate,
-        channels: input_channels,
+        sample_rate: capture.sample_rate,
+        channels: capture.channels,
         alsa_capture_thread: alsa_thread,
-        capture_failure_receiver,
-        stop_capture,
-        stop_playback,
+        capture_failure_receiver: capture.failure_receiver,
+        stop_capture: launch.stop_flags.capture,
+        stop_playback: launch.stop_flags.playback,
         volume_bits,
         _output_stream_guard: output_stream_guard,
         _output_stream_handle: stream_handle,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start_alsa_capture(
-    source_name: &str,
+pub fn start_audio_stream(params: AudioStreamParams) -> Result<AudioStreamHandle> {
+    let capture_delay_ms = Arc::new(AtomicU64::new(0));
+    let stop_flags = StreamStopFlags::new();
+    let buffer_size = params.format.buffer_size;
+
+    let capture = start_alsa_capture(AlsaCaptureParams {
+        source_name: params.source_name,
+        format: params.format,
+        peak_amplitude_shared: params.peak_amplitude_shared,
+        capture_delay_ms: Arc::clone(&capture_delay_ms),
+        stop_capture: Arc::clone(&stop_flags.capture),
+        request_repaint: params.request_repaint,
+        replay: params.replay,
+    })?;
+
+    attach_playback_to_capture(
+        capture,
+        PlaybackLaunchConfig {
+            buffer_size,
+            audio_latency_ms: params.audio_latency_ms,
+            capture_delay_ms,
+            stop_flags,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlsaSampleFormat {
+    S32LE,
+    F32LE,
+    S16LE,
+}
+
+impl AlsaSampleFormat {
+    fn parse(s: &str) -> Self {
+        match s {
+            "S32LE" => Self::S32LE,
+            "F32LE" => Self::F32LE,
+            _ => Self::S16LE,
+        }
+    }
+
+    fn to_alsa(self) -> alsa::pcm::Format {
+        match self {
+            Self::S32LE => alsa::pcm::Format::S32LE,
+            Self::F32LE => alsa::pcm::Format::FloatLE,
+            Self::S16LE => alsa::pcm::Format::S16LE,
+        }
+    }
+}
+
+struct AlsaCaptureParams {
+    source_name: String,
+    format: AudioCaptureFormat,
     peak_amplitude_shared: Arc<AtomicU64>,
     capture_delay_ms: Arc<AtomicU64>,
     stop_capture: Arc<AtomicBool>,
-    buffer_size: u32,
-    sample_rate: u32,
-    sample_format: String,
     request_repaint: Arc<dyn Fn() + Send + Sync>,
     replay: Arc<crate::replay::AudioTap>,
-) -> Result<AlsaCapture> {
-    use alsa::pcm::{Format, HwParams, PCM};
+}
+
+struct AlsaCaptureContext {
+    source_name: String,
+    buffer_size: u32,
+    pcm_format: PcmFormat,
+    sample_format: AlsaSampleFormat,
+    producer: Producer<f32>,
+    peak_amplitude_shared: Arc<AtomicU64>,
+    capture_delay_ms: Arc<AtomicU64>,
+    stop_capture: Arc<AtomicBool>,
+    samples_captured: Arc<AtomicU64>,
+    capture_progress: AudioCaptureProgress,
+    replay: Arc<crate::replay::AudioTap>,
+}
+
+fn probe_alsa_device_format(
+    source_name: &str,
+    requested: &AudioCaptureFormat,
+) -> Result<(PcmFormat, AlsaSampleFormat)> {
+    use alsa::pcm::{HwParams, PCM};
     use alsa::Direction;
 
-    let pcm_format = match sample_format.as_str() {
-        "S32LE" => Format::S32LE,
-        "F32LE" => Format::FloatLE,
-        _ => Format::S16LE,
-    };
-
-    // 1. Probe the device briefly to get its supported rate and channels.
-    let (rate, channels) = {
-        let pcm_probe = PCM::new(source_name, Direction::Capture, true)
-            .map_err(|e| anyhow!("Failed to probe ALSA device {}: {}", source_name, e))?;
-        let hwp_probe = HwParams::any(&pcm_probe)?;
-        hwp_probe.set_format(pcm_format).with_context(|| {
+    let sample_format = AlsaSampleFormat::parse(&requested.sample_format);
+    let pcm_probe = PCM::new(source_name, Direction::Capture, true)
+        .map_err(|e| anyhow!("Failed to probe ALSA device {}: {}", source_name, e))?;
+    let hwp_probe = HwParams::any(&pcm_probe)?;
+    hwp_probe
+        .set_format(sample_format.to_alsa())
+        .with_context(|| {
             format!(
                 "ALSA device does not support sample format {}",
-                sample_format
+                requested.sample_format
             )
         })?;
-        let r = hwp_probe.set_rate_near(sample_rate, alsa::ValueOr::Nearest)?;
-        let c = (hwp_probe.set_channels_near(2)? as u16).max(1);
-        (r, c)
-    };
+    let sample_rate = hwp_probe.set_rate_near(requested.sample_rate, alsa::ValueOr::Nearest)?;
+    let channels = (hwp_probe.set_channels_near(2)? as u16).max(1);
+    Ok((
+        PcmFormat {
+            sample_rate,
+            channels,
+        },
+        sample_format,
+    ))
+}
 
-    // Size the SPSC bridge using the actual negotiated rate and channel count (~2s / >= 12 periods).
-    let ring_frames = (rate.max(48_000) as usize * 2).max(buffer_size as usize * 12);
-    let (mut producer, consumer) = RingBuffer::<f32>::new(ring_frames * channels as usize);
-
-    let samples_captured = Arc::new(AtomicU64::new(0));
-    let source_name_owned = source_name.to_string();
-    let (capture_failure_sender, capture_failure_receiver) = crossbeam_channel::bounded(1);
-
-    let handle = thread::spawn(move || {
-        let mut capture_progress = AudioCaptureProgress::new();
-        while !stop_capture.load(Ordering::Relaxed) {
-            let result = run_alsa_capture_session(
-                &source_name_owned,
-                &mut producer,
-                &peak_amplitude_shared,
-                &capture_delay_ms,
-                &stop_capture,
-                buffer_size,
-                rate,
-                channels,
-                pcm_format,
-                &sample_format,
-                &samples_captured,
-                &mut capture_progress,
-                &replay,
-            );
-
-            if stop_capture.load(Ordering::Relaxed) {
+fn run_alsa_capture_supervisor(
+    mut ctx: AlsaCaptureContext,
+    failure_sender: crossbeam_channel::Sender<String>,
+    request_repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    while !ctx.stop_capture.load(Ordering::Relaxed) {
+        let result = run_alsa_capture_session(&mut ctx);
+        if ctx.stop_capture.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(error) = result {
+            tracing::warn!("ALSA capture stopped ({}); reopening the device", error);
+            if ctx.capture_progress.stalled_for(ALSA_RECOVERY_TIMEOUT) {
+                let message = format!(
+                    "ALSA capture produced no samples for {:?}",
+                    ALSA_RECOVERY_TIMEOUT
+                );
+                tracing::error!("{}; stopping the stream", message);
+                let _ = failure_sender.try_send(message);
+                request_repaint();
                 break;
             }
-
-            if let Err(error) = result {
-                tracing::warn!("ALSA capture stopped ({}); reopening the device", error);
-                if capture_progress.stalled_for(ALSA_RECOVERY_TIMEOUT) {
-                    let message = format!(
-                        "ALSA capture produced no samples for {:?}",
-                        ALSA_RECOVERY_TIMEOUT
-                    );
-                    tracing::error!("{}; stopping the stream", message);
-                    let _ = capture_failure_sender.try_send(message);
-                    request_repaint();
-                    break;
-                }
-            }
-            sleep_until_reconnect(&stop_capture);
         }
-        tracing::debug!("ALSA capture thread stopped.");
+        sleep_until_reconnect(&ctx.stop_capture);
+    }
+    tracing::debug!("ALSA capture thread stopped.");
+}
+
+fn start_alsa_capture(params: AlsaCaptureParams) -> Result<AlsaCapture> {
+    let (pcm_format, sample_format) =
+        probe_alsa_device_format(&params.source_name, &params.format)?;
+    // Size the SPSC bridge using the actual negotiated rate and channel count (~2s / >= 12 periods).
+    let ring_frames = (pcm_format.sample_rate.max(48_000) as usize * 2)
+        .max(params.format.buffer_size as usize * 12);
+    let (producer, consumer) = RingBuffer::<f32>::new(ring_frames * pcm_format.channels as usize);
+    let (capture_failure_sender, capture_failure_receiver) = crossbeam_channel::bounded(1);
+
+    let ctx = AlsaCaptureContext {
+        source_name: params.source_name,
+        buffer_size: params.format.buffer_size,
+        pcm_format,
+        sample_format,
+        producer,
+        peak_amplitude_shared: params.peak_amplitude_shared,
+        capture_delay_ms: params.capture_delay_ms,
+        stop_capture: params.stop_capture,
+        samples_captured: Arc::new(AtomicU64::new(0)),
+        capture_progress: AudioCaptureProgress::new(),
+        replay: params.replay,
+    };
+    let request_repaint = params.request_repaint;
+    let handle = thread::spawn(move || {
+        run_alsa_capture_supervisor(ctx, capture_failure_sender, request_repaint);
     });
 
     Ok(AlsaCapture {
         thread: handle,
         failure_receiver: capture_failure_receiver,
         consumer,
-        channels,
-        sample_rate: rate,
+        channels: pcm_format.channels,
+        sample_rate: pcm_format.sample_rate,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_alsa_capture_session(
-    source_name: &str,
-    producer: &mut Producer<f32>,
-    peak_amplitude_shared: &Arc<AtomicU64>,
-    capture_delay_ms: &Arc<AtomicU64>,
-    stop_capture: &Arc<AtomicBool>,
-    buffer_size: u32,
-    rate: u32,
-    channels: u16,
-    pcm_format: alsa::pcm::Format,
-    sample_format: &str,
-    samples_captured: &Arc<AtomicU64>,
-    capture_progress: &mut AudioCaptureProgress,
-    replay: &crate::replay::AudioTap,
-) -> Result<()> {
-    use alsa::pcm::{Access, HwParams, PCM};
-    use alsa::Direction;
+struct OpenedAlsaSession {
+    pcm: alsa::pcm::PCM,
+    actual_rate: u32,
+    read_frames: usize,
+}
 
-    let pcm = PCM::new(source_name, Direction::Capture, true)
-        .with_context(|| format!("Failed to open ALSA device {source_name}"))?;
-    let hwp = HwParams::any(&pcm)?;
+fn configure_alsa_hw_params(
+    pcm: &alsa::pcm::PCM,
+    ctx: &AlsaCaptureContext,
+) -> Result<(u32, usize)> {
+    use alsa::pcm::{Access, HwParams};
+
+    let hwp = HwParams::any(pcm)?;
     hwp.set_access(Access::RWInterleaved)?;
-    hwp.set_format(pcm_format)?;
-    let actual_rate = hwp.set_rate_near(rate, alsa::ValueOr::Nearest)?;
-    let actual_channels = hwp.set_channels_near(channels as u32)? as u16;
-    if actual_channels != channels {
+    hwp.set_format(ctx.sample_format.to_alsa())?;
+    let actual_rate = hwp.set_rate_near(ctx.pcm_format.sample_rate, alsa::ValueOr::Nearest)?;
+    let expected_channels = ctx.pcm_format.channels;
+    let actual_channels = hwp.set_channels_near(expected_channels as u32)? as u16;
+    if actual_channels != expected_channels {
         anyhow::bail!(
-            "ALSA device {source_name} negotiated {actual_channels} channels (expected {channels})"
+            "ALSA device {} negotiated {actual_channels} channels (expected {expected_channels})",
+            ctx.source_name
         );
     }
     let actual_period = hwp
-        .set_period_size_near(buffer_size as alsa::pcm::Frames, alsa::ValueOr::Nearest)
-        .unwrap_or(buffer_size as alsa::pcm::Frames)
+        .set_period_size_near(ctx.buffer_size as alsa::pcm::Frames, alsa::ValueOr::Nearest)
+        .unwrap_or(ctx.buffer_size as alsa::pcm::Frames)
         .max(1);
     // Request at least 4 periods (~200 ms floor) of kernel ring-buffer capacity so USB/OS
     // scheduling jitter cannot cause silent ALSA capture overruns (EPIPE). Wakeup cadence is
@@ -1212,181 +1489,171 @@ fn run_alsa_capture_session(
         (actual_period.saturating_mul(4)).max((actual_rate / 5) as alsa::pcm::Frames);
     let _ = hwp.set_buffer_size_near(target_alsa_buffer);
     pcm.hw_params(&hwp)?;
-    drop(hwp);
 
-    let read_frames = (actual_period as usize).max(buffer_size as usize).max(1);
+    let read_frames = (actual_period as usize)
+        .max(ctx.buffer_size as usize)
+        .max(1);
+    Ok((actual_rate, read_frames))
+}
 
-    match sample_format {
-        "S32LE" => run_alsa_capture_loop(
-            &pcm,
-            pcm.io_i32()?,
-            producer,
-            peak_amplitude_shared,
-            capture_delay_ms,
-            stop_capture,
-            read_frames,
-            actual_rate,
-            channels,
-            samples_captured,
-            capture_progress,
-            replay,
-            |sample| (sample as f64 / 2_147_483_648.0) as f32,
-        ),
-        "F32LE" => run_alsa_capture_loop(
-            &pcm,
-            pcm.io_f32()?,
-            producer,
-            peak_amplitude_shared,
-            capture_delay_ms,
-            stop_capture,
-            read_frames,
-            actual_rate,
-            channels,
-            samples_captured,
-            capture_progress,
-            replay,
-            |sample| sample,
-        ),
-        _ => run_alsa_capture_loop(
-            &pcm,
-            pcm.io_i16()?,
-            producer,
-            peak_amplitude_shared,
-            capture_delay_ms,
-            stop_capture,
-            read_frames,
-            actual_rate,
-            channels,
-            samples_captured,
-            capture_progress,
-            replay,
-            i16_to_f32,
-        ),
+fn open_alsa_capture_pcm(ctx: &AlsaCaptureContext) -> Result<OpenedAlsaSession> {
+    let pcm = alsa::pcm::PCM::new(&ctx.source_name, alsa::Direction::Capture, true)
+        .with_context(|| format!("Failed to open ALSA device {}", ctx.source_name))?;
+    let (actual_rate, read_frames) = configure_alsa_hw_params(&pcm, ctx)?;
+    Ok(OpenedAlsaSession {
+        pcm,
+        actual_rate,
+        read_frames,
+    })
+}
+
+fn run_alsa_capture_session(ctx: &mut AlsaCaptureContext) -> Result<()> {
+    let session = open_alsa_capture_pcm(ctx)?;
+    match ctx.sample_format {
+        AlsaSampleFormat::S32LE => {
+            let io = session.pcm.io_i32()?;
+            run_alsa_capture_loop(ctx, &session, io, |sample| {
+                (sample as f64 / 2_147_483_648.0) as f32
+            })
+        }
+        AlsaSampleFormat::F32LE => {
+            let io = session.pcm.io_f32()?;
+            run_alsa_capture_loop(ctx, &session, io, |sample| sample)
+        }
+        AlsaSampleFormat::S16LE => {
+            let io = session.pcm.io_i16()?;
+            run_alsa_capture_loop(ctx, &session, io, i16_to_f32)
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_alsa_capture_loop<S, F>(
-    pcm: &alsa::pcm::PCM,
-    io: alsa::pcm::IO<'_, S>,
-    producer: &mut Producer<f32>,
-    peak_amplitude_shared: &Arc<AtomicU64>,
-    capture_delay_ms: &Arc<AtomicU64>,
-    stop_capture: &Arc<AtomicBool>,
-    read_frames: usize,
+struct AlsaProcessingState {
+    dsp: crate::devices::dsp_filter::LiveAudioDsp,
+    dc_blocker: DcBlocker,
     rate: u32,
-    channels: u16,
-    samples_captured: &Arc<AtomicU64>,
-    capture_progress: &mut AudioCaptureProgress,
-    replay: &crate::replay::AudioTap,
+}
+
+impl AlsaProcessingState {
+    fn new(ctx: &AlsaCaptureContext, rate: u32) -> Self {
+        let initial_filter = ctx
+            .replay
+            .filter
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        Self {
+            dsp: crate::devices::dsp_filter::LiveAudioDsp::new(&initial_filter, rate),
+            dc_blocker: DcBlocker::new(PcmFormat {
+                sample_rate: rate,
+                channels: ctx.pcm_format.channels,
+            }),
+            rate,
+        }
+    }
+
+    fn reset(&mut self, replay: &crate::replay::AudioTap) {
+        replay.mark_discontinuity();
+        self.dsp.reset();
+        self.dc_blocker.reset();
+    }
+
+    fn wait_for_samples(&mut self, pcm: &alsa::pcm::PCM, ctx: &AlsaCaptureContext) -> Result<()> {
+        if ctx
+            .capture_progress
+            .session_stalled(ALSA_STALL_TIMEOUT, ALSA_RECOVERY_TIMEOUT)
+        {
+            return Err(anyhow!(
+                "ALSA capture produced no samples for {:?}",
+                ALSA_STALL_TIMEOUT
+            ));
+        }
+        if let Err(wait_error) = pcm.wait(Some(ALSA_CAPTURE_POLL_TIMEOUT_MS)) {
+            self.reset(&ctx.replay);
+            recover_alsa_capture(pcm, wait_error)?;
+        }
+        Ok(())
+    }
+
+    fn process_and_submit(
+        &mut self,
+        ctx: &mut AlsaCaptureContext,
+        pcm: &alsa::pcm::PCM,
+        samples: &mut [f32],
+        frames: usize,
+    ) {
+        let channels = ctx.pcm_format.channels;
+        self.dc_blocker.process_interleaved(samples);
+        if let Ok(filter_config) = ctx.replay.filter.try_read() {
+            self.dsp.reconfigure(&filter_config, self.rate);
+        }
+        if self.dsp.enabled {
+            self.dsp.process_interleaved(samples, channels as usize);
+        }
+        push_to_ring(ctx, samples);
+        // Playback receives samples first; disabled replay performs no extra ALSA query.
+        let audio_fmt = crate::replay::AudioFormat {
+            rate: self.rate,
+            channels,
+        };
+        ctx.replay.observe_reactive(samples, audio_fmt);
+        if ctx.replay.is_enabled() {
+            let delay = pcm.delay().unwrap_or(0).max(0);
+            let at =
+                crate::replay::now_us() - (delay + frames as i64) * 1_000_000 / self.rate as i64;
+            ctx.replay.submit(samples, audio_fmt, at);
+        }
+    }
+}
+
+fn update_capture_delay_metric(pcm: &alsa::pcm::PCM, rate: u32, capture_delay_ms: &AtomicU64) {
+    if let Ok(delay_frames) = pcm.delay() {
+        let delay_ms = (delay_frames.max(0) as f64 / rate as f64 * 1000.0) as u64;
+        capture_delay_ms.store(delay_ms, Ordering::Relaxed);
+    }
+}
+
+fn convert_samples<S: Copy, F: Fn(S) -> f32>(input: &[S], output: &mut [f32], convert: &F) {
+    for (out, &inp) in output.iter_mut().zip(input.iter()) {
+        *out = convert(inp);
+    }
+}
+
+fn run_alsa_capture_loop<S, F>(
+    ctx: &mut AlsaCaptureContext,
+    session: &OpenedAlsaSession,
+    io: alsa::pcm::IO<'_, S>,
     convert: F,
 ) -> Result<()>
 where
     S: Copy + Default,
     F: Fn(S) -> f32,
 {
-    replay.mark_discontinuity();
-    capture_progress.mark_session_started();
-    let initial_filter = replay.filter.read().map(|c| c.clone()).unwrap_or_default();
-    let mut dsp = crate::devices::dsp_filter::LiveAudioDsp::new(&initial_filter, rate);
-    let mut dc_blocker = DcBlocker::new(rate, channels);
-
-    let buffer_samples = read_frames * channels as usize;
+    ctx.replay.mark_discontinuity();
+    ctx.capture_progress.mark_session_started();
+    let mut state = AlsaProcessingState::new(ctx, session.actual_rate);
+    let channels = ctx.pcm_format.channels as usize;
+    let buffer_samples = session.read_frames * channels;
     let mut input_buf = vec![S::default(); buffer_samples];
     let mut converted_buf = vec![0.0f32; buffer_samples];
-    while !stop_capture.load(Ordering::Relaxed) {
-        if let Ok(delay_frames) = pcm.delay() {
-            let delay_ms = (delay_frames.max(0) as f64 / rate as f64 * 1000.0) as u64;
-            capture_delay_ms.store(delay_ms, Ordering::Relaxed);
-        }
 
+    while !ctx.stop_capture.load(Ordering::Relaxed) {
+        update_capture_delay_metric(&session.pcm, session.actual_rate, &ctx.capture_delay_ms);
         match io.readi(&mut input_buf) {
+            Ok(0) => state.wait_for_samples(&session.pcm, ctx)?,
             Ok(frames) => {
-                let sample_count = frames * channels as usize;
-                if sample_count == 0 {
-                    wait_for_alsa_samples(
-                        pcm,
-                        capture_progress,
-                        replay,
-                        &mut dsp,
-                        &mut dc_blocker,
-                    )?;
-                    continue;
-                }
-                capture_progress.mark_samples();
-                for (output, input) in converted_buf
-                    .iter_mut()
-                    .zip(input_buf.iter())
-                    .take(sample_count)
-                {
-                    *output = convert(*input);
-                }
-
-                dc_blocker.process_interleaved(&mut converted_buf[..sample_count]);
-
-                if let Ok(filter_config) = replay.filter.try_read() {
-                    dsp.reconfigure(&filter_config, rate);
-                }
-                if dsp.enabled {
-                    dsp.process_interleaved(&mut converted_buf[..sample_count], channels as usize);
-                }
-
-                let mut local_max = 0.0f32;
-                for sample in &converted_buf[..sample_count] {
-                    local_max = local_max.max(sample.abs());
-                }
-
-                push_to_ring(
-                    producer,
-                    &converted_buf,
-                    sample_count,
-                    channels as usize,
-                    local_max,
-                    peak_amplitude_shared,
-                    samples_captured,
-                );
-                // Playback receives samples first; disabled replay performs no extra ALSA query.
-                replay.observe_reactive(&converted_buf[..sample_count], rate, channels);
-                if replay.is_enabled() {
-                    let delay = pcm.delay().unwrap_or(0).max(0);
-                    let at =
-                        crate::replay::now_us() - (delay + frames as i64) * 1_000_000 / rate as i64;
-                    replay.submit(&converted_buf[..sample_count], rate, channels, at);
-                }
+                ctx.capture_progress.mark_samples();
+                let count = frames * channels;
+                convert_samples(&input_buf[..count], &mut converted_buf[..count], &convert);
+                state.process_and_submit(ctx, &session.pcm, &mut converted_buf[..count], frames);
             }
-            Err(error) if error.errno() == alsa::nix::errno::Errno::EAGAIN => {
-                wait_for_alsa_samples(pcm, capture_progress, replay, &mut dsp, &mut dc_blocker)?;
+            Err(err) if err.errno() == alsa::nix::errno::Errno::EAGAIN => {
+                state.wait_for_samples(&session.pcm, ctx)?;
             }
-            Err(error) => {
-                replay.mark_discontinuity();
-                dsp.reset();
-                dc_blocker.reset();
-                recover_alsa_capture(pcm, error)?;
+            Err(err) => {
+                state.reset(&ctx.replay);
+                recover_alsa_capture(&session.pcm, err)?;
             }
         }
-    }
-
-    Ok(())
-}
-
-fn wait_for_alsa_samples(
-    pcm: &alsa::pcm::PCM,
-    capture_progress: &AudioCaptureProgress,
-    replay: &crate::replay::AudioTap,
-    dsp: &mut crate::devices::dsp_filter::LiveAudioDsp,
-    dc_blocker: &mut DcBlocker,
-) -> Result<()> {
-    if capture_progress.session_stalled(ALSA_STALL_TIMEOUT, ALSA_RECOVERY_TIMEOUT) {
-        return Err(anyhow!(
-            "ALSA capture produced no samples for {:?}",
-            ALSA_STALL_TIMEOUT
-        ));
-    }
-    if let Err(wait_error) = pcm.wait(Some(ALSA_CAPTURE_POLL_TIMEOUT_MS)) {
-        replay.mark_discontinuity();
-        dsp.reset();
-        dc_blocker.reset();
-        recover_alsa_capture(pcm, wait_error)?;
     }
     Ok(())
 }
@@ -1410,35 +1677,37 @@ fn sleep_until_reconnect(stop_capture: &AtomicBool) {
     }
 }
 
-fn push_to_ring(
-    producer: &mut Producer<f32>,
-    f32_buf: &[f32],
-    sample_count: usize,
-    channels: usize,
-    local_max: f32,
-    peak_amplitude_shared: &Arc<AtomicU64>,
-    samples_captured: &Arc<AtomicU64>,
-) {
-    let free = producer.slots();
-    let safe_free = (free / channels) * channels;
-    let to_push = std::cmp::min(safe_free, sample_count);
-    let safe_to_push = (to_push / channels) * channels;
-
-    if safe_to_push > 0 {
-        if let Ok(mut chunk) = producer.write_chunk(safe_to_push) {
-            let (slice1, slice2) = chunk.as_mut_slices();
-            let split_idx = slice1.len();
-            slice1.copy_from_slice(&f32_buf[..split_idx]);
-            if !slice2.is_empty() {
-                slice2.copy_from_slice(&f32_buf[split_idx..safe_to_push]);
-            }
-            chunk.commit_all();
-        }
+fn write_aligned_samples(producer: &mut Producer<f32>, samples: &[f32], safe_to_push: usize) {
+    if safe_to_push == 0 {
+        return;
     }
+    let Ok(mut chunk) = producer.write_chunk(safe_to_push) else {
+        return;
+    };
+    let (slice1, slice2) = chunk.as_mut_slices();
+    let split_idx = slice1.len();
+    slice1.copy_from_slice(&samples[..split_idx]);
+    if !slice2.is_empty() {
+        slice2.copy_from_slice(&samples[split_idx..safe_to_push]);
+    }
+    chunk.commit_all();
+}
 
+fn push_to_ring(ctx: &mut AlsaCaptureContext, samples: &[f32]) {
+    let channels = ctx.pcm_format.channels as usize;
+    let free = ctx.producer.slots();
+    let safe_free = (free / channels) * channels;
+    let to_push = std::cmp::min(safe_free, samples.len());
+    let safe_to_push = (to_push / channels) * channels;
+    write_aligned_samples(&mut ctx.producer, samples, safe_to_push);
+
+    let local_max = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
     let peak_bits = (local_max * 1000.0) as u64;
-    peak_amplitude_shared.fetch_max(peak_bits, Ordering::Relaxed);
-    let _ = samples_captured.fetch_add(sample_count as u64, Ordering::Relaxed);
+    ctx.peak_amplitude_shared
+        .fetch_max(peak_bits, Ordering::Relaxed);
+    let _ = ctx
+        .samples_captured
+        .fetch_add(samples.len() as u64, Ordering::Relaxed);
 }
 
 const SHARED_PLAYBACK_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -1479,17 +1748,32 @@ impl<H: Clone + Send + 'static> Drop for SharedPlaybackGuard<H> {
 }
 
 impl<H: Clone + Send + 'static> PlaybackCoordinator<H> {
+    fn make_guard(self: &Arc<Self>, handle: H) -> (SharedPlaybackGuard<H>, H) {
+        (
+            SharedPlaybackGuard {
+                coord: Arc::clone(self),
+            },
+            handle,
+        )
+    }
+
+    fn release_failed_acquire(&self, state: &mut PlaybackCoordinatorState<H>) -> anyhow::Error {
+        state.active_count = state.active_count.saturating_sub(1);
+        if state.active_count == 0 {
+            self.cv.notify_all();
+        }
+        let err_msg = state
+            .last_open_error
+            .clone()
+            .unwrap_or_else(|| "Failed to open audio output stream".to_string());
+        anyhow!(err_msg)
+    }
+
     fn acquire(self: &Arc<Self>) -> Result<(SharedPlaybackGuard<H>, H)> {
         let mut state = self.mutex.lock().unwrap();
-
         if let Some(handle) = state.handle.clone() {
             state.active_count += 1;
-            return Ok((
-                SharedPlaybackGuard {
-                    coord: Arc::clone(self),
-                },
-                handle,
-            ));
+            return Ok(self.make_guard(handle));
         }
 
         state.active_count += 1;
@@ -1501,30 +1785,101 @@ impl<H: Clone + Send + 'static> PlaybackCoordinator<H> {
             state = self.cv.wait(state).unwrap();
         }
 
-        if let Some(ref handle) = state.handle {
-            Ok((
-                SharedPlaybackGuard {
-                    coord: Arc::clone(self),
-                },
-                handle.clone(),
-            ))
+        if let Some(handle) = state.handle.clone() {
+            Ok(self.make_guard(handle))
         } else {
-            state.active_count = state.active_count.saturating_sub(1);
-            if state.active_count == 0 {
-                self.cv.notify_all();
-            }
-            let err_msg = state
-                .last_open_error
-                .clone()
-                .unwrap_or_else(|| "Failed to open audio output stream".to_string());
-            Err(anyhow!(err_msg))
+            Err(self.release_failed_acquire(&mut state))
         }
+    }
+}
+
+fn perform_coordinator_open<'a, S, H, F>(
+    coord: &'a PlaybackCoordinator<H>,
+    mut state: std::sync::MutexGuard<'a, PlaybackCoordinatorState<H>>,
+    current_stream: &mut Option<S>,
+    open_fn: &mut F,
+) -> std::sync::MutexGuard<'a, PlaybackCoordinatorState<H>>
+where
+    F: FnMut() -> Result<(S, H)>,
+{
+    state.opening = false;
+    drop(state);
+
+    let result = open_fn();
+    state = coord.mutex.lock().unwrap();
+    state.generation = state.generation.wrapping_add(1);
+
+    match result {
+        Ok((stream, handle)) if state.active_count > 0 => {
+            *current_stream = Some(stream);
+            state.handle = Some(handle);
+            state.last_open_error = None;
+        }
+        Ok((stream, _)) => {
+            state.handle = None;
+            state.last_open_error = None;
+            drop(state);
+            drop(stream);
+            state = coord.mutex.lock().unwrap();
+        }
+        Err(e) => {
+            state.handle = None;
+            state.last_open_error = Some(format!("{e:#}"));
+        }
+    }
+    coord.cv.notify_all();
+    state
+}
+
+fn wait_idle_or_close<'a, S, H>(
+    coord: &'a PlaybackCoordinator<H>,
+    state: std::sync::MutexGuard<'a, PlaybackCoordinatorState<H>>,
+    current_stream: &mut Option<S>,
+) -> std::sync::MutexGuard<'a, PlaybackCoordinatorState<H>> {
+    let (mut state, timeout_res) = coord.cv.wait_timeout(state, coord.idle_timeout).unwrap();
+    if state.active_count == 0 && timeout_res.timed_out() {
+        state.handle = None;
+        let stream_to_drop = current_stream.take();
+        drop(state);
+        drop(stream_to_drop);
+        tracing::debug!("Closed idle shared Rodio output stream");
+        state = coord.mutex.lock().unwrap();
+    }
+    state
+}
+
+fn run_playback_coordinator_loop<S, H, F>(owner_coord: Arc<PlaybackCoordinator<H>>, mut open_fn: F)
+where
+    H: Clone + Send + 'static,
+    F: FnMut() -> Result<(S, H)> + Send + 'static,
+{
+    let mut current_stream: Option<S> = None;
+    let mut state = owner_coord.mutex.lock().unwrap();
+
+    loop {
+        if state.opening && current_stream.is_none() {
+            state =
+                perform_coordinator_open(&owner_coord, state, &mut current_stream, &mut open_fn);
+            continue;
+        }
+        if state.active_count == 0 && current_stream.is_some() {
+            state = wait_idle_or_close(&owner_coord, state, &mut current_stream);
+            continue;
+        }
+        let should_exit = state.active_count == 0
+            && !state.opening
+            && current_stream.is_none()
+            && Arc::strong_count(&owner_coord) == 1;
+        if should_exit {
+            break;
+        }
+        state = owner_coord.cv.wait(state).unwrap();
     }
 }
 
 fn spawn_playback_coordinator<S, H, F>(
     idle_timeout: Duration,
-    mut open_fn: F,
+    open_fn: F,
 ) -> Arc<PlaybackCoordinator<H>>
 where
     H: Clone + Send + 'static,
@@ -1545,71 +1900,7 @@ where
     let owner_coord = Arc::clone(&coord);
     let _ = thread::Builder::new()
         .name("michadame-audio-output".to_string())
-        .spawn(move || {
-            let mut current_stream: Option<S> = None;
-            let mut state = owner_coord.mutex.lock().unwrap();
-
-            loop {
-                if state.opening && current_stream.is_none() {
-                    state.opening = false;
-                    drop(state);
-
-                    let result = open_fn();
-
-                    state = owner_coord.mutex.lock().unwrap();
-                    state.generation = state.generation.wrapping_add(1);
-
-                    match result {
-                        Ok((stream, handle)) => {
-                            if state.active_count > 0 {
-                                current_stream = Some(stream);
-                                state.handle = Some(handle);
-                                state.last_open_error = None;
-                            } else {
-                                state.handle = None;
-                                state.last_open_error = None;
-                                drop(state);
-                                drop(stream);
-                                state = owner_coord.mutex.lock().unwrap();
-                            }
-                        }
-                        Err(e) => {
-                            state.handle = None;
-                            state.last_open_error = Some(format!("{e:#}"));
-                        }
-                    }
-                    owner_coord.cv.notify_all();
-                    continue;
-                }
-
-                if state.active_count == 0 && current_stream.is_some() {
-                    let (new_state, timeout_res) = owner_coord
-                        .cv
-                        .wait_timeout(state, owner_coord.idle_timeout)
-                        .unwrap();
-                    state = new_state;
-                    if state.active_count == 0 && timeout_res.timed_out() {
-                        state.handle = None;
-                        let stream_to_drop = current_stream.take();
-                        drop(state);
-                        drop(stream_to_drop);
-                        tracing::debug!("Closed idle shared Rodio output stream");
-                        state = owner_coord.mutex.lock().unwrap();
-                    }
-                    continue;
-                }
-
-                if state.active_count == 0
-                    && !state.opening
-                    && current_stream.is_none()
-                    && Arc::strong_count(&owner_coord) == 1
-                {
-                    break;
-                }
-
-                state = owner_coord.cv.wait(state).unwrap();
-            }
-        });
+        .spawn(move || run_playback_coordinator_loop(owner_coord, open_fn));
 
     coord
 }
@@ -1648,42 +1939,44 @@ fn open_device_preferring_48khz(
     // CPAL's Linux ALSA backend hardcodes 44,100 Hz in `default_output_config()` whenever
     // 44.1 kHz lies in [min_rate, max_rate], forcing 48 kHz capture audio through Rodio's linear
     // resampler. Explicitly request 48,000 Hz stereo F32 when supported, falling back cleanly.
-    if let Ok(supported_configs) = device.supported_output_configs() {
-        if let Some(config_48k) = select_preferred_48khz_config(supported_configs) {
-            if let Ok(stream) = OutputStream::try_from_device_config(device, config_48k) {
-                return Ok(stream);
-            }
+    let config_48k = device
+        .supported_output_configs()
+        .ok()
+        .and_then(select_preferred_48khz_config);
+    if let Some(config) = config_48k {
+        if let Ok(stream) = OutputStream::try_from_device_config(device, config) {
+            return Ok(stream);
         }
     }
 
     OutputStream::try_from_device(device).context("Failed to open output stream on device")
 }
 
-fn open_hardware_output_stream() -> Result<(OutputStream, rodio::OutputStreamHandle)> {
-    // On Linux, the "default" host is ALSA, but for output we want to hit the sound server
-    // (PipeWire / PulseAudio) at 48 kHz rather than opening raw hardware at 44.1 kHz.
-    let host = cpal::default_host();
-    let mut prioritized = Vec::new();
-
-    if let Ok(devices) = host.output_devices() {
-        for device in devices {
-            if let Ok(name) = device.name() {
-                if let Some(rank) = prioritized_output_device_rank(&name) {
-                    prioritized.push((rank, name, device));
-                }
-            }
-        }
-    }
-
+fn collect_prioritized_output_devices(host: &cpal::Host) -> Vec<(u8, String, cpal::Device)> {
+    let mut prioritized: Vec<_> = host
+        .output_devices()
+        .into_iter()
+        .flatten()
+        .filter_map(|device| {
+            let name = device.name().ok()?;
+            let rank = prioritized_output_device_rank(&name)?;
+            Some((rank, name, device))
+        })
+        .collect();
     prioritized.sort_by(|(rank_a, name_a, _), (rank_b, name_b, _)| {
         rank_b.cmp(rank_a).then_with(|| name_a.cmp(name_b))
     });
+    prioritized
+}
 
+fn try_open_prioritized_devices(
+    prioritized: Vec<(u8, String, cpal::Device)>,
+) -> Option<(OutputStream, rodio::OutputStreamHandle)> {
     for (_, name, device) in prioritized {
         match open_device_preferring_48khz(&device) {
             Ok(stream) => {
                 tracing::info!("Opened prioritized output device: {}", name);
-                return Ok(stream);
+                return Some(stream);
             }
             Err(err) => {
                 tracing::debug!(
@@ -1694,14 +1987,22 @@ fn open_hardware_output_stream() -> Result<(OutputStream, rodio::OutputStreamHan
             }
         }
     }
+    None
+}
 
+fn open_hardware_output_stream() -> Result<(OutputStream, rodio::OutputStreamHandle)> {
+    // On Linux, the "default" host is ALSA, but for output we want to hit the sound server
+    // (PipeWire / PulseAudio) at 48 kHz rather than opening raw hardware at 44.1 kHz.
+    let host = cpal::default_host();
+    if let Some(stream) = try_open_prioritized_devices(collect_prioritized_output_devices(&host)) {
+        return Ok(stream);
+    }
     if let Some(default_device) = host.default_output_device() {
         if let Ok(stream) = open_device_preferring_48khz(&default_device) {
             tracing::info!("Opened default output device at preferred rate");
             return Ok(stream);
         }
     }
-
     tracing::info!("Using system default output stream fallback");
     OutputStream::try_default().context("Failed to open default output stream")
 }
@@ -1736,15 +2037,21 @@ mod tests {
         buffer_size: u32,
     ) -> LiveSource {
         LiveSource::new(
-            Arc::new(PlaybackStatistics::default()),
             consumer,
-            channels,
-            sample_rate,
-            buffer_size,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            LiveSourceConfig {
+                format: PcmFormat {
+                    sample_rate,
+                    channels,
+                },
+                buffer_size,
+            },
+            LiveSourceControls {
+                statistics: Arc::new(PlaybackStatistics::default()),
+                audio_latency_ms: Arc::new(AtomicU64::new(0)),
+                capture_delay_ms: Arc::new(AtomicU64::new(0)),
+                stop_playback: Arc::new(AtomicBool::new(false)),
+                volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            },
         )
     }
 
@@ -1909,7 +2216,10 @@ mod tests {
     fn dc_offset_silence_produces_zero_impulse_across_capture_and_playback() {
         // Typical USB HDMI capture card DC bias during silent game screen (~+64 LSB in S16LE).
         let dc_bias = 64.0f32 / 32768.0;
-        let mut dc_blocker = DcBlocker::new(48_000, 2);
+        let mut dc_blocker = DcBlocker::new(PcmFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        });
         let (mut producer, consumer) = RingBuffer::<f32>::new(48_000 * 2 * 2);
         let mut source = make_test_live_source(consumer, 2, 48_000, 1024);
 
@@ -2006,20 +2316,26 @@ mod tests {
         let live_target = Arc::new(AtomicU32::new(100));
         let eff_target = Arc::new(AtomicU32::new(0));
         let mut source = LiveSource::new_network_stream(
-            Arc::new(PlaybackStatistics::default()),
             consumer,
-            2,
-            48_000,
-            100,
-            15,
-            60,
-            300,
-            Some(Arc::clone(&live_target)),
-            Some(Arc::clone(&eff_target)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(10)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            NetworkStreamTuning {
+                format: PcmFormat {
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+                target_ms: 100,
+                adaptive_step_ms: 15,
+                max_adaptive_bonus_ms: 60,
+                min_max_drift_ms: 300,
+                live_target_ms: Some(Arc::clone(&live_target)),
+                effective_target_ms: Some(Arc::clone(&eff_target)),
+            },
+            LiveSourceControls {
+                statistics: Arc::new(PlaybackStatistics::default()),
+                audio_latency_ms: Arc::new(AtomicU64::new(0)),
+                capture_delay_ms: Arc::new(AtomicU64::new(10)),
+                stop_playback: Arc::new(AtomicBool::new(false)),
+                volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            },
         );
 
         assert_eq!(source.prebuffer_frames, 4_800);
@@ -2163,168 +2479,168 @@ mod tests {
         assert!(prioritized_output_device_rank("hw:CARD=PCH,DEV=0").is_none());
     }
 
+    fn test_hint(name: &str, desc: &str, direction: Option<alsa::Direction>) -> AudioDeviceHint {
+        AudioDeviceHint {
+            name: name.to_string(),
+            desc: desc.to_string(),
+            direction,
+        }
+    }
+
     #[test]
     fn test_is_usable_input_device_filtering() {
         use alsa::Direction;
 
         // Valid input devices
-        assert!(is_usable_input_device(
+        assert!(is_usable_input_device(&test_hint(
             "pulse",
             "PulseAudio Sound Server",
             None
-        ));
-        assert!(is_usable_input_device(
+        )));
+        assert!(is_usable_input_device(&test_hint(
             "pipewire",
             "PipeWire Sound Server",
             None
-        ));
-        assert!(is_usable_input_device(
+        )));
+        assert!(is_usable_input_device(&test_hint(
             "default",
             "Default Audio Device",
             None
-        ));
-        assert!(is_usable_input_device(
+        )));
+        assert!(is_usable_input_device(&test_hint(
             "default:CARD=PCH",
             "HDA Intel PCH, ALC1220 Analog\nDefault Audio Device",
             None
-        ));
-        assert!(is_usable_input_device(
+        )));
+        assert!(is_usable_input_device(&test_hint(
             "default:CARD=U25773",
             "UGREEN 25773, USB Audio\nDefault Audio Device",
             Some(Direction::Capture)
-        ));
-        assert!(is_usable_input_device(
+        )));
+        assert!(is_usable_input_device(&test_hint(
             "front:CARD=PCH,DEV=0",
             "HDA Intel PCH, ALC1220 Analog\nFront output / input",
             None
-        ));
+        )));
 
         // Output-only direction
-        assert!(!is_usable_input_device(
+        assert!(!is_usable_input_device(&test_hint(
             "anything",
             "Any device",
             Some(Direction::Playback)
-        ));
+        )));
 
         // Output descriptions
-        assert!(!is_usable_input_device(
+        assert!(!is_usable_input_device(&test_hint(
             "hdmi:CARD=HDMI,DEV=0",
             "HDA ATI HDMI, LG ULTRAFINE\nHDMI Audio Output",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "iec958:CARD=PCH,DEV=0",
             "HDA Intel PCH\nIEC958 (S/PDIF) Digital Audio Output",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "surround51:CARD=PCH,DEV=0",
             "5.1 Surround output to Front, Center, Rear and Subwoofer speakers",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "usbstream:CARD=PCH",
             "USB Stream Output",
             None
-        ));
+        )));
 
         // ALSA plugins & internal endpoints
-        assert!(!is_usable_input_device("null", "Discard all samples", None));
-        assert!(!is_usable_input_device(
+        assert!(!is_usable_input_device(&test_hint(
+            "null",
+            "Discard all samples",
+            None
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "samplerate",
             "Rate Converter Plugin",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "speexrate",
             "Rate Converter Plugin",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "lavrate",
             "Rate Converter Plugin",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "upmix",
             "Plugin for channel upmix",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "vdownmix",
             "Plugin for channel downmix",
             None
-        ));
-        assert!(!is_usable_input_device(
+        )));
+        assert!(!is_usable_input_device(&test_hint(
             "jack",
             "JACK Audio Connection Kit",
             None
-        ));
-        assert!(!is_usable_input_device("oss", "Open Sound System", None));
+        )));
+        assert!(!is_usable_input_device(&test_hint(
+            "oss",
+            "Open Sound System",
+            None
+        )));
 
         // Duplicates
-        assert!(!is_usable_input_device(
+        assert!(!is_usable_input_device(&test_hint(
             "sysdefault:CARD=PCH",
             "Default Audio Device",
             None
-        ));
+        )));
     }
 
     #[test]
     fn test_find_audio_devices_only_returns_usable_inputs() {
         use alsa::Direction;
         let synthetic_hints = vec![
-            (
-                "pulse".to_string(),
-                "PulseAudio Sound Server".to_string(),
-                None,
-            ),
-            (
-                "pipewire".to_string(),
-                "PipeWire Sound Server".to_string(),
-                None,
-            ),
-            (
-                "default:CARD=PCH".to_string(),
-                "HDA Intel PCH, ALC1220 Analog\nDefault Audio Device".to_string(),
+            test_hint("pulse", "PulseAudio Sound Server", None),
+            test_hint("pipewire", "PipeWire Sound Server", None),
+            test_hint(
+                "default:CARD=PCH",
+                "HDA Intel PCH, ALC1220 Analog\nDefault Audio Device",
                 Some(Direction::Capture),
             ),
-            (
-                "front:CARD=PCH,DEV=0".to_string(),
-                "HDA Intel PCH, ALC1220 Analog\nFront output / input".to_string(),
+            test_hint(
+                "front:CARD=PCH,DEV=0",
+                "HDA Intel PCH, ALC1220 Analog\nFront output / input",
                 None,
             ),
-            (
-                "sysdefault:CARD=PCH".to_string(),
-                "HDA Intel PCH\nDefault Audio Device".to_string(),
+            test_hint(
+                "sysdefault:CARD=PCH",
+                "HDA Intel PCH\nDefault Audio Device",
                 None,
             ),
-            (
-                "surround51:CARD=PCH,DEV=0".to_string(),
-                "5.1 Surround output to Front, Center, Rear and Subwoofer speakers".to_string(),
+            test_hint(
+                "surround51:CARD=PCH,DEV=0",
+                "5.1 Surround output to Front, Center, Rear and Subwoofer speakers",
                 None,
             ),
-            (
-                "iec958:CARD=PCH,DEV=0".to_string(),
-                "HDA Intel PCH\nIEC958 (S/PDIF) Digital Audio Output".to_string(),
+            test_hint(
+                "iec958:CARD=PCH,DEV=0",
+                "HDA Intel PCH\nIEC958 (S/PDIF) Digital Audio Output",
                 None,
             ),
-            (
-                "hdmi:CARD=HDMI,DEV=0".to_string(),
-                "HDA ATI HDMI\nHDMI Audio Output".to_string(),
+            test_hint(
+                "hdmi:CARD=HDMI,DEV=0",
+                "HDA ATI HDMI\nHDMI Audio Output",
                 None,
             ),
-            (
-                "usbstream:CARD=PCH".to_string(),
-                "USB Stream Output".to_string(),
-                None,
-            ),
-            ("null".to_string(), "Discard all samples".to_string(), None),
-            (
-                "samplerate".to_string(),
-                "Rate Converter Plugin".to_string(),
-                None,
-            ),
+            test_hint("usbstream:CARD=PCH", "USB Stream Output", None),
+            test_hint("null", "Discard all samples", None),
+            test_hint("samplerate", "Rate Converter Plugin", None),
         ];
 
         let devices = filter_usable_audio_hints(synthetic_hints, |_| true);

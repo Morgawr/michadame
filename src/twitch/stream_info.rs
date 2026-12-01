@@ -285,66 +285,150 @@ impl StreamInfoState {
             .expect("spawn category search thread");
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
-        let mut changed = false;
-        changed |= self.box_art_cache.poll(ctx);
+    fn poll_search_debounce(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.search_debounce else {
+            return;
+        };
+        if t.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.search_debounce = None;
+        if self.search_input != self.last_searched_query {
+            self.queue_search(self.search_input.clone(), ctx);
+        }
+    }
 
-        // Handle debounce for search keystrokes
-        if let Some(t) = self.search_debounce {
-            if t.elapsed() >= Duration::from_millis(250) {
-                self.search_debounce = None;
-                if self.search_input != self.last_searched_query {
-                    self.queue_search(self.search_input.clone(), ctx);
+    fn apply_info_event(&mut self, event: InfoEvent) {
+        match event {
+            InfoEvent::ChannelFetched(Ok(info)) => {
+                self.title_input = info.title.clone();
+                self.original_title = info.title;
+                self.category = info.category.clone();
+                self.original_category = info.category;
+                self.is_loading = false;
+            }
+            InfoEvent::ChannelFetched(Err(e)) => {
+                self.status_message = Some((true, e));
+                self.is_loading = false;
+            }
+            InfoEvent::ChannelUpdated(Ok(info)) => {
+                self.original_title = info.title.clone();
+                self.original_category = info.category.clone();
+                self.status_message = Some((false, "Stream info updated successfully!".into()));
+                self.is_saving = false;
+            }
+            InfoEvent::ChannelUpdated(Err(e)) => {
+                self.status_message = Some((true, e));
+                self.is_saving = false;
+            }
+            InfoEvent::CategoriesSearched { query, results } => {
+                if query == self.search_input {
+                    self.search_results = results.unwrap_or_default();
+                    self.is_searching = false;
                 }
             }
         }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        let mut changed = self.box_art_cache.poll(ctx);
+        self.poll_search_debounce(ctx);
 
         while let Ok(event) = self.event_rx.try_recv() {
             changed = true;
-            match event {
-                InfoEvent::ChannelFetched(Ok(info)) => {
-                    self.title_input = info.title.clone();
-                    self.original_title = info.title;
-                    self.category = info.category.clone();
-                    self.original_category = info.category;
-                    self.is_loading = false;
-                }
-                InfoEvent::ChannelFetched(Err(e)) => {
-                    self.status_message = Some((true, e));
-                    self.is_loading = false;
-                }
-                InfoEvent::ChannelUpdated(Ok(info)) => {
-                    self.original_title = info.title.clone();
-                    self.original_category = info.category.clone();
-                    self.status_message = Some((false, "Stream info updated successfully!".into()));
-                    self.is_saving = false;
-                }
-                InfoEvent::ChannelUpdated(Err(e)) => {
-                    self.status_message = Some((true, e));
-                    self.is_saving = false;
-                }
-                InfoEvent::CategoriesSearched { query, results } => {
-                    if query == self.search_input {
-                        self.search_results = results.unwrap_or_default();
-                        self.is_searching = false;
-                    }
-                }
-            }
+            self.apply_info_event(event);
         }
 
         changed
     }
 }
 
-pub fn search_categories_gql(query: &str) -> Result<Vec<StreamCategory>, String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
+enum GqlOperation {
+    CategorySearch,
+    GetGame,
+}
+
+impl GqlOperation {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::CategorySearch => "CategorySearch",
+            Self::GetGame => "GetGame",
+        }
     }
-    let query_esc = q.replace('\\', "\\\\").replace('"', "\\\"");
-    let gql_query = format!(
+}
+
+fn escape_gql_string(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn execute_gql_query(
+    operation: GqlOperation,
+    gql_query: &str,
+) -> Result<serde_json::Value, String> {
+    let payload = serde_json::json!([{
+        "operationName": operation.as_str(),
+        "query": gql_query,
+    }]);
+    let body_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let resp = super::http_agent()
+        .post(GQL_URL)
+        .timeout(Duration::from_secs(10))
+        .set("Client-Id", GQL_CLIENT_ID)
+        .set("Content-Type", "application/json")
+        .send_string(&body_str)
+        .map_err(|e| e.to_string())?;
+    let json_val = read_json(resp);
+    let first = json_val
+        .as_array()
+        .ok_or("Invalid response array")?
+        .first()
+        .ok_or("Empty response")?
+        .clone();
+    Ok(first)
+}
+
+fn parse_gql_category(node: &serde_json::Value) -> StreamCategory {
+    let id = node
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let name = node
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let box_art_url = node
+        .get("boxArtURL")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let followers = node.get("followersCount").and_then(|v| v.as_u64());
+    let tags = node
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("localizedName").and_then(|n| n.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    StreamCategory {
+        id,
+        name,
+        box_art_url,
+        followers,
+        tags,
+    }
+}
+
+fn category_search_gql(query: &str) -> String {
+    let query_esc = escape_gql_string(query);
+    format!(
         r#"query CategorySearch {{
-            searchCategories(query: "{}") {{
+            searchCategories(query: "{query_esc}") {{
                 edges {{
                     node {{
                         id
@@ -358,86 +442,38 @@ pub fn search_categories_gql(query: &str) -> Result<Vec<StreamCategory>, String>
                     }}
                 }}
             }}
-        }}"#,
-        query_esc
-    );
-    let payload = serde_json::json!([{
-        "operationName": "CategorySearch",
-        "query": gql_query,
-    }]);
+        }}"#
+    )
+}
 
-    let body_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    let resp = super::http_agent()
-        .post(GQL_URL)
-        .timeout(Duration::from_secs(10))
-        .set("Client-Id", GQL_CLIENT_ID)
-        .set("Content-Type", "application/json")
-        .send_string(&body_str)
-        .map_err(|e| e.to_string())?;
-
-    let json_val = read_json(resp);
-    let arr = json_val.as_array().ok_or("Invalid response array")?;
-    let first = arr.first().ok_or("Empty response")?;
-
-    if let Some(errors) = first.get("errors") {
-        return Err(format!("GQL error: {}", errors));
+pub fn search_categories_gql(query: &str) -> Result<Vec<StreamCategory>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
     }
-
+    let first = execute_gql_query(GqlOperation::CategorySearch, &category_search_gql(q))?;
+    if let Some(errors) = first.get("errors") {
+        return Err(format!("GQL error: {errors}"));
+    }
     let edges = first
         .pointer("/data/searchCategories/edges")
         .and_then(|v| v.as_array())
         .ok_or("No searchCategories edges in response")?;
 
-    let mut results = Vec::new();
-    for edge in edges {
-        let Some(node) = edge.get("node") else {
-            continue;
-        };
-        let id = node
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let name = node
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let box_art_url = node
-            .get("boxArtURL")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let followers = node.get("followersCount").and_then(|v| v.as_u64());
-        let tags: Vec<String> = node
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|t| t.get("localizedName").and_then(|n| n.as_str()))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if !id.is_empty() && !name.is_empty() {
-            results.push(StreamCategory {
-                id,
-                name,
-                box_art_url,
-                followers,
-                tags,
-            });
-        }
-    }
+    let results = edges
+        .iter()
+        .filter_map(|edge| edge.get("node"))
+        .map(parse_gql_category)
+        .filter(|cat| !cat.id.is_empty() && !cat.name.is_empty())
+        .collect();
     Ok(results)
 }
 
 pub fn fetch_category_by_id_gql(id: &str) -> Result<StreamCategory, String> {
-    let id_esc = id.replace('\\', "\\\\").replace('"', "\\\"");
+    let id_esc = escape_gql_string(id);
     let gql_query = format!(
         r#"query GetGame {{
-            game(id: "{}") {{
+            game(id: "{id_esc}") {{
                 id
                 name
                 boxArtURL(width: 52, height: 72)
@@ -447,65 +483,14 @@ pub fn fetch_category_by_id_gql(id: &str) -> Result<StreamCategory, String> {
                     localizedName
                 }}
             }}
-        }}"#,
-        id_esc
+        }}"#
     );
-    let payload = serde_json::json!([{
-        "operationName": "GetGame",
-        "query": gql_query,
-    }]);
-
-    let body_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    let resp = super::http_agent()
-        .post(GQL_URL)
-        .timeout(Duration::from_secs(10))
-        .set("Client-Id", GQL_CLIENT_ID)
-        .set("Content-Type", "application/json")
-        .send_string(&body_str)
-        .map_err(|e| e.to_string())?;
-
-    let json_val = read_json(resp);
-    let arr = json_val.as_array().ok_or("Invalid response array")?;
-    let first = arr.first().ok_or("Empty response")?;
-
+    let first = execute_gql_query(GqlOperation::GetGame, &gql_query)?;
     let game = first.pointer("/data/game").ok_or("Game not found in GQL")?;
-    let id = game
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let name = game
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let box_art_url = game
-        .get("boxArtURL")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let followers = game.get("followersCount").and_then(|v| v.as_u64());
-    let tags: Vec<String> = game
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t.get("localizedName").and_then(|n| n.as_str()))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Ok(StreamCategory {
-        id,
-        name,
-        box_art_url,
-        followers,
-        tags,
-    })
+    Ok(parse_gql_category(game))
 }
 
-fn call_get_channels(token: &StoredToken) -> Result<ureq::Response, ureq::Error> {
+fn call_get_channels(token: &StoredToken) -> Result<ureq::Response, Box<ureq::Error>> {
     super::http_agent()
         .get(CHANNELS_URL)
         .query("broadcaster_id", &token.user_id)
@@ -513,9 +498,13 @@ fn call_get_channels(token: &StoredToken) -> Result<ureq::Response, ureq::Error>
         .set("Authorization", &format!("Bearer {}", token.access_token))
         .timeout(Duration::from_secs(12))
         .call()
+        .map_err(Box::new)
 }
 
-fn call_patch_channels(token: &StoredToken, body_str: &str) -> Result<ureq::Response, ureq::Error> {
+fn call_patch_channels(
+    token: &StoredToken,
+    body_str: &str,
+) -> Result<ureq::Response, Box<ureq::Error>> {
     super::http_agent()
         .request("PATCH", CHANNELS_URL)
         .query("broadcaster_id", &token.user_id)
@@ -524,33 +513,63 @@ fn call_patch_channels(token: &StoredToken, body_str: &str) -> Result<ureq::Resp
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(15))
         .send_string(body_str)
+        .map_err(Box::new)
 }
 
-pub fn fetch_channel_info(token: &StoredToken) -> Result<StreamInfo, String> {
-    let mut active_token = match crate::twitch::auth::ensure_valid(token) {
+fn prepare_channel_token(token: &StoredToken) -> Result<StoredToken, String> {
+    let active_token = match crate::twitch::auth::ensure_valid(token) {
         Ok(Some(refreshed)) => refreshed,
-        Ok(None) => token.clone(),
+        Ok(None) | Err(crate::twitch::auth::AuthError::Network(_)) => token.clone(),
         Err(crate::twitch::auth::AuthError::Invalid(e)) => {
             return Err(format!("Twitch login expired ({e}). Please log in again."));
         }
-        Err(crate::twitch::auth::AuthError::Network(_)) => token.clone(),
     };
     if active_token.user_id.is_empty() {
         return Err("User ID is missing from login token".into());
     }
-    let resp = match call_get_channels(&active_token) {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(401, _)) => {
-            if let Ok(refreshed) = crate::twitch::auth::force_refresh(&active_token) {
-                active_token = refreshed;
-                call_get_channels(&active_token)
-                    .map_err(|e| format!("Failed to fetch channel info: {e}"))?
-            } else {
+    Ok(active_token)
+}
+
+fn fetch_channel_with_refresh(token: &mut StoredToken) -> Result<ureq::Response, String> {
+    match call_get_channels(token) {
+        Ok(resp) => Ok(resp),
+        Err(err) if matches!(*err, ureq::Error::Status(401, _)) => {
+            let Ok(refreshed) = crate::twitch::auth::force_refresh(token) else {
                 return Err("Twitch login expired or unauthorized (401)".into());
-            }
+            };
+            *token = refreshed;
+            call_get_channels(token).map_err(|e| format!("Failed to fetch channel info: {e}"))
         }
-        Err(e) => return Err(format!("Failed to fetch channel info: {e}")),
-    };
+        Err(e) => Err(format!("Failed to fetch channel info: {e}")),
+    }
+}
+
+struct ChannelGameRef {
+    id: String,
+    name: String,
+}
+
+fn resolve_stream_category(game: ChannelGameRef) -> Option<StreamCategory> {
+    if game.id.is_empty() {
+        return None;
+    }
+    Some(
+        fetch_category_by_id_gql(&game.id).unwrap_or_else(|_| StreamCategory {
+            box_art_url: format!(
+                "https://static-cdn.jtvnw.net/ttv-boxart/{}-52x72.jpg",
+                game.id
+            ),
+            id: game.id,
+            name: game.name,
+            followers: None,
+            tags: Vec::new(),
+        }),
+    )
+}
+
+pub fn fetch_channel_info(token: &StoredToken) -> Result<StreamInfo, String> {
+    let mut active_token = prepare_channel_token(token)?;
+    let resp = fetch_channel_with_refresh(&mut active_token)?;
 
     let body = read_json(resp);
     let data = body
@@ -564,36 +583,72 @@ pub fn fetch_channel_info(token: &StoredToken) -> Result<StreamInfo, String> {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let game_id = data
-        .get("game_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let game_name = data
-        .get("game_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    let category = if !game_id.is_empty() {
-        match fetch_category_by_id_gql(&game_id) {
-            Ok(cat) => Some(cat),
-            Err(_) => Some(StreamCategory {
-                id: game_id.clone(),
-                name: game_name,
-                box_art_url: format!(
-                    "https://static-cdn.jtvnw.net/ttv-boxart/{}-52x72.jpg",
-                    game_id
-                ),
-                followers: None,
-                tags: Vec::new(),
-            }),
-        }
-    } else {
-        None
+    let game = ChannelGameRef {
+        id: data
+            .get("game_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        name: data
+            .get("game_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
     };
 
-    Ok(StreamInfo { title, category })
+    Ok(StreamInfo {
+        title,
+        category: resolve_stream_category(game),
+    })
+}
+
+fn format_broadcast_scope_error(msg: &str) -> String {
+    if msg.contains("channel:manage:broadcast")
+        || msg.contains("user:edit:broadcast")
+        || msg.contains("Missing scope")
+    {
+        "Missing permission: your login lacks channel:manage:broadcast. Please Log Out and Log In again under 'Twitch Account' to grant access."
+            .into()
+    } else {
+        format!("Twitch unauthorized (401): {msg}")
+    }
+}
+
+fn map_patch_channel_error(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(401, resp) => {
+            format_broadcast_scope_error(&resp.into_string().unwrap_or_default())
+        }
+        ureq::Error::Status(code, resp) => {
+            let msg = resp.into_string().unwrap_or_default();
+            format!("Twitch API error {code}: {msg}")
+        }
+        other => format!("Network error: {other}"),
+    }
+}
+
+fn send_patch_with_refresh(token: &mut StoredToken, body_str: &str) -> Result<(), String> {
+    let resp_res = match call_patch_channels(token, body_str) {
+        Err(err) if matches!(*err, ureq::Error::Status(401, _)) => {
+            let ureq::Error::Status(_, resp) = *err else {
+                unreachable!()
+            };
+            let msg = resp.into_string().unwrap_or_default();
+            let err_msg = format_broadcast_scope_error(&msg);
+            if err_msg.starts_with("Missing permission") {
+                return Err(err_msg);
+            }
+            let Ok(refreshed) = crate::twitch::auth::force_refresh(token) else {
+                return Err(err_msg);
+            };
+            *token = refreshed;
+            call_patch_channels(token, body_str)
+        }
+        other => other,
+    };
+    resp_res
+        .map(|_| ())
+        .map_err(|err| map_patch_channel_error(*err))
 }
 
 pub fn update_channel_info(
@@ -601,65 +656,18 @@ pub fn update_channel_info(
     title: &str,
     category: Option<&StreamCategory>,
 ) -> Result<StreamInfo, String> {
-    let mut active_token = match crate::twitch::auth::ensure_valid(token) {
-        Ok(Some(refreshed)) => refreshed,
-        Ok(None) => token.clone(),
-        Err(crate::twitch::auth::AuthError::Invalid(e)) => {
-            return Err(format!("Twitch login expired ({e}). Please log in again."));
-        }
-        Err(crate::twitch::auth::AuthError::Network(_)) => token.clone(),
-    };
-    if active_token.user_id.is_empty() {
-        return Err("User ID is missing from login token".into());
-    }
+    let mut active_token = prepare_channel_token(token)?;
     let game_id = category.map(|c| c.id.as_str()).unwrap_or("");
     let payload = serde_json::json!({
         "title": title,
         "game_id": game_id,
     });
     let body_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-
-    let resp_res = match call_patch_channels(&active_token, &body_str) {
-        Err(ureq::Error::Status(401, resp)) => {
-            let msg = resp.into_string().unwrap_or_default();
-            if msg.contains("channel:manage:broadcast")
-                || msg.contains("user:edit:broadcast")
-                || msg.contains("Missing scope")
-            {
-                return Err("Missing permission: your login lacks channel:manage:broadcast. Please Log Out and Log In again under 'Twitch Account' to grant access.".into());
-            }
-            if let Ok(refreshed) = crate::twitch::auth::force_refresh(&active_token) {
-                active_token = refreshed;
-                call_patch_channels(&active_token, &body_str)
-            } else {
-                return Err(format!("Twitch unauthorized (401): {msg}"));
-            }
-        }
-        other => other,
-    };
-
-    match resp_res {
-        Ok(_) => Ok(StreamInfo {
-            title: title.to_string(),
-            category: category.cloned(),
-        }),
-        Err(ureq::Error::Status(401, resp)) => {
-            let msg = resp.into_string().unwrap_or_default();
-            if msg.contains("channel:manage:broadcast")
-                || msg.contains("user:edit:broadcast")
-                || msg.contains("Missing scope")
-            {
-                Err("Missing permission: your login lacks channel:manage:broadcast. Please Log Out and Log In again under 'Twitch Account' to grant access.".into())
-            } else {
-                Err(format!("Twitch unauthorized (401): {msg}"))
-            }
-        }
-        Err(ureq::Error::Status(code, resp)) => {
-            let msg = resp.into_string().unwrap_or_default();
-            Err(format!("Twitch API error {code}: {msg}"))
-        }
-        Err(e) => Err(format!("Network error: {e}")),
-    }
+    send_patch_with_refresh(&mut active_token, &body_str)?;
+    Ok(StreamInfo {
+        title: title.to_string(),
+        category: category.cloned(),
+    })
 }
 
 #[cfg(test)]
@@ -682,9 +690,11 @@ mod tests {
 
     #[test]
     fn test_stream_info_has_changes() {
-        let mut state = StreamInfoState::default();
-        state.original_title = "Original Title".into();
-        state.title_input = "Original Title".into();
+        let mut state = StreamInfoState {
+            original_title: "Original Title".into(),
+            title_input: "Original Title".into(),
+            ..StreamInfoState::default()
+        };
         assert!(!state.has_changes());
 
         state.title_input = "New Title".into();

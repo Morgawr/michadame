@@ -48,125 +48,140 @@ impl PolyBlepSawOscillator {
     }
 }
 
-/// Synthesizes a bright, dreamy, rising 4-note arpeggio played by an ensemble of artificially-sounding
-/// sawtooth strings with PC-98 sound card DAC character and analog circuit fuzz (~2.20s).
-///
-/// Sound Architecture:
-/// - Rising Sequence Arpeggio: 4 notes in rising sequence (A4 440Hz -> C#5 554.37Hz -> E5 659.25Hz -> A5 880Hz)
-///   in the bright violin/soprano register (no deep or grave brass).
-/// - Cumulative String Pad Bloom: As each note enters in succession (0.00s, 0.13s, 0.26s, 0.39s), it swells
-///   and sustains as a pad, blossoming into a magnificent, shimmering string ensemble chord.
-/// - Ensemble Chorus (Triple-Saw): Each note is composed of 3 detuned band-limited PolyBLEP sawtooth oscillators
-///   modulated by dual LFOs (5.8 Hz fast chorus and 0.6 Hz slow ensemble sweep) across a wide stereo field,
-///   faithfully recreating the nostalgic artificial string ensemble timbre of classic visual novel soundtracks (e.g. YU-NO).
-/// - Envelope: 35ms smooth bow swell attack per note (strictly eliminating clicks or chirps) with a rich,
-///   singing chord sustain past 1.1s that gracefully decays into the PC-98 analog noise floor out to 2.2s.
-/// - Hardware Emulation: 14-bit DAC resistor-ladder quantization step and subtle analog circuit fuzz
-///   recreating the tactile hardware sound of an original NEC PC-9801 sound card.
-pub fn generate_retro_chime_samples() -> Vec<f32> {
-    let duration_secs = 2.20f32;
-    let total_frames = (ALERT_SAMPLE_RATE as f32 * duration_secs) as usize;
-    let mut samples = Vec::with_capacity(total_frames * ALERT_CHANNELS as usize);
+const NOTE_DEFS: [(f32, f32); 4] = [
+    (440.00, 0.00), // A4
+    (554.37, 0.13), // C#5
+    (659.25, 0.26), // E5
+    (880.00, 0.39), // A5
+];
+const VOICE_PANS: [f32; 3] = [-0.35, 0.35, 0.00];
 
-    // Rising 4-note arpeggio in the bright violin register (A major chord):
-    // Note 0: A4 (440.00 Hz) - entrance at 0.00s
-    // Note 1: C#5 (554.37 Hz) - entrance at 0.13s
-    // Note 2: E5 (659.25 Hz) - entrance at 0.26s
-    // Note 3: A5 (880.00 Hz) - entrance at 0.39s
-    let note_defs = [
-        (440.00f32, 0.00f32),
-        (554.37f32, 0.13f32),
-        (659.25f32, 0.26f32),
-        (880.00f32, 0.39f32),
-    ];
+struct ChimeSynth {
+    oscs: [[PolyBlepSawOscillator; 3]; 4],
+    rng_state: u32,
+    lpf_noise: f32,
+}
 
-    let mut oscs = [[PolyBlepSawOscillator::default(); 3]; 4];
+impl Default for ChimeSynth {
+    fn default() -> Self {
+        Self {
+            oscs: [[PolyBlepSawOscillator::default(); 3]; 4],
+            rng_state: 0x98_01_86_00, // Deterministic seed for authentic PC-98 analog noise
+            lpf_noise: 0.0,
+        }
+    }
+}
 
-    let mut rng_state: u32 = 0x98_01_86_00; // Deterministic seed for authentic PC-98 analog noise
-    let mut lpf_noise: f32 = 0.0;
+impl ChimeSynth {
+    fn next_frame(&mut self, t: f32) -> (f32, f32) {
+        let detunes = chorus_detunes(t);
+        let (sum_l, sum_r) = self.mix_notes(t, &detunes);
+        let fuzz = self.next_analog_fuzz(t);
+        (
+            quantize_analog_channel(sum_l + fuzz),
+            quantize_analog_channel(sum_r + fuzz),
+        )
+    }
 
-    let pans = [-0.35f32, 0.35f32, 0.00f32];
-
-    for frame in 0..total_frames {
-        let t = frame as f32 / ALERT_SAMPLE_RATE as f32;
-
-        // Dual LFO string ensemble chorus (Solina / Juno BBD style modulation)
-        let lfo_fast = (2.0 * PI * 5.8 * t).sin();
-        let lfo_slow = (2.0 * PI * 0.6 * t).sin();
-
-        let detunes = [
-            lfo_fast * 0.0022 + lfo_slow * 0.0012,
-            0.0035 - lfo_fast * 0.0018 + lfo_slow * 0.0015,
-            -0.0035 + lfo_fast * 0.0015 - lfo_slow * 0.0018,
-        ];
-
+    fn mix_notes(&mut self, t: f32, detunes: &[f32; 3]) -> (f32, f32) {
+        let decay = pad_decay(t);
         let mut sum_l = 0.0f32;
         let mut sum_r = 0.0f32;
-
-        for (n_idx, &(base_freq, start_t)) in note_defs.iter().enumerate() {
+        for (n_idx, &(base_freq, start_t)) in NOTE_DEFS.iter().enumerate() {
             if t < start_t {
                 continue;
             }
-            let note_t = t - start_t;
-
-            // Smooth 35ms bow swell attack (eliminates any clicks or chirps)
-            let att = if note_t < 0.035 {
-                let f = note_t / 0.035;
-                f * f * (3.0 - 2.0 * f)
-            } else {
-                1.0
-            };
-
-            // Master pad sustain & decay: holds strong past 1.10s, then decays smoothly
-            let decay = if t < 1.10 {
-                1.0 - (t / 1.10) * 0.08
-            } else {
-                0.92 * (-(t - 1.10) * 2.2).exp()
-            };
-            let env = att * decay;
-
-            for o_idx in 0..3 {
-                let freq = base_freq * (1.0 + detunes[o_idx]);
-                let saw = oscs[n_idx][o_idx].next_sample(freq, ALERT_SAMPLE_RATE as f32);
-
-                let pan = pans[o_idx];
-                let pan_l = 0.5 - 0.5 * pan;
-                let pan_r = 0.5 + 0.5 * pan;
-
-                let voice_out = saw * (env * 0.38 / 3.0);
-                sum_l += voice_out * pan_l;
-                sum_r += voice_out * pan_r;
-            }
+            let env = bow_attack(t - start_t) * decay;
+            let (note_l, note_r) = mix_note_voices(&mut self.oscs[n_idx], base_freq, env, detunes);
+            sum_l += note_l;
+            sum_r += note_r;
         }
+        (sum_l, sum_r)
+    }
 
-        // NEC PC-9801 sound card analog circuit fuzz / noise floor emulation
-        rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
-        let raw_noise = ((rng_state >> 16) as f32 / 32768.0) - 1.0;
-        lpf_noise += 0.25 * (raw_noise - lpf_noise);
-
+    fn next_analog_fuzz(&mut self, t: f32) -> f32 {
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(1664525)
+            .wrapping_add(1013904223);
+        let raw_noise = ((self.rng_state >> 16) as f32 / 32768.0) - 1.0;
+        self.lpf_noise += 0.25 * (raw_noise - self.lpf_noise);
         let master_env = if t < 1.10 {
             1.0
         } else {
             (-(t - 1.10) * 2.2).exp()
         };
-        let analog_fuzz = lpf_noise * 0.010 * master_env;
-
-        let mix_l = sum_l + analog_fuzz;
-        let mix_r = sum_r + analog_fuzz;
-
-        // Analog preamp soft saturation (tanh)
-        let sat_l = (mix_l * 1.4).tanh() * 0.45;
-        let sat_r = (mix_r * 1.4).tanh() * 0.45;
-
-        // 14-bit DAC resistor-ladder quantization step (PC-9801-86 hardware resolution)
-        let dac_step = 8192.0f32;
-        let out_l = (sat_l * dac_step).round() / dac_step;
-        let out_r = (sat_r * dac_step).round() / dac_step;
-
-        samples.push(out_l.clamp(-1.0, 1.0));
-        samples.push(out_r.clamp(-1.0, 1.0));
+        self.lpf_noise * 0.010 * master_env
     }
+}
 
+fn chorus_detunes(t: f32) -> [f32; 3] {
+    let lfo_fast = (2.0 * PI * 5.8 * t).sin();
+    let lfo_slow = (2.0 * PI * 0.6 * t).sin();
+    [
+        lfo_fast * 0.0022 + lfo_slow * 0.0012,
+        0.0035 - lfo_fast * 0.0018 + lfo_slow * 0.0015,
+        -0.0035 + lfo_fast * 0.0015 - lfo_slow * 0.0018,
+    ]
+}
+
+fn bow_attack(note_t: f32) -> f32 {
+    if note_t < 0.035 {
+        let f = note_t / 0.035;
+        f * f * (3.0 - 2.0 * f)
+    } else {
+        1.0
+    }
+}
+
+fn pad_decay(t: f32) -> f32 {
+    if t < 1.10 {
+        1.0 - (t / 1.10) * 0.08
+    } else {
+        0.92 * (-(t - 1.10) * 2.2).exp()
+    }
+}
+
+fn mix_note_voices(
+    oscs: &mut [PolyBlepSawOscillator; 3],
+    base_freq: f32,
+    env: f32,
+    detunes: &[f32; 3],
+) -> (f32, f32) {
+    let gain = env * 0.38 / 3.0;
+    let mut sum_l = 0.0f32;
+    let mut sum_r = 0.0f32;
+    for o_idx in 0..3 {
+        let freq = base_freq * (1.0 + detunes[o_idx]);
+        let saw = oscs[o_idx].next_sample(freq, ALERT_SAMPLE_RATE as f32);
+        let pan = VOICE_PANS[o_idx];
+        let voice_out = saw * gain;
+        sum_l += voice_out * (0.5 - 0.5 * pan);
+        sum_r += voice_out * (0.5 + 0.5 * pan);
+    }
+    (sum_l, sum_r)
+}
+
+fn quantize_analog_channel(mix: f32) -> f32 {
+    let sat = (mix * 1.4).tanh() * 0.45;
+    let dac_step = 8192.0f32;
+    ((sat * dac_step).round() / dac_step).clamp(-1.0, 1.0)
+}
+
+/// Synthesizes a bright, dreamy, rising 4-note arpeggio played by an ensemble of artificially-sounding
+/// sawtooth strings with PC-98 sound card DAC character and analog circuit fuzz (~2.20s).
+pub fn generate_retro_chime_samples() -> Vec<f32> {
+    let duration_secs = 2.20f32;
+    let total_frames = (ALERT_SAMPLE_RATE as f32 * duration_secs) as usize;
+    let mut samples = Vec::with_capacity(total_frames * ALERT_CHANNELS as usize);
+    let mut synth = ChimeSynth::default();
+
+    for frame in 0..total_frames {
+        let t = frame as f32 / ALERT_SAMPLE_RATE as f32;
+        let (out_l, out_r) = synth.next_frame(t);
+        samples.push(out_l);
+        samples.push(out_r);
+    }
     samples
 }
 
@@ -185,12 +200,12 @@ fn decode_embedded_wav_samples(wav_bytes: &[u8]) -> Vec<f32> {
             wav_bytes
         };
 
-    let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
-    for chunk in pcm_bytes.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-        samples.push((s as f32 / 32768.0).clamp(-1.0, 1.0));
-    }
-    samples
+    pcm_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| (i16::from_le_bytes(chunk) as f32 / 32768.0).clamp(-1.0, 1.0))
+        .collect()
 }
 
 /// Decodes the embedded 48 kHz 16-bit stereo PCM mechanical light switch WAV into normalized `f32` samples.
@@ -203,11 +218,21 @@ pub fn generate_light_switch_on_samples() -> Vec<f32> {
     decode_embedded_wav_samples(EMBEDDED_LIGHT_SWITCH_ON_WAV)
 }
 
+#[derive(Clone, Copy)]
+struct PcmFormat {
+    channels: u16,
+    sample_rate: u32,
+}
+
+const ALERT_PCM_FORMAT: PcmFormat = PcmFormat {
+    channels: ALERT_CHANNELS,
+    sample_rate: ALERT_SAMPLE_RATE,
+};
+
 struct GuardedSamplesSource {
     samples: Arc<[f32]>,
     pos: usize,
-    channels: u16,
-    sample_rate: u32,
+    format: PcmFormat,
     duration: Duration,
     _guard: crate::devices::audio::SharedPlaybackGuard,
 }
@@ -215,22 +240,18 @@ struct GuardedSamplesSource {
 impl GuardedSamplesSource {
     fn new(
         samples: Arc<[f32]>,
-        channels: u16,
-        sample_rate: u32,
+        format: PcmFormat,
         guard: crate::devices::audio::SharedPlaybackGuard,
     ) -> Self {
-        let denom = (sample_rate as u64).saturating_mul(channels.max(1) as u64);
-        let duration = if denom > 0 {
-            let ns = 1_000_000_000u64.saturating_mul(samples.len() as u64) / denom;
-            Duration::from_nanos(ns)
-        } else {
-            Duration::ZERO
-        };
+        let denom = (format.sample_rate as u64).saturating_mul(format.channels.max(1) as u64);
+        let duration = 1_000_000_000u64
+            .saturating_mul(samples.len() as u64)
+            .checked_div(denom)
+            .map_or(Duration::ZERO, Duration::from_nanos);
         Self {
             samples,
             pos: 0,
-            channels,
-            sample_rate,
+            format,
             duration,
             _guard: guard,
         }
@@ -262,12 +283,12 @@ impl Source for GuardedSamplesSource {
 
     #[inline]
     fn channels(&self) -> u16 {
-        self.channels
+        self.format.channels
     }
 
     #[inline]
     fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.format.sample_rate
     }
 
     #[inline]
@@ -327,7 +348,7 @@ impl AlertSoundPlayer {
     }
 
     /// Returns true if a hardware audio output sink is currently active on this player.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn has_hardware_output(&self) -> bool {
         let chime_active = self
             .active_chime_sink
@@ -349,24 +370,8 @@ impl AlertSoundPlayer {
         let clamped = volume.clamp(0.0, 1.0);
         self.volume
             .store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut guard) = self.active_chime_sink.lock() {
-            if let Some(sink) = guard.as_ref() {
-                if sink.empty() {
-                    *guard = None;
-                } else {
-                    sink.set_volume(clamped);
-                }
-            }
-        }
-        if let Ok(mut guard) = self.active_switch_sink.lock() {
-            if let Some(sink) = guard.as_ref() {
-                if sink.empty() {
-                    *guard = None;
-                } else {
-                    sink.set_volume(clamped);
-                }
-            }
-        }
+        update_sink_volume(&self.active_chime_sink, clamped);
+        update_sink_volume(&self.active_switch_sink, clamped);
     }
 
     /// Returns the current playback volume.
@@ -386,25 +391,10 @@ impl AlertSoundPlayer {
         let vol = self.volume();
         let source = GuardedSamplesSource::new(
             Arc::clone(&self.chime_samples),
-            ALERT_CHANNELS,
-            ALERT_SAMPLE_RATE,
+            ALERT_PCM_FORMAT,
             playback_guard,
         );
-
-        if let Ok(mut chime_guard) = self.active_chime_sink.lock() {
-            if let Some(existing) = chime_guard.as_ref() {
-                if !existing.empty() {
-                    existing.set_volume(vol);
-                    existing.append(source);
-                    return;
-                }
-            }
-            if let Ok(sink) = Sink::try_new(&handle) {
-                sink.set_volume(vol);
-                sink.append(source);
-                *chime_guard = Some(sink);
-            }
-        }
+        append_to_chime_sink(&self.active_chime_sink, &handle, vol, source);
     }
 
     /// Plays the mechanical light switch sound locally on the PC through Rodio immediately.
@@ -415,35 +405,18 @@ impl AlertSoundPlayer {
         if !self.enable_hardware {
             return;
         }
-        if let Ok(mut guard) = self.active_switch_sink.lock() {
-            if let Some(prev) = guard.take() {
-                prev.stop();
-            }
-        }
+        stop_active_sink(&self.active_switch_sink);
         let Ok((playback_guard, handle)) = crate::devices::audio::initialize_rodio_playback()
         else {
             return;
         };
-        let vol = self.volume();
         let samples = if turning_on {
             Arc::clone(&self.light_switch_on_samples)
         } else {
             Arc::clone(&self.light_switch_samples)
         };
-        let source =
-            GuardedSamplesSource::new(samples, ALERT_CHANNELS, ALERT_SAMPLE_RATE, playback_guard);
-        if let Ok(sink) = Sink::try_new(&handle) {
-            sink.set_volume(vol);
-            sink.append(source);
-            if let Ok(mut guard) = self.active_switch_sink.lock() {
-                if let Some(prev) = guard.take() {
-                    prev.stop();
-                }
-                *guard = Some(sink);
-            } else {
-                sink.detach();
-            }
-        }
+        let source = GuardedSamplesSource::new(samples, ALERT_PCM_FORMAT, playback_guard);
+        replace_switch_sink(&self.active_switch_sink, &handle, self.volume(), source);
     }
 
     /// Returns a slice of the precomputed 48 kHz stereo chime samples.
@@ -480,6 +453,71 @@ impl AlertSoundPlayer {
     }
 }
 
+fn update_sink_volume(sink_slot: &std::sync::Mutex<Option<Sink>>, volume: f32) {
+    let Ok(mut guard) = sink_slot.lock() else {
+        return;
+    };
+    let Some(sink) = guard.as_ref() else {
+        return;
+    };
+    if sink.empty() {
+        *guard = None;
+    } else {
+        sink.set_volume(volume);
+    }
+}
+
+fn stop_active_sink(sink_slot: &std::sync::Mutex<Option<Sink>>) {
+    let Ok(mut guard) = sink_slot.lock() else {
+        return;
+    };
+    if let Some(prev) = guard.take() {
+        prev.stop();
+    }
+}
+
+fn append_to_chime_sink(
+    sink_slot: &std::sync::Mutex<Option<Sink>>,
+    handle: &rodio::OutputStreamHandle,
+    volume: f32,
+    source: GuardedSamplesSource,
+) {
+    let Ok(mut chime_guard) = sink_slot.lock() else {
+        return;
+    };
+    if let Some(existing) = chime_guard.as_ref().filter(|s| !s.empty()) {
+        existing.set_volume(volume);
+        existing.append(source);
+        return;
+    }
+    if let Ok(sink) = Sink::try_new(handle) {
+        sink.set_volume(volume);
+        sink.append(source);
+        *chime_guard = Some(sink);
+    }
+}
+
+fn replace_switch_sink(
+    sink_slot: &std::sync::Mutex<Option<Sink>>,
+    handle: &rodio::OutputStreamHandle,
+    volume: f32,
+    source: GuardedSamplesSource,
+) {
+    let Ok(sink) = Sink::try_new(handle) else {
+        return;
+    };
+    sink.set_volume(volume);
+    sink.append(source);
+    let Ok(mut guard) = sink_slot.lock() else {
+        sink.detach();
+        return;
+    };
+    if let Some(prev) = guard.take() {
+        prev.stop();
+    }
+    *guard = Some(sink);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,7 +532,7 @@ mod tests {
         // Ensure samples are within valid [-1.0, 1.0] audio limits and have non-zero energy
         let mut max_val = 0.0f32;
         for &s in &samples {
-            assert!(s >= -1.0 && s <= 1.0, "Sample out of bounds: {s}");
+            assert!((-1.0..=1.0).contains(&s), "Sample out of bounds: {s}");
             max_val = max_val.max(s.abs());
         }
         assert!(max_val > 0.1, "Chime should produce audible signal");
@@ -508,7 +546,7 @@ mod tests {
 
         let mut max_val = 0.0f32;
         for &s in &samples {
-            assert!(s >= -1.0 && s <= 1.0, "Sample out of bounds: {s}");
+            assert!((-1.0..=1.0).contains(&s), "Sample out of bounds: {s}");
             max_val = max_val.max(s.abs());
         }
         assert!(
@@ -520,7 +558,7 @@ mod tests {
         assert_eq!(on_samples.len(), (48_000.0 * 2.600) as usize * 2);
         let mut max_on = 0.0f32;
         for &s in &on_samples {
-            assert!(s >= -1.0 && s <= 1.0, "Sample out of bounds: {s}");
+            assert!((-1.0..=1.0).contains(&s), "Sample out of bounds: {s}");
             max_on = max_on.max(s.abs());
         }
         assert!(

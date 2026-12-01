@@ -59,15 +59,21 @@ pub fn same_account(a: &StoredToken, b: &StoredToken) -> bool {
     a.access_token == b.access_token
 }
 
-/// Returns `true` if `token` matches the specified `user_id` / `login` account identity.
-pub fn same_account_id(token: &StoredToken, user_id: &str, login: &str) -> bool {
-    if !token.user_id.is_empty() && !user_id.is_empty() {
-        return token.user_id == user_id;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountIdentity {
+    pub user_id: String,
+    pub login: String,
+}
+
+/// Returns `true` if `token` matches the specified account identity.
+pub fn same_account_id(token: &StoredToken, identity: &AccountIdentity) -> bool {
+    if !token.user_id.is_empty() && !identity.user_id.is_empty() {
+        return token.user_id == identity.user_id;
     }
-    if !token.login.is_empty() && !login.is_empty() {
-        return token.login.eq_ignore_ascii_case(login);
+    if !token.login.is_empty() && !identity.login.is_empty() {
+        return token.login.eq_ignore_ascii_case(&identity.login);
     }
-    token.user_id == user_id && token.login.eq_ignore_ascii_case(login)
+    token.user_id == identity.user_id && token.login.eq_ignore_ascii_case(&identity.login)
 }
 
 #[derive(Default)]
@@ -87,7 +93,7 @@ impl SharedTokenState {
             && self
                 .latest
                 .as_ref()
-                .map_or(true, |l| same_account(l, expected_account))
+                .is_none_or(|l| same_account(l, expected_account))
     }
 }
 
@@ -236,13 +242,18 @@ fn parse_tokens(body: &serde_json::Value) -> Option<Tokens> {
     })
 }
 
-fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, AuthError> {
+struct RefreshRequest {
+    client_id: String,
+    refresh_token: String,
+}
+
+fn refresh(req: &RefreshRequest) -> Result<Tokens, AuthError> {
     let (status, body) = post_form(
         TOKEN_URL,
         &[
-            ("client_id", client_id),
+            ("client_id", req.client_id.as_str()),
             ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
+            ("refresh_token", req.refresh_token.as_str()),
         ],
     )?;
     if status == 200 {
@@ -257,12 +268,37 @@ fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, AuthError> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationMode {
+    Cached,
+    ForceCheck,
+    ForceRefresh,
+}
+
+pub struct TokenOps<V, R, P> {
+    pub validate: V,
+    pub refresh: R,
+    pub persist: P,
+}
+
+struct CandidateCheck {
+    candidate: StoredToken,
+    upgraded: bool,
+    start_gen: u64,
+    need_refresh: bool,
+}
+
+enum CandidateOutcome {
+    Cached(Option<StoredToken>),
+    NeedsWork(CandidateCheck),
+}
+
 impl SharedToken {
     pub fn new() -> Self {
         Self::default()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_test_hooks(
         &self,
         validate_hook: Option<ValidateHook>,
@@ -280,13 +316,13 @@ impl SharedToken {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_stream_key_hook(&self, hook: Option<StreamKeyHook>) {
         let mut hooks = self.hooks.lock().unwrap_or_else(|p| p.into_inner());
         hooks.stream_key = hook;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_token_path_override(&self, path: Option<PathBuf>) {
         let mut hooks = self.hooks.lock().unwrap_or_else(|p| p.into_inner());
         hooks.token_path_override = path;
@@ -328,10 +364,7 @@ impl SharedToken {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.auth_generation == generation
             && !state.logged_out
-            && state
-                .latest
-                .as_ref()
-                .map_or(true, |l| same_account(l, token))
+            && state.latest.as_ref().is_none_or(|l| same_account(l, token))
     }
 
     /// Seeds the active token if this `SharedToken` has not yet been initialized or logged out.
@@ -432,7 +465,7 @@ impl SharedToken {
     }
 
     /// Returns the current access token string in shared state, if any.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn access_token(&self) -> Option<String> {
         self.state
             .lock()
@@ -463,84 +496,325 @@ impl SharedToken {
     }
 
     pub fn ensure_valid(&self, token: &StoredToken) -> Result<Option<StoredToken>, AuthError> {
-        self.ensure_valid_inner(token, false, false)
+        self.ensure_valid_inner(token, ValidationMode::Cached)
     }
 
     pub fn revalidate(&self, token: &StoredToken) -> Result<Option<StoredToken>, AuthError> {
-        self.ensure_valid_inner(token, true, false)
+        self.ensure_valid_inner(token, ValidationMode::ForceCheck)
     }
 
     pub fn force_refresh(&self, token: &StoredToken) -> Result<StoredToken, AuthError> {
-        let opt = self.ensure_valid_inner(token, true, true)?;
+        let opt = self.ensure_valid_inner(token, ValidationMode::ForceRefresh)?;
         Ok(opt.unwrap_or_else(|| token.clone()))
+    }
+
+    fn persist_refreshed(&self, hooks: &TokenHooks, new_token: &StoredToken) {
+        if let Some(ref h) = hooks.persist {
+            h(new_token);
+        } else if let Some(path) = self.resolve_token_path() {
+            if let Err(e) = save_token_at(&path, new_token) {
+                tracing::error!("Failed to save refreshed Twitch token: {e}");
+            }
+        }
     }
 
     fn ensure_valid_inner(
         &self,
         caller_token: &StoredToken,
-        force_check: bool,
-        force_refresh_now: bool,
+        mode: ValidationMode,
     ) -> Result<Option<StoredToken>, AuthError> {
         let hooks = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let default_login = caller_token.login.clone();
-        let default_uid = caller_token.user_id.clone();
-        let default_access = caller_token.access_token.clone();
-        let default_rt = caller_token.refresh_token.clone();
+        let default_token = caller_token.clone();
 
-        let validate_fn = |access: &str| -> Result<Validation, AuthError> {
-            if let Some(ref h) = hooks.validate {
-                h(access)
-            } else if cfg!(test) {
-                Ok(Validation {
-                    login: default_login.clone(),
-                    user_id: default_uid.clone(),
-                })
-            } else {
-                validate(access)
-            }
+        let validate = |access: &str| run_validate_hook(&hooks, &default_token, access);
+        let refresh = |cid: &str, rt: &str| {
+            run_refresh_hook(
+                &hooks,
+                &default_token,
+                &RefreshRequest {
+                    client_id: cid.to_string(),
+                    refresh_token: rt.to_string(),
+                },
+            )
         };
-
-        let refresh_fn = |cid: &str, rt: &str| -> Result<Tokens, AuthError> {
-            if let Some(ref h) = hooks.refresh {
-                h(cid, rt)
-            } else if cfg!(test) {
-                Ok(Tokens {
-                    access_token: default_access.clone(),
-                    refresh_token: default_rt.clone(),
-                })
-            } else {
-                refresh(cid, rt)
-            }
-        };
-
-        let persist_fn = |new_token: &StoredToken| {
-            if let Some(ref h) = hooks.persist {
-                h(new_token);
-            } else if let Some(path) = self.resolve_token_path() {
-                if let Err(e) = save_token_at(&path, new_token) {
-                    tracing::error!("Failed to save refreshed Twitch token: {e}");
-                }
-            }
-        };
+        let persist = |new_token: &StoredToken| self.persist_refreshed(&hooks, new_token);
 
         self.ensure_valid_with_fns(
             caller_token,
-            force_check,
-            force_refresh_now,
-            validate_fn,
-            refresh_fn,
-            persist_fn,
+            mode,
+            TokenOps {
+                validate,
+                refresh,
+                persist,
+            },
         )
+    }
+
+    fn select_candidate_token(
+        latest: Option<&StoredToken>,
+        caller_token: &StoredToken,
+    ) -> Result<(StoredToken, bool), AuthError> {
+        let Some(latest) = latest else {
+            return Ok((caller_token.clone(), false));
+        };
+        if !same_account(latest, caller_token) {
+            return Err(AuthError::Invalid("account changed".into()));
+        }
+        if latest.access_token != caller_token.access_token {
+            Ok((latest.clone(), true))
+        } else {
+            Ok((caller_token.clone(), false))
+        }
+    }
+
+    fn prepare_candidate(
+        &self,
+        caller_token: &StoredToken,
+        mode: ValidationMode,
+    ) -> Result<CandidateOutcome, AuthError> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.logged_out {
+            return Err(AuthError::Invalid("session logged out".into()));
+        }
+
+        let (candidate, upgraded) =
+            Self::select_candidate_token(state.latest.as_ref(), caller_token)?;
+        let force_check = mode != ValidationMode::Cached;
+        let need_refresh = mode == ValidationMode::ForceRefresh && !upgraded;
+        let cache_fresh = (!force_check || upgraded)
+            && !need_refresh
+            && state.latest.as_ref().map(|t| &t.access_token) == Some(&candidate.access_token)
+            && state
+                .validated_at
+                .is_some_and(|t| t.elapsed() < VALIDATE_CACHE_TTL);
+
+        if cache_fresh {
+            return Ok(CandidateOutcome::Cached(upgraded.then_some(candidate)));
+        }
+
+        Ok(CandidateOutcome::NeedsWork(CandidateCheck {
+            candidate,
+            upgraded,
+            start_gen: state.auth_generation,
+            need_refresh,
+        }))
+    }
+
+    fn commit_validated(&self, check: &CandidateCheck) -> Result<Option<StoredToken>, AuthError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.can_commit(check.start_gen, &check.candidate) {
+            return Err(AuthError::Invalid(
+                "authentication session invalidated".into(),
+            ));
+        }
+        state.latest = Some(check.candidate.clone());
+        state.validated_at = Some(Instant::now());
+        state.pending_ui_invalid = None;
+        Ok(if check.upgraded {
+            Some(check.candidate.clone())
+        } else {
+            None
+        })
+    }
+
+    fn try_validate_candidate<V>(
+        &self,
+        check: &mut CandidateCheck,
+        validate_fn: &V,
+    ) -> Result<Option<Option<StoredToken>>, AuthError>
+    where
+        V: Fn(&str) -> Result<Validation, AuthError>,
+    {
+        if check.need_refresh {
+            return Ok(None);
+        }
+        match validate_fn(&check.candidate.access_token) {
+            Ok(v) => {
+                if !v.login.is_empty() {
+                    check.candidate.login = v.login;
+                }
+                if !v.user_id.is_empty() {
+                    check.candidate.user_id = v.user_id;
+                }
+                self.commit_validated(check).map(Some)
+            }
+            Err(AuthError::Network(e)) => Err(AuthError::Network(e)),
+            Err(AuthError::Invalid(_)) => Ok(None),
+        }
+    }
+
+    fn verify_can_commit(&self, start_gen: u64, token: &StoredToken) -> Result<(), AuthError> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.can_commit(start_gen, token) {
+            return Err(AuthError::Invalid(
+                "authentication session invalidated".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_invalidation(&self, start_gen: u64, candidate: &StoredToken, reason: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.can_commit(start_gen, candidate) {
+            state.latest = None;
+            state.validated_at = None;
+            state.pending_ui_refresh = None;
+            state.pending_ui_invalid = Some((start_gen, reason.to_string()));
+        }
+    }
+
+    fn commit_and_persist_refresh<P>(
+        &self,
+        start_gen: u64,
+        new_token: &StoredToken,
+        persist_fn: P,
+    ) -> Result<(), AuthError>
+    where
+        P: FnOnce(&StoredToken),
+    {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.can_commit(start_gen, new_token) {
+                return Err(AuthError::Invalid(
+                    "authentication session invalidated".into(),
+                ));
+            }
+            state.latest = Some(new_token.clone());
+            state.validated_at = Some(Instant::now());
+            state.pending_ui_refresh = Some((start_gen, new_token.clone()));
+            state.pending_ui_invalid = None;
+        }
+        let _disk = self
+            .disk_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.verify_can_commit(start_gen, new_token)?;
+        persist_fn(new_token);
+        Ok(())
+    }
+
+    fn resolve_refreshed_identity<V>(
+        candidate: &StoredToken,
+        access_token: &str,
+        validate_fn: &V,
+    ) -> Result<(String, String), AuthError>
+    where
+        V: Fn(&str) -> Result<Validation, AuthError>,
+    {
+        match validate_fn(access_token) {
+            Ok(v) => Ok((
+                if v.login.is_empty() {
+                    candidate.login.clone()
+                } else {
+                    v.login
+                },
+                if v.user_id.is_empty() {
+                    candidate.user_id.clone()
+                } else {
+                    v.user_id
+                },
+            )),
+            Err(AuthError::Network(_)) if !candidate.login.is_empty() => {
+                Ok((candidate.login.clone(), candidate.user_id.clone()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn build_refreshed_token<V>(
+        candidate: &StoredToken,
+        tokens: Tokens,
+        client_id: String,
+        validate_fn: &V,
+    ) -> Result<StoredToken, AuthError>
+    where
+        V: Fn(&str) -> Result<Validation, AuthError>,
+    {
+        let (login, user_id) =
+            Self::resolve_refreshed_identity(candidate, &tokens.access_token, validate_fn)?;
+        let new_token = StoredToken {
+            access_token: tokens.access_token,
+            refresh_token: tokens
+                .refresh_token
+                .or_else(|| candidate.refresh_token.clone()),
+            login,
+            user_id,
+            client_id,
+        };
+        if !same_account(candidate, &new_token) {
+            return Err(AuthError::Invalid(
+                "refreshed token account mismatch".into(),
+            ));
+        }
+        Ok(new_token)
+    }
+
+    fn require_refresh_token(&self, check: &CandidateCheck) -> Result<String, AuthError> {
+        if let Some(rt) = check
+            .candidate
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(rt.to_string());
+        }
+        let msg = "token expired and no refresh token is available".to_string();
+        self.record_invalidation(check.start_gen, &check.candidate, &msg);
+        Err(AuthError::Invalid(msg))
+    }
+
+    fn refresh_candidate<V, R, P>(
+        &self,
+        check: &CandidateCheck,
+        ops: TokenOps<V, R, P>,
+    ) -> Result<Option<StoredToken>, AuthError>
+    where
+        V: Fn(&str) -> Result<Validation, AuthError>,
+        R: Fn(&str, &str) -> Result<Tokens, AuthError>,
+        P: FnOnce(&StoredToken),
+    {
+        self.verify_can_commit(check.start_gen, &check.candidate)?;
+        let rt = self.require_refresh_token(check)?;
+        let client_id = check.candidate.effective_client_id().to_string();
+        match (ops.refresh)(&client_id, &rt) {
+            Ok(tokens) => {
+                let new_token = Self::build_refreshed_token(
+                    &check.candidate,
+                    tokens,
+                    client_id,
+                    &ops.validate,
+                )?;
+                self.commit_and_persist_refresh(check.start_gen, &new_token, ops.persist)?;
+                Ok(Some(new_token))
+            }
+            Err(AuthError::Invalid(reason)) => {
+                self.record_invalidation(check.start_gen, &check.candidate, &reason);
+                Err(AuthError::Invalid(reason))
+            }
+            Err(AuthError::Network(e)) => Err(AuthError::Network(e)),
+        }
     }
 
     pub fn ensure_valid_with_fns<V, R, P>(
         &self,
         caller_token: &StoredToken,
-        force_check: bool,
-        force_refresh_now: bool,
-        validate_fn: V,
-        refresh_fn: R,
-        persist_fn: P,
+        mode: ValidationMode,
+        ops: TokenOps<V, R, P>,
     ) -> Result<Option<StoredToken>, AuthError>
     where
         V: Fn(&str) -> Result<Validation, AuthError>,
@@ -554,226 +828,77 @@ impl SharedToken {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let (mut candidate, upgraded, start_gen, need_refresh) = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-            if state.logged_out {
-                return Err(AuthError::Invalid("session logged out".into()));
-            }
-
-            let (candidate, upgraded) = match &state.latest {
-                Some(latest) => {
-                    if !same_account(latest, caller_token) {
-                        return Err(AuthError::Invalid("account changed".into()));
-                    }
-                    if latest.access_token != caller_token.access_token {
-                        (latest.clone(), true)
-                    } else {
-                        (caller_token.clone(), false)
-                    }
-                }
-                None => (caller_token.clone(), false),
-            };
-
-            let need_refresh = force_refresh_now && !upgraded;
-            let cache_fresh = (!force_check || upgraded)
-                && !need_refresh
-                && state.latest.as_ref().map(|t| &t.access_token) == Some(&candidate.access_token)
-                && state
-                    .validated_at
-                    .is_some_and(|t| t.elapsed() < VALIDATE_CACHE_TTL);
-
-            if cache_fresh {
-                return Ok(if upgraded { Some(candidate) } else { None });
-            }
-
-            (candidate, upgraded, state.auth_generation, need_refresh)
+        let mut check = match self.prepare_candidate(caller_token, mode)? {
+            CandidateOutcome::Cached(res) => return Ok(res),
+            CandidateOutcome::NeedsWork(check) => check,
         };
 
-        // Network validation runs WITHOUT holding `self.state`!
-        if !need_refresh {
-            match validate_fn(&candidate.access_token) {
-                Ok(v) => {
-                    if !v.login.is_empty() {
-                        candidate.login = v.login;
-                    }
-                    if !v.user_id.is_empty() {
-                        candidate.user_id = v.user_id;
-                    }
-                    let mut state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if !state.can_commit(start_gen, &candidate) {
-                        return Err(AuthError::Invalid(
-                            "authentication session invalidated".into(),
-                        ));
-                    }
-                    state.latest = Some(candidate.clone());
-                    state.validated_at = Some(Instant::now());
-                    state.pending_ui_invalid = None;
-                    return Ok(if upgraded { Some(candidate) } else { None });
-                }
-                Err(AuthError::Network(e)) => return Err(AuthError::Network(e)),
-                Err(AuthError::Invalid(_)) => {
-                    // Fall through to refresh below
-                }
-            }
+        if let Some(res) = self.try_validate_candidate(&mut check, &ops.validate)? {
+            return Ok(res);
         }
 
-        // Re-check session generation before attempting a refresh rotation
-        {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !state.can_commit(start_gen, &candidate) {
-                return Err(AuthError::Invalid(
-                    "authentication session invalidated".into(),
-                ));
-            }
-        }
-
-        let Some(rt) = candidate.refresh_token.as_deref().filter(|s| !s.is_empty()) else {
-            let msg = "token expired and no refresh token is available".to_string();
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.can_commit(start_gen, &candidate) {
-                state.latest = None;
-                state.validated_at = None;
-                state.pending_ui_refresh = None;
-                state.pending_ui_invalid = Some((start_gen, msg.clone()));
-            }
-            return Err(AuthError::Invalid(msg));
-        };
-
-        let client_id = candidate.effective_client_id().to_string();
-        // Network refresh & post-refresh validation run WITHOUT holding `self.state`!
-        match refresh_fn(&client_id, rt) {
-            Ok(tokens) => {
-                let (login, user_id) = match validate_fn(&tokens.access_token) {
-                    Ok(v) => (
-                        if v.login.is_empty() {
-                            candidate.login.clone()
-                        } else {
-                            v.login
-                        },
-                        if v.user_id.is_empty() {
-                            candidate.user_id.clone()
-                        } else {
-                            v.user_id
-                        },
-                    ),
-                    Err(AuthError::Network(_)) if !candidate.login.is_empty() => {
-                        (candidate.login.clone(), candidate.user_id.clone())
-                    }
-                    Err(e) => return Err(e),
-                };
-                let new_token = StoredToken {
-                    access_token: tokens.access_token,
-                    refresh_token: tokens
-                        .refresh_token
-                        .or_else(|| candidate.refresh_token.clone()),
-                    login,
-                    user_id,
-                    client_id,
-                };
-                if !same_account(&candidate, &new_token) {
-                    return Err(AuthError::Invalid(
-                        "refreshed token account mismatch".into(),
-                    ));
-                }
-
-                // Commit in-memory state only if session generation and account identity still match
-                {
-                    let mut state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if !state.can_commit(start_gen, &new_token) {
-                        return Err(AuthError::Invalid(
-                            "authentication session invalidated".into(),
-                        ));
-                    }
-                    state.latest = Some(new_token.clone());
-                    state.validated_at = Some(Instant::now());
-                    state.pending_ui_refresh = Some((start_gen, new_token.clone()));
-                    state.pending_ui_invalid = None;
-                }
-
-                // Persist to disk outside `self.state` lock, guarded by `disk_lock` and generation re-check
-                {
-                    let _disk = self
-                        .disk_lock
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let still_valid = {
-                        let state = self
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.can_commit(start_gen, &new_token)
-                    };
-                    if still_valid {
-                        persist_fn(&new_token);
-                    } else {
-                        return Err(AuthError::Invalid(
-                            "authentication session invalidated".into(),
-                        ));
-                    }
-                }
-
-                Ok(Some(new_token))
-            }
-            Err(AuthError::Invalid(reason)) => {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.can_commit(start_gen, &candidate) {
-                    state.latest = None;
-                    state.validated_at = None;
-                    state.pending_ui_refresh = None;
-                    state.pending_ui_invalid = Some((start_gen, reason.clone()));
-                }
-                Err(AuthError::Invalid(reason))
-            }
-            Err(AuthError::Network(e)) => Err(AuthError::Network(e)),
-        }
+        self.refresh_candidate(&check, ops)
     }
 
-    /// Fetches the broadcaster's live stream key using this `SharedToken` store.
-    pub fn fetch_stream_key(&self, token: &StoredToken) -> Result<String, AuthError> {
-        let start_gen = self.sync_if_uninitialized(token);
+    fn prepare_stream_key_token(
+        &self,
+        token: &StoredToken,
+        start_gen: u64,
+    ) -> Result<StoredToken, AuthError> {
         if !self.is_token_current(token, start_gen) {
             return Err(AuthError::Invalid(
                 "authentication session invalidated".into(),
             ));
         }
-
-        let mut active_token = match self.ensure_valid(token) {
+        let active_token = match self.ensure_valid(token) {
             Ok(Some(refreshed)) => refreshed,
-            Ok(None) => token.clone(),
+            Ok(None) | Err(AuthError::Network(_)) => token.clone(),
             Err(AuthError::Invalid(e)) => return Err(AuthError::Invalid(e)),
-            Err(AuthError::Network(_)) => token.clone(),
         };
-
         if !self.is_token_current(&active_token, start_gen) {
             return Err(AuthError::Invalid(
                 "authentication session invalidated".into(),
             ));
         }
-
         if active_token.user_id.is_empty() {
             return Err(AuthError::Invalid(
                 "User ID is missing from login token".into(),
             ));
         }
+        Ok(active_token)
+    }
+
+    fn request_stream_key_with_refresh(
+        &self,
+        active_token: &mut StoredToken,
+    ) -> Result<ureq::Response, AuthError> {
+        let first = call_stream_key_api(active_token);
+        let result = match first {
+            Err(err) if matches!(*err, ureq::Error::Status(401, _)) => {
+                let ureq::Error::Status(_, resp) = *err else {
+                    unreachable!()
+                };
+                let msg = message_of(&read_json(resp));
+                if msg.contains("Missing scope") || msg.contains("channel:read:stream_key") {
+                    return Err(stream_key_scope_error());
+                }
+                let Ok(refreshed) = self.force_refresh(active_token) else {
+                    return Err(AuthError::Invalid(format!(
+                        "Twitch login expired or unauthorized ({msg})"
+                    )));
+                };
+                *active_token = refreshed;
+                call_stream_key_api(active_token)
+            }
+            other => other,
+        };
+        result.map_err(|err| map_stream_key_error(*err))
+    }
+
+    /// Fetches the broadcaster's live stream key using this `SharedToken` store.
+    pub fn fetch_stream_key(&self, token: &StoredToken) -> Result<String, AuthError> {
+        let start_gen = self.sync_if_uninitialized(token);
+        let mut active_token = self.prepare_stream_key_token(token, start_gen)?;
 
         let custom_hook = self
             .hooks
@@ -781,73 +906,12 @@ impl SharedToken {
             .unwrap_or_else(|p| p.into_inner())
             .stream_key
             .clone();
-        if let Some(hook) = custom_hook {
-            let key = hook(&active_token)?;
-            if !self.is_token_current(&active_token, start_gen) {
-                return Err(AuthError::Invalid(
-                    "authentication session invalidated".into(),
-                ));
+        let key = match custom_hook {
+            Some(hook) => hook(&active_token)?,
+            None => {
+                let resp = self.request_stream_key_with_refresh(&mut active_token)?;
+                extract_stream_key(resp)?
             }
-            return Ok(key);
-        }
-
-        let result = match call_stream_key_api(&active_token) {
-            Err(ureq::Error::Status(401, resp)) => {
-                let body = read_json(resp);
-                let msg = message_of(&body);
-                if msg.contains("Missing scope") || msg.contains("channel:read:stream_key") {
-                    return Err(AuthError::Invalid(
-                        "Missing permission: your login was created before stream key support was added. Please click 'Log out' and 'Log in with Twitch' under 'Twitch Account' to re-authorize.".into(),
-                    ));
-                }
-                if let Ok(refreshed) = self.force_refresh(&active_token) {
-                    active_token = refreshed;
-                    call_stream_key_api(&active_token)
-                } else {
-                    return Err(AuthError::Invalid(format!(
-                        "Twitch login expired or unauthorized ({msg})"
-                    )));
-                }
-            }
-            other => other,
-        };
-        let key = match result {
-            Ok(resp) => {
-                let body = read_json(resp);
-                let key = body
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|obj| obj.get("stream_key"))
-                    .and_then(|k| k.as_str())
-                    .unwrap_or_default();
-                if key.is_empty() {
-                    return Err(AuthError::Network(
-                        "Twitch did not return a stream key".into(),
-                    ));
-                }
-                key.to_string()
-            }
-            Err(ureq::Error::Status(401, resp)) => {
-                let body = read_json(resp);
-                let msg = message_of(&body);
-                if msg.contains("Missing scope") || msg.contains("channel:read:stream_key") {
-                    return Err(AuthError::Invalid(
-                        "Missing permission: your login was created before stream key support was added. Please click 'Log out' and 'Log in with Twitch' under 'Twitch Account' to re-authorize.".into(),
-                    ));
-                } else {
-                    return Err(AuthError::Invalid(format!(
-                        "Twitch login expired or unauthorized ({msg})"
-                    )));
-                }
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                return Err(AuthError::Network(format!(
-                    "Helix API error {code}: {}",
-                    message_of(&read_json(resp))
-                )))
-            }
-            Err(e) => return Err(AuthError::Network(e.to_string())),
         };
 
         if !self.is_token_current(&active_token, start_gen) {
@@ -859,37 +923,80 @@ impl SharedToken {
     }
 }
 
-#[allow(dead_code)]
-fn ensure_valid_with<V, R, P>(
-    state: &mut SharedTokenState,
-    caller_token: &StoredToken,
-    force_check: bool,
-    force_refresh_now: bool,
-    validate_fn: V,
-    refresh_fn: R,
-    persist_fn: P,
-) -> Result<Option<StoredToken>, AuthError>
-where
-    V: Fn(&str) -> Result<Validation, AuthError>,
-    R: Fn(&str, &str) -> Result<Tokens, AuthError>,
-    P: FnOnce(&StoredToken),
-{
-    let store = SharedToken {
-        state: Mutex::new(std::mem::take(state)),
-        refresh_lock: Mutex::new(()),
-        disk_lock: Mutex::new(()),
-        hooks: Mutex::new(TokenHooks::default()),
-    };
-    let res = store.ensure_valid_with_fns(
-        caller_token,
-        force_check,
-        force_refresh_now,
-        validate_fn,
-        refresh_fn,
-        persist_fn,
-    );
-    *state = store.state.into_inner().unwrap_or_default();
-    res
+fn run_validate_hook(
+    hooks: &TokenHooks,
+    default_token: &StoredToken,
+    access: &str,
+) -> Result<Validation, AuthError> {
+    if let Some(ref h) = hooks.validate {
+        h(access)
+    } else if cfg!(test) {
+        Ok(Validation {
+            login: default_token.login.clone(),
+            user_id: default_token.user_id.clone(),
+        })
+    } else {
+        validate(access)
+    }
+}
+
+fn run_refresh_hook(
+    hooks: &TokenHooks,
+    default_token: &StoredToken,
+    req: &RefreshRequest,
+) -> Result<Tokens, AuthError> {
+    if let Some(ref h) = hooks.refresh {
+        h(&req.client_id, &req.refresh_token)
+    } else if cfg!(test) {
+        Ok(Tokens {
+            access_token: default_token.access_token.clone(),
+            refresh_token: default_token.refresh_token.clone(),
+        })
+    } else {
+        refresh(req)
+    }
+}
+
+fn stream_key_scope_error() -> AuthError {
+    AuthError::Invalid(
+        "Missing permission: your login was created before stream key support was added. Please click 'Log out' and 'Log in with Twitch' under 'Twitch Account' to re-authorize."
+            .into(),
+    )
+}
+
+fn map_stream_key_error(err: ureq::Error) -> AuthError {
+    match err {
+        ureq::Error::Status(401, resp) => {
+            let msg = message_of(&read_json(resp));
+            if msg.contains("Missing scope") || msg.contains("channel:read:stream_key") {
+                stream_key_scope_error()
+            } else {
+                AuthError::Invalid(format!("Twitch login expired or unauthorized ({msg})"))
+            }
+        }
+        ureq::Error::Status(code, resp) => AuthError::Network(format!(
+            "Helix API error {code}: {}",
+            message_of(&read_json(resp))
+        )),
+        other => AuthError::Network(other.to_string()),
+    }
+}
+
+fn extract_stream_key(resp: ureq::Response) -> Result<String, AuthError> {
+    let body = read_json(resp);
+    let key = body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|obj| obj.get("stream_key"))
+        .and_then(|k| k.as_str())
+        .unwrap_or_default();
+    if key.is_empty() {
+        return Err(AuthError::Network(
+            "Twitch did not return a stream key".into(),
+        ));
+    }
+    Ok(key.to_string())
 }
 
 /// Validates the token (using a short-lived shared cache to avoid redundant network
@@ -910,30 +1017,6 @@ pub fn revalidate(token: &StoredToken) -> Result<Option<StoredToken>, AuthError>
 /// the already-refreshed token if another thread just refreshed it).
 pub fn force_refresh(token: &StoredToken) -> Result<StoredToken, AuthError> {
     shared_token().force_refresh(token)
-}
-
-/// Drains any token that was refreshed on a background thread so `TwitchState` can update its copy.
-#[allow(dead_code)]
-pub fn take_refreshed_token() -> Option<StoredToken> {
-    shared_token().take_refreshed_token()
-}
-
-/// Drains a permanent token invalidation error if a refresh token was rejected by Twitch.
-#[allow(dead_code)]
-pub fn take_invalidated_reason() -> Option<String> {
-    shared_token().take_invalidated_reason()
-}
-
-/// Returns the latest valid/known token in shared state, if any.
-#[allow(dead_code)]
-pub fn latest_token() -> Option<StoredToken> {
-    shared_token().latest_token()
-}
-
-/// Returns the current authentication session generation.
-#[allow(dead_code)]
-pub fn auth_generation() -> u64 {
-    shared_token().auth_generation()
 }
 
 /// Runs a periodic background revalidation/refresh so tokens stay fresh even if IRC is disabled.
@@ -969,7 +1052,7 @@ pub fn revoke_in_background(token: StoredToken) {
     });
 }
 
-fn call_stream_key_api(token: &StoredToken) -> Result<ureq::Response, ureq::Error> {
+fn call_stream_key_api(token: &StoredToken) -> Result<ureq::Response, Box<ureq::Error>> {
     agent()
         .get(STREAM_KEY_URL)
         .timeout(Duration::from_secs(15))
@@ -977,12 +1060,7 @@ fn call_stream_key_api(token: &StoredToken) -> Result<ureq::Response, ureq::Erro
         .set("Client-Id", token.effective_client_id())
         .set("Authorization", &format!("Bearer {}", token.access_token))
         .call()
-}
-
-/// Fetch the broadcaster's live stream key using Helix API.
-#[allow(dead_code)]
-pub fn fetch_stream_key(token: &StoredToken) -> Result<String, AuthError> {
-    shared_token().fetch_stream_key(token)
+        .map_err(Box::new)
 }
 
 #[derive(Debug)]
@@ -1019,21 +1097,28 @@ pub fn start_device_flow(
     rx
 }
 
-fn device_flow(
-    client_id: &str,
-    cancel: &AtomicBool,
-    mut emit: impl FnMut(DeviceFlowEvent),
-) -> Option<DeviceFlowEvent> {
-    let (status, body) =
-        match post_form(DEVICE_URL, &[("client_id", client_id), ("scopes", SCOPES)]) {
-            Ok(r) => r,
-            Err(e) => return Some(DeviceFlowEvent::Failed(e.to_string())),
-        };
+struct DeviceCodeGrant {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_in: Duration,
+    interval: Duration,
+}
+
+enum DevicePollStep {
+    Pending,
+    SlowDown,
+    Complete(DeviceFlowEvent),
+}
+
+fn request_device_code(client_id: &str) -> Result<DeviceCodeGrant, String> {
+    let (status, body) = post_form(DEVICE_URL, &[("client_id", client_id), ("scopes", SCOPES)])
+        .map_err(|e| e.to_string())?;
     if status != 200 {
-        return Some(DeviceFlowEvent::Failed(format!(
+        return Err(format!(
             "Twitch refused the login request ({status}): {}",
             message_of(&body)
-        )));
+        ));
     }
     let field = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::to_string);
     let (Some(device_code), Some(user_code), Some(verification_uri)) = (
@@ -1041,70 +1126,106 @@ fn device_flow(
         field("user_code"),
         field("verification_uri"),
     ) else {
-        return Some(DeviceFlowEvent::Failed(
-            "malformed device code response".into(),
-        ));
+        return Err("malformed device code response".into());
     };
     let expires_in = Duration::from_secs(
         body.get("expires_in")
             .and_then(|v| v.as_u64())
             .unwrap_or(1800),
     );
-    let mut interval = Duration::from_secs(
+    let interval = Duration::from_secs(
         body.get("interval")
             .and_then(|v| v.as_u64())
             .unwrap_or(5)
             .max(1),
     );
-    emit(DeviceFlowEvent::Code {
+    Ok(DeviceCodeGrant {
+        device_code,
         user_code,
         verification_uri,
         expires_in,
+        interval,
+    })
+}
+
+fn sleep_or_cancel(interval: Duration, cancel: &AtomicBool) -> bool {
+    let wake = Instant::now() + interval;
+    while Instant::now() < wake {
+        if cancel.load(Ordering::Acquire) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn poll_device_token(client_id: &str, grant: &DeviceCodeGrant) -> DevicePollStep {
+    let Ok((status, body)) = post_form(
+        TOKEN_URL,
+        &[
+            ("client_id", client_id),
+            ("scopes", SCOPES),
+            ("device_code", &grant.device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ],
+    ) else {
+        return DevicePollStep::Pending;
+    };
+    if status == 200 {
+        let Some(tokens) = parse_tokens(&body) else {
+            return DevicePollStep::Complete(DeviceFlowEvent::Failed(
+                "malformed token response".into(),
+            ));
+        };
+        let event = match validate(&tokens.access_token) {
+            Ok(v) => DeviceFlowEvent::Success(StoredToken {
+                access_token: tokens.access_token,
+                refresh_token: tokens.refresh_token,
+                login: v.login,
+                user_id: v.user_id,
+                client_id: client_id.to_string(),
+            }),
+            Err(e) => DeviceFlowEvent::Failed(e.to_string()),
+        };
+        return DevicePollStep::Complete(event);
+    }
+    match message_of(&body).as_str() {
+        "authorization_pending" => DevicePollStep::Pending,
+        "slow_down" => DevicePollStep::SlowDown,
+        other => {
+            DevicePollStep::Complete(DeviceFlowEvent::Failed(format!("login failed: {other}")))
+        }
+    }
+}
+
+fn device_flow(
+    client_id: &str,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(DeviceFlowEvent),
+) -> Option<DeviceFlowEvent> {
+    let grant = match request_device_code(client_id) {
+        Ok(grant) => grant,
+        Err(msg) => return Some(DeviceFlowEvent::Failed(msg)),
+    };
+    emit(DeviceFlowEvent::Code {
+        user_code: grant.user_code.clone(),
+        verification_uri: grant.verification_uri.clone(),
+        expires_in: grant.expires_in,
     });
 
-    let deadline = Instant::now() + expires_in;
+    let mut interval = grant.interval;
+    let deadline = Instant::now() + grant.expires_in;
     loop {
-        let wake = Instant::now() + interval;
-        while Instant::now() < wake {
-            if cancel.load(Ordering::Acquire) {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if sleep_or_cancel(interval, cancel) {
+            return None;
         }
         if Instant::now() > deadline {
             return Some(DeviceFlowEvent::Failed("the login code expired".into()));
         }
-        let (status, body) = match post_form(
-            TOKEN_URL,
-            &[
-                ("client_id", client_id),
-                ("scopes", SCOPES),
-                ("device_code", &device_code),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ],
-        ) {
-            Ok(r) => r,
-            Err(_) => continue, // transient network error: keep polling
-        };
-        if status == 200 {
-            let Some(tokens) = parse_tokens(&body) else {
-                return Some(DeviceFlowEvent::Failed("malformed token response".into()));
-            };
-            return Some(match validate(&tokens.access_token) {
-                Ok(v) => DeviceFlowEvent::Success(StoredToken {
-                    access_token: tokens.access_token,
-                    refresh_token: tokens.refresh_token,
-                    login: v.login,
-                    user_id: v.user_id,
-                    client_id: client_id.to_string(),
-                }),
-                Err(e) => DeviceFlowEvent::Failed(e.to_string()),
-            });
-        }
-        match message_of(&body).as_str() {
-            "authorization_pending" => {}
-            "slow_down" => interval += Duration::from_secs(5),
-            other => return Some(DeviceFlowEvent::Failed(format!("login failed: {other}"))),
+        match poll_device_token(client_id, &grant) {
+            DevicePollStep::Pending => {}
+            DevicePollStep::SlowDown => interval += Duration::from_secs(5),
+            DevicePollStep::Complete(event) => return Some(event),
         }
     }
 }
@@ -1116,16 +1237,6 @@ fn token_path() -> Option<PathBuf> {
     confy::get_configuration_file_path("michadame", None)
         .ok()
         .map(|p| p.with_file_name("twitch_token.json"))
-}
-
-#[allow(dead_code)]
-pub fn load_token() -> Option<StoredToken> {
-    shared_token().load_token()
-}
-
-#[allow(dead_code)]
-pub fn save_token(token: &StoredToken) -> std::io::Result<()> {
-    shared_token().save_token(token).map(|_| ())
 }
 
 fn save_token_at(path: &std::path::Path, token: &StoredToken) -> std::io::Result<()> {
@@ -1149,16 +1260,33 @@ fn save_token_at(path: &std::path::Path, token: &StoredToken) -> std::io::Result
     std::fs::rename(&tmp, path)
 }
 
-#[allow(dead_code)]
-pub fn delete_token() {
-    shared_token().delete_token();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Barrier;
+
+    fn ensure_valid_with<V, R, P>(
+        state: &mut SharedTokenState,
+        caller_token: &StoredToken,
+        mode: ValidationMode,
+        ops: TokenOps<V, R, P>,
+    ) -> Result<Option<StoredToken>, AuthError>
+    where
+        V: Fn(&str) -> Result<Validation, AuthError>,
+        R: Fn(&str, &str) -> Result<Tokens, AuthError>,
+        P: FnOnce(&StoredToken),
+    {
+        let store = SharedToken {
+            state: Mutex::new(std::mem::take(state)),
+            refresh_lock: Mutex::new(()),
+            disk_lock: Mutex::new(()),
+            hooks: Mutex::new(TokenHooks::default()),
+        };
+        let res = store.ensure_valid_with_fns(caller_token, mode, ops);
+        *state = store.state.into_inner().unwrap_or_default();
+        res
+    }
 
     #[test]
     fn token_file_round_trip_is_private() {
@@ -1241,11 +1369,12 @@ mod tests {
         let res1 = ensure_valid_with(
             &mut state,
             &expired_token,
-            false,
-            false,
-            validate_fn,
-            refresh_fn,
-            |tok| persisted.lock().unwrap().push(tok.clone()),
+            ValidationMode::Cached,
+            TokenOps {
+                validate: validate_fn,
+                refresh: refresh_fn,
+                persist: |tok: &StoredToken| persisted.lock().unwrap().push(tok.clone()),
+            },
         )
         .expect("first caller should refresh token");
         let refreshed = res1.expect("should return Some(new_token)");
@@ -1261,11 +1390,12 @@ mod tests {
         let res2 = ensure_valid_with(
             &mut state,
             &expired_token,
-            false,
-            false,
-            validate_fn,
-            refresh_fn,
-            |tok| persisted.lock().unwrap().push(tok.clone()),
+            ValidationMode::Cached,
+            TokenOps {
+                validate: validate_fn,
+                refresh: refresh_fn,
+                persist: |tok: &StoredToken| persisted.lock().unwrap().push(tok.clone()),
+            },
         )
         .expect("second caller should receive already-refreshed token");
         assert_eq!(res2, Some(refreshed.clone()));
@@ -1285,11 +1415,12 @@ mod tests {
         let res3 = ensure_valid_with(
             &mut state,
             &expired_token,
-            true,
-            true,
-            validate_fn,
-            refresh_fn,
-            |tok| persisted.lock().unwrap().push(tok.clone()),
+            ValidationMode::ForceRefresh,
+            TokenOps {
+                validate: validate_fn,
+                refresh: refresh_fn,
+                persist: |tok: &StoredToken| persisted.lock().unwrap().push(tok.clone()),
+            },
         )
         .expect("force_refresh with stale token should return already-upgraded token");
         assert_eq!(res3, Some(refreshed));

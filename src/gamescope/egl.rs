@@ -108,6 +108,14 @@ type EglQueryDmaBufModifiersExtFn = unsafe extern "C" fn(
 
 struct DlCloseGuard(*mut c_void);
 
+impl DlCloseGuard {
+    fn into_raw(mut self) -> *mut c_void {
+        let ptr = self.0;
+        self.0 = null_mut();
+        ptr
+    }
+}
+
 impl Drop for DlCloseGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -119,24 +127,53 @@ impl Drop for DlCloseGuard {
     }
 }
 
-fn has_egl_extension(extensions: &str, target: &str) -> bool {
-    extensions.split_whitespace().any(|ext| ext == target)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EglExtension {
+    DmaBufImport,
+    DmaBufImportModifiers,
 }
 
-unsafe fn query_display_has_extension(lib: *mut c_void, display: EglDisplay, target: &str) -> bool {
+impl EglExtension {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DmaBufImport => "EGL_EXT_image_dma_buf_import",
+            Self::DmaBufImportModifiers => "EGL_EXT_image_dma_buf_import_modifiers",
+        }
+    }
+}
+
+fn has_egl_extension(extensions: &str, target: EglExtension) -> bool {
+    let target_name = target.as_str();
+    extensions.split_whitespace().any(|ext| ext == target_name)
+}
+
+unsafe fn query_egl_extensions_string(
+    query_string: EglQueryStringFn,
+    display: EglDisplay,
+) -> Option<String> {
+    let ext_ptr = query_string(display, EGL_EXTENSIONS);
+    if ext_ptr.is_null() {
+        return None;
+    }
+    Some(CStr::from_ptr(ext_ptr).to_string_lossy().into_owned())
+}
+
+unsafe fn query_display_has_extension(
+    lib: *mut c_void,
+    display: EglDisplay,
+    target: EglExtension,
+) -> bool {
     if lib.is_null() || display.is_null() {
         return false;
     }
-    let query_string_sym = libc::dlsym(lib, b"eglQueryString\0".as_ptr() as *const c_char);
+    let query_string_sym = libc::dlsym(lib, c"eglQueryString".as_ptr());
     if query_string_sym.is_null() {
         return false;
     }
     let query_string: EglQueryStringFn = std::mem::transmute(query_string_sym);
-    let ext_ptr = query_string(display, EGL_EXTENSIONS);
-    if ext_ptr.is_null() {
+    let Some(ext_str) = query_egl_extensions_string(query_string, display) else {
         return false;
-    }
-    let ext_str = CStr::from_ptr(ext_ptr).to_string_lossy();
+    };
     has_egl_extension(&ext_str, target)
 }
 
@@ -144,21 +181,21 @@ unsafe fn query_display_has_extension(lib: *mut c_void, display: EglDisplay, tar
 /// while preserving driver preference order, and guarantees `DRM_FORMAT_MOD_LINEAR` (`0`) is
 /// always included as a fallback.
 fn select_supported_modifiers(per_format: &[Vec<(u64, u32)>]) -> Vec<u64> {
-    let mut filtered_lists: Vec<Vec<u64>> = Vec::with_capacity(per_format.len());
-    for entries in per_format {
-        let mut valid = Vec::new();
-        for &(modifier, external_only) in entries {
-            if modifier != DRM_FORMAT_MOD_INVALID
-                && external_only == 0
-                && !valid.contains(&modifier)
-            {
-                valid.push(modifier);
+    let filtered_lists: Vec<Vec<u64>> = per_format
+        .iter()
+        .filter_map(|entries| {
+            let mut valid = Vec::new();
+            for &(modifier, external_only) in entries {
+                if modifier != DRM_FORMAT_MOD_INVALID
+                    && external_only == 0
+                    && !valid.contains(&modifier)
+                {
+                    valid.push(modifier);
+                }
             }
-        }
-        if !valid.is_empty() {
-            filtered_lists.push(valid);
-        }
-    }
+            (!valid.is_empty()).then_some(valid)
+        })
+        .collect();
 
     let mut result = if let Some((first, rest)) = filtered_lists.split_first() {
         let intersected: Vec<u64> = first
@@ -181,6 +218,86 @@ fn select_supported_modifiers(per_format: &[Vec<(u64, u32)>]) -> Vec<u64> {
     result
 }
 
+enum ModifierQueryEndpoint {
+    LinearOnly,
+    Query(EglDisplay, EglQueryDmaBufModifiersExtFn),
+}
+
+unsafe fn resolve_modifier_query_endpoint(lib: *mut c_void) -> Option<ModifierQueryEndpoint> {
+    let get_current_display_sym = libc::dlsym(lib, c"eglGetCurrentDisplay".as_ptr());
+    let get_proc_addr_sym = libc::dlsym(lib, c"eglGetProcAddress".as_ptr());
+    let query_string_sym = libc::dlsym(lib, c"eglQueryString".as_ptr());
+    if get_current_display_sym.is_null()
+        || get_proc_addr_sym.is_null()
+        || query_string_sym.is_null()
+    {
+        return None;
+    }
+
+    let get_current_display: EglGetCurrentDisplay = std::mem::transmute(get_current_display_sym);
+    let display = get_current_display();
+    if display.is_null() {
+        return None;
+    }
+
+    let query_string: EglQueryStringFn = std::mem::transmute(query_string_sym);
+    let ext_str = query_egl_extensions_string(query_string, display)?;
+    if !has_egl_extension(&ext_str, EglExtension::DmaBufImport) {
+        return None;
+    }
+    if !has_egl_extension(&ext_str, EglExtension::DmaBufImportModifiers) {
+        return Some(ModifierQueryEndpoint::LinearOnly);
+    }
+
+    let get_proc_addr: EglGetProcAddress = std::mem::transmute(get_proc_addr_sym);
+    let query_mods_ptr = get_proc_addr(c"eglQueryDmaBufModifiersEXT".as_ptr());
+    if query_mods_ptr.is_null() {
+        return Some(ModifierQueryEndpoint::LinearOnly);
+    }
+    let query_mods: EglQueryDmaBufModifiersExtFn = std::mem::transmute(query_mods_ptr);
+    Some(ModifierQueryEndpoint::Query(display, query_mods))
+}
+
+unsafe fn query_format_modifiers(
+    query_mods: EglQueryDmaBufModifiersExtFn,
+    display: EglDisplay,
+    fourcc: u32,
+) -> Vec<(u64, u32)> {
+    let mut count: i32 = 0;
+    let ok = query_mods(
+        display,
+        fourcc as i32,
+        0,
+        null_mut(),
+        null_mut(),
+        &mut count,
+    );
+    if ok == 0 || count <= 0 {
+        return Vec::new();
+    }
+    let cap = count as usize;
+    let mut mods = vec![0u64; cap];
+    let mut ext_only = vec![0u32; cap];
+    let mut out_count: i32 = 0;
+    let ok2 = query_mods(
+        display,
+        fourcc as i32,
+        count,
+        mods.as_mut_ptr(),
+        ext_only.as_mut_ptr(),
+        &mut out_count,
+    );
+    if ok2 == 0 || out_count <= 0 {
+        return Vec::new();
+    }
+    let len = (out_count as usize).min(cap);
+    mods[..len]
+        .iter()
+        .copied()
+        .zip(ext_only[..len].iter().copied())
+        .collect()
+}
+
 /// Queries the current EGL display for non-external DRM format modifiers supported across the
 /// RGBx/RGBA formats negotiated with Gamescope (`XRGB8888`, `ARGB8888`, `XBGR8888`, `ABGR8888`).
 ///
@@ -196,96 +313,22 @@ pub fn query_supported_dmabuf_modifiers() -> Vec<u64> {
     ];
 
     unsafe {
-        let lib = libc::dlopen(
-            b"libEGL.so.1\0".as_ptr() as *const c_char,
-            libc::RTLD_LAZY | libc::RTLD_LOCAL,
-        );
+        let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
         if lib.is_null() {
             return Vec::new();
         }
         let _lib_guard = DlCloseGuard(lib);
 
-        let get_current_display_sym =
-            libc::dlsym(lib, b"eglGetCurrentDisplay\0".as_ptr() as *const c_char);
-        let get_proc_addr_sym = libc::dlsym(lib, b"eglGetProcAddress\0".as_ptr() as *const c_char);
-        let query_string_sym = libc::dlsym(lib, b"eglQueryString\0".as_ptr() as *const c_char);
+        let (display, query_mods) = match resolve_modifier_query_endpoint(lib) {
+            None => return Vec::new(),
+            Some(ModifierQueryEndpoint::LinearOnly) => return vec![DRM_FORMAT_MOD_LINEAR],
+            Some(ModifierQueryEndpoint::Query(display, query_mods)) => (display, query_mods),
+        };
 
-        if get_current_display_sym.is_null()
-            || get_proc_addr_sym.is_null()
-            || query_string_sym.is_null()
-        {
-            return Vec::new();
-        }
-
-        let get_current_display: EglGetCurrentDisplay =
-            std::mem::transmute(get_current_display_sym);
-        let display = get_current_display();
-        if display.is_null() {
-            return Vec::new();
-        }
-
-        let query_string: EglQueryStringFn = std::mem::transmute(query_string_sym);
-        let ext_ptr = query_string(display, EGL_EXTENSIONS);
-        if ext_ptr.is_null() {
-            return Vec::new();
-        }
-        let ext_str = CStr::from_ptr(ext_ptr).to_string_lossy();
-        if !has_egl_extension(&ext_str, "EGL_EXT_image_dma_buf_import") {
-            return Vec::new();
-        }
-        if !has_egl_extension(&ext_str, "EGL_EXT_image_dma_buf_import_modifiers") {
-            return vec![DRM_FORMAT_MOD_LINEAR];
-        }
-
-        let get_proc_addr: EglGetProcAddress = std::mem::transmute(get_proc_addr_sym);
-        let query_mods_ptr =
-            get_proc_addr(b"eglQueryDmaBufModifiersEXT\0".as_ptr() as *const c_char);
-        if query_mods_ptr.is_null() {
-            return vec![DRM_FORMAT_MOD_LINEAR];
-        }
-        let query_mods: EglQueryDmaBufModifiersExtFn = std::mem::transmute(query_mods_ptr);
-
-        let mut per_format: Vec<Vec<(u64, u32)>> = Vec::with_capacity(QUERY_FORMATS.len());
-        for &fourcc in &QUERY_FORMATS {
-            let mut count: i32 = 0;
-            let ok = query_mods(
-                display,
-                fourcc as i32,
-                0,
-                null_mut(),
-                null_mut(),
-                &mut count,
-            );
-            if ok == 0 || count <= 0 {
-                per_format.push(Vec::new());
-                continue;
-            }
-
-            let cap = count as usize;
-            let mut mods = vec![0u64; cap];
-            let mut ext_only = vec![0u32; cap];
-            let mut out_count: i32 = 0;
-            let ok2 = query_mods(
-                display,
-                fourcc as i32,
-                count,
-                mods.as_mut_ptr(),
-                ext_only.as_mut_ptr(),
-                &mut out_count,
-            );
-            if ok2 == 0 || out_count <= 0 {
-                per_format.push(Vec::new());
-                continue;
-            }
-
-            let len = (out_count as usize).min(cap);
-            let pairs: Vec<(u64, u32)> = mods[..len]
-                .iter()
-                .copied()
-                .zip(ext_only[..len].iter().copied())
-                .collect();
-            per_format.push(pairs);
-        }
+        let per_format: Vec<Vec<(u64, u32)>> = QUERY_FORMATS
+            .iter()
+            .map(|&fourcc| query_format_modifiers(query_mods, display, fourcc))
+            .collect();
 
         let selected = select_supported_modifiers(&per_format);
         tracing::info!(
@@ -303,44 +346,79 @@ pub struct DmaBufPlaneAttribs {
     pub stride: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufFormatSpec {
+    pub width: u32,
+    pub height: u32,
+    pub drm_fourcc: u32,
+    pub modifier: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufImportMeta {
+    pub buffer_id: u32,
+    pub format: DmaBufFormatSpec,
+    pub captured_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinglePlaneDmaBuf {
+    pub meta: DmaBufImportMeta,
+    pub fd: i32,
+    pub stride: u32,
+}
+
+fn append_plane_attribs(
+    attribs: &mut Vec<i32>,
+    idx: usize,
+    plane: &DmaBufPlaneAttribs,
+    modifier_words: Option<(i32, i32)>,
+) {
+    attribs.extend_from_slice(&[
+        PLANE_FD_ATTRIBS[idx],
+        plane.fd,
+        PLANE_OFFSET_ATTRIBS[idx],
+        plane.offset as i32,
+        PLANE_PITCH_ATTRIBS[idx],
+        plane.stride as i32,
+    ]);
+    if let Some((mod_lo, mod_hi)) = modifier_words {
+        attribs.extend_from_slice(&[
+            PLANE_MOD_LO_ATTRIBS[idx],
+            mod_lo,
+            PLANE_MOD_HI_ATTRIBS[idx],
+            mod_hi,
+        ]);
+    }
+}
+
 /// Builds the `EGL_NONE`-terminated `eglCreateImageKHR` attribute list for `1..=4` DMA-BUF planes.
 pub fn build_dmabuf_egl_attribs(
-    width: u32,
-    height: u32,
-    drm_fourcc: u32,
-    modifier: u64,
+    format: &DmaBufFormatSpec,
     planes: &[DmaBufPlaneAttribs],
     has_modifiers_ext: bool,
 ) -> Vec<i32> {
     let n_planes = planes.len().min(MAX_DMA_PLANES);
-    let include_modifier = modifier != DRM_FORMAT_MOD_INVALID
-        && (has_modifiers_ext || modifier != DRM_FORMAT_MOD_LINEAR);
-    let mod_lo = (modifier & 0xFFFF_FFFF) as i32;
-    let mod_hi = ((modifier >> 32) & 0xFFFF_FFFF) as i32;
+    let include_modifier = format.modifier != DRM_FORMAT_MOD_INVALID
+        && (has_modifiers_ext || format.modifier != DRM_FORMAT_MOD_LINEAR);
+    let modifier_words = include_modifier.then_some((
+        (format.modifier & 0xFFFF_FFFF) as i32,
+        ((format.modifier >> 32) & 0xFFFF_FFFF) as i32,
+    ));
 
     let per_plane_len = if include_modifier { 10 } else { 6 };
     let mut attribs = Vec::with_capacity(7 + n_planes * per_plane_len);
-    attribs.push(EGL_WIDTH);
-    attribs.push(width as i32);
-    attribs.push(EGL_HEIGHT);
-    attribs.push(height as i32);
-    attribs.push(EGL_LINUX_DRM_FOURCC_EXT);
-    attribs.push(drm_fourcc as i32);
+    attribs.extend_from_slice(&[
+        EGL_WIDTH,
+        format.width as i32,
+        EGL_HEIGHT,
+        format.height as i32,
+        EGL_LINUX_DRM_FOURCC_EXT,
+        format.drm_fourcc as i32,
+    ]);
 
     for (idx, plane) in planes.iter().take(n_planes).enumerate() {
-        attribs.push(PLANE_FD_ATTRIBS[idx]);
-        attribs.push(plane.fd);
-        attribs.push(PLANE_OFFSET_ATTRIBS[idx]);
-        attribs.push(plane.offset as i32);
-        attribs.push(PLANE_PITCH_ATTRIBS[idx]);
-        attribs.push(plane.stride as i32);
-
-        if include_modifier {
-            attribs.push(PLANE_MOD_LO_ATTRIBS[idx]);
-            attribs.push(mod_lo);
-            attribs.push(PLANE_MOD_HI_ATTRIBS[idx]);
-            attribs.push(mod_hi);
-        }
+        append_plane_attribs(&mut attribs, idx, plane, modifier_words);
     }
 
     attribs.push(EGL_NONE);
@@ -386,14 +464,16 @@ pub fn notify_dma_buffer_removed(buffer_id: u32) {
     if buffer_id == 0 {
         return;
     }
-    if let Ok(mut list) = REMOVED_DMA_BUFFER_IDS.lock() {
-        if !list.contains(&buffer_id) {
-            if list.len() >= 128 {
-                list.remove(0);
-            }
-            list.push(buffer_id);
-        }
+    let Ok(mut list) = REMOVED_DMA_BUFFER_IDS.lock() else {
+        return;
+    };
+    if list.contains(&buffer_id) {
+        return;
     }
+    if list.len() >= 128 {
+        list.remove(0);
+    }
+    list.push(buffer_id);
 }
 
 fn take_pending_removed_buffer_ids() -> Vec<u32> {
@@ -405,12 +485,86 @@ fn take_pending_removed_buffer_ids() -> Vec<u32> {
 }
 
 /// Deletes any OpenGL textures left behind by dropped `EglDmaBufImporter` instances.
+///
+/// # Safety
+/// The caller must ensure `gl` refers to the active OpenGL context that owns the orphaned textures.
 pub unsafe fn drain_orphaned_dma_textures(gl: &glow::Context) {
     if let Ok(mut list) = ORPHANED_DMA_TEXTURES.lock() {
         for tex in list.drain(..) {
             gl.delete_texture(tex);
         }
     }
+}
+
+struct EglImageProcs {
+    create_image: EglCreateImageKHR,
+    destroy_image: EglDestroyImageKHR,
+    target_texture_2d: GlEGLImageTargetTexture2DOES,
+}
+
+unsafe fn resolve_fallback_egl_display(lib: *mut c_void) -> EglDisplay {
+    let get_display_sym = libc::dlsym(lib, c"eglGetDisplay".as_ptr());
+    if get_display_sym.is_null() {
+        return null_mut();
+    }
+    let get_display: unsafe extern "C" fn(*mut c_void) -> EglDisplay =
+        std::mem::transmute(get_display_sym);
+    let egl_display = get_display(null_mut());
+    if egl_display.is_null() {
+        return null_mut();
+    }
+    let initialize_sym = libc::dlsym(lib, c"eglInitialize".as_ptr());
+    if !initialize_sym.is_null() {
+        let init_fn: unsafe extern "C" fn(EglDisplay, *mut i32, *mut i32) -> u32 =
+            std::mem::transmute(initialize_sym);
+        init_fn(egl_display, null_mut(), null_mut());
+    }
+    egl_display
+}
+
+unsafe fn resolve_egl_image_procs(get_proc_addr: EglGetProcAddress) -> Option<EglImageProcs> {
+    let create_image_ptr = get_proc_addr(c"eglCreateImageKHR".as_ptr());
+    let destroy_image_ptr = get_proc_addr(c"eglDestroyImageKHR".as_ptr());
+    let target_tex_ptr = get_proc_addr(c"glEGLImageTargetTexture2DOES".as_ptr());
+    if create_image_ptr.is_null() || destroy_image_ptr.is_null() || target_tex_ptr.is_null() {
+        tracing::warn!(
+            "Failed to resolve EGL DMA-BUF extensions (eglCreateImageKHR/glEGLImageTargetTexture2DOES)"
+        );
+        return None;
+    }
+    Some(EglImageProcs {
+        create_image: std::mem::transmute::<*mut c_void, EglCreateImageKHR>(create_image_ptr),
+        destroy_image: std::mem::transmute::<*mut c_void, EglDestroyImageKHR>(destroy_image_ptr),
+        target_texture_2d: std::mem::transmute::<*mut c_void, GlEGLImageTargetTexture2DOES>(
+            target_tex_ptr,
+        ),
+    })
+}
+
+fn collect_frame_plane_attribs(
+    frame: &DmaBufFrame,
+) -> ([DmaBufPlaneAttribs; MAX_DMA_PLANES], usize) {
+    let mut plane_attribs = [DmaBufPlaneAttribs {
+        fd: -1,
+        offset: 0,
+        stride: 0,
+    }; MAX_DMA_PLANES];
+    let max_planes = (frame.n_planes as usize).min(MAX_DMA_PLANES);
+    let mut valid_planes = 0usize;
+    for plane in frame
+        .planes
+        .iter()
+        .take(max_planes)
+        .map_while(Option::as_ref)
+    {
+        plane_attribs[valid_planes] = DmaBufPlaneAttribs {
+            fd: plane.fd.as_raw_fd(),
+            offset: plane.offset,
+            stride: plane.stride,
+        };
+        valid_planes += 1;
+    }
+    (plane_attribs, valid_planes)
 }
 
 pub struct EglDmaBufImporter {
@@ -449,94 +603,64 @@ impl Drop for EglDmaBufImporter {
     }
 }
 
+struct ResolvedEglInit {
+    display: EglDisplay,
+    has_modifiers_ext: bool,
+    procs: EglImageProcs,
+}
+
+unsafe fn resolve_egl_init(lib: *mut c_void) -> Option<ResolvedEglInit> {
+    let get_proc_addr_sym = libc::dlsym(lib, c"eglGetProcAddress".as_ptr());
+    let get_current_display_sym = libc::dlsym(lib, c"eglGetCurrentDisplay".as_ptr());
+    if get_proc_addr_sym.is_null() || get_current_display_sym.is_null() {
+        tracing::warn!("Failed to resolve eglGetProcAddress / eglGetCurrentDisplay");
+        return None;
+    }
+    let get_proc_addr: EglGetProcAddress = std::mem::transmute(get_proc_addr_sym);
+    let get_current_display: EglGetCurrentDisplay = std::mem::transmute(get_current_display_sym);
+
+    let mut display = get_current_display();
+    if display.is_null() {
+        display = resolve_fallback_egl_display(lib);
+    }
+    if display.is_null() {
+        tracing::warn!(
+            "Failed to obtain EGL display (both eglGetCurrentDisplay and eglGetDisplay returned null)"
+        );
+        return None;
+    }
+    let has_modifiers_ext =
+        query_display_has_extension(lib, display, EglExtension::DmaBufImportModifiers);
+    let procs = resolve_egl_image_procs(get_proc_addr)?;
+    Some(ResolvedEglInit {
+        display,
+        has_modifiers_ext,
+        procs,
+    })
+}
+
 impl EglDmaBufImporter {
     pub fn new() -> Option<Self> {
         unsafe {
-            // Load libEGL.so.1 dynamically
-            let lib = libc::dlopen(
-                b"libEGL.so.1\0".as_ptr() as *const c_char,
-                libc::RTLD_LAZY | libc::RTLD_LOCAL,
-            );
+            let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
             if lib.is_null() {
                 tracing::warn!("Failed to dlopen libEGL.so.1");
                 return None;
             }
-
-            let get_proc_addr_sym =
-                libc::dlsym(lib, b"eglGetProcAddress\0".as_ptr() as *const c_char);
-            let get_current_display_sym =
-                libc::dlsym(lib, b"eglGetCurrentDisplay\0".as_ptr() as *const c_char);
-
-            if get_proc_addr_sym.is_null() || get_current_display_sym.is_null() {
-                tracing::warn!("Failed to resolve eglGetProcAddress / eglGetCurrentDisplay");
-                libc::dlclose(lib);
-                return None;
-            }
-
-            let get_proc_addr: EglGetProcAddress = std::mem::transmute(get_proc_addr_sym);
-            let get_current_display: EglGetCurrentDisplay =
-                std::mem::transmute(get_current_display_sym);
-
-            let mut egl_display = get_current_display();
-            if egl_display.is_null() {
-                let get_display_sym =
-                    libc::dlsym(lib, b"eglGetDisplay\0".as_ptr() as *const c_char);
-                let initialize_sym = libc::dlsym(lib, b"eglInitialize\0".as_ptr() as *const c_char);
-                if !get_display_sym.is_null() {
-                    let get_display: unsafe extern "C" fn(*mut c_void) -> EglDisplay =
-                        std::mem::transmute(get_display_sym);
-                    egl_display = get_display(null_mut());
-                    if !egl_display.is_null() && !initialize_sym.is_null() {
-                        let init_fn: unsafe extern "C" fn(EglDisplay, *mut i32, *mut i32) -> u32 =
-                            std::mem::transmute(initialize_sym);
-                        init_fn(egl_display, null_mut(), null_mut());
-                    }
-                }
-            }
-
-            if egl_display.is_null() {
-                tracing::warn!("Failed to obtain EGL display (both eglGetCurrentDisplay and eglGetDisplay returned null)");
-                libc::dlclose(lib);
-                return None;
-            }
-
-            let has_modifiers_ext = query_display_has_extension(
-                lib,
-                egl_display,
-                "EGL_EXT_image_dma_buf_import_modifiers",
-            );
-
-            let create_image_ptr = get_proc_addr(b"eglCreateImageKHR\0".as_ptr() as *const c_char);
-            let destroy_image_ptr =
-                get_proc_addr(b"eglDestroyImageKHR\0".as_ptr() as *const c_char);
-            let target_tex_ptr =
-                get_proc_addr(b"glEGLImageTargetTexture2DOES\0".as_ptr() as *const c_char);
-
-            if create_image_ptr.is_null() || destroy_image_ptr.is_null() || target_tex_ptr.is_null()
-            {
-                tracing::warn!("Failed to resolve EGL DMA-BUF extensions (eglCreateImageKHR/glEGLImageTargetTexture2DOES)");
-                libc::dlclose(lib);
-                return None;
-            }
-
-            let egl_create_image_khr: EglCreateImageKHR = std::mem::transmute(create_image_ptr);
-            let egl_destroy_image_khr: EglDestroyImageKHR = std::mem::transmute(destroy_image_ptr);
-            let gl_egl_image_target_texture2d_oes: GlEGLImageTargetTexture2DOES =
-                std::mem::transmute(target_tex_ptr);
-
+            let lib_guard = DlCloseGuard(lib);
+            let resolved = resolve_egl_init(lib)?;
             tracing::info!(
                 "EGL DMA-BUF texture importer successfully initialized (display: {:?}, modifiers_ext: {})",
-                egl_display,
-                has_modifiers_ext
+                resolved.display,
+                resolved.has_modifiers_ext
             );
-
             Some(Self {
-                lib_handle: lib,
-                egl_display,
-                has_modifiers_ext,
-                egl_create_image_khr,
-                egl_destroy_image_khr,
-                gl_egl_image_target_texture2d_oes,
+                lib_handle: lib_guard.into_raw(),
+                egl_display: resolved.display,
+                has_modifiers_ext: resolved.has_modifiers_ext,
+                egl_create_image_khr: resolved.procs.create_image,
+                egl_destroy_image_khr: resolved.procs.destroy_image,
+                gl_egl_image_target_texture2d_oes: resolved.procs.target_texture_2d,
                 current_texture: None,
                 cached_buffers: Vec::new(),
                 last_size: (0, 0),
@@ -611,6 +735,9 @@ impl EglDmaBufImporter {
     }
 
     /// Evicts any cached textures corresponding to removed PipeWire `buffer_ids`.
+    ///
+    /// # Safety
+    /// The caller must ensure `gl` is the active OpenGL context owning this importer's textures.
     pub unsafe fn evict_buffers(&mut self, gl: &glow::Context, buffer_ids: &[u32]) {
         for tex in self.evict_cached_buffer_entries(buffer_ids) {
             gl.delete_texture(tex);
@@ -618,6 +745,10 @@ impl EglDmaBufImporter {
     }
 
     /// Imports or updates a multi-plane `DmaBufFrame`.
+    ///
+    /// # Safety
+    /// The caller must ensure `gl` is the active OpenGL context and all plane FDs in `frame` are
+    /// valid Linux DMA-BUF file descriptors.
     pub unsafe fn import_or_update(
         &mut self,
         gl: &glow::Context,
@@ -626,166 +757,126 @@ impl EglDmaBufImporter {
         for tex in self.advance_pool_generation(frame.pool_generation) {
             gl.delete_texture(tex);
         }
-
-        let mut plane_attribs = [DmaBufPlaneAttribs {
-            fd: -1,
-            offset: 0,
-            stride: 0,
-        }; MAX_DMA_PLANES];
-        let max_planes = (frame.n_planes as usize).min(MAX_DMA_PLANES);
-        let mut valid_planes = 0usize;
-        for i in 0..max_planes {
-            if let Some(ref plane) = frame.planes[i] {
-                plane_attribs[valid_planes] = DmaBufPlaneAttribs {
-                    fd: plane.fd.as_raw_fd(),
-                    offset: plane.offset,
-                    stride: plane.stride,
-                };
-                valid_planes += 1;
-            } else {
-                break;
-            }
-        }
+        let (plane_attribs, valid_planes) = collect_frame_plane_attribs(frame);
         if valid_planes == 0 {
             return None;
         }
-
-        self.import_dmabuf_planes(
-            gl,
-            frame.buffer_id,
-            &plane_attribs[..valid_planes],
-            frame.width,
-            frame.height,
-            frame.drm_fourcc,
-            frame.modifier,
-            frame.captured_at,
-        )
+        let meta = DmaBufImportMeta {
+            buffer_id: frame.buffer_id,
+            format: DmaBufFormatSpec {
+                width: frame.width,
+                height: frame.height,
+                drm_fourcc: frame.drm_fourcc,
+                modifier: frame.modifier,
+            },
+            captured_at: frame.captured_at,
+        };
+        self.import_dmabuf_planes(gl, &meta, &plane_attribs[..valid_planes])
     }
 
     /// Imports a single-plane Linux DMA-BUF file descriptor directly into an OpenGL texture.
+    ///
+    /// # Safety
+    /// The caller must ensure `gl` is the active OpenGL context and `request.fd` is a valid
+    /// Linux DMA-BUF file descriptor matching `request.meta.format`.
     pub unsafe fn import_dmabuf(
         &mut self,
         gl: &glow::Context,
-        buffer_id: u32,
-        fd: i32,
-        width: u32,
-        height: u32,
-        stride: u32,
-        drm_fourcc: u32,
-        modifier: u64,
-        captured_at: i64,
+        request: &SinglePlaneDmaBuf,
     ) -> Option<glow::Texture> {
         let single_plane = [DmaBufPlaneAttribs {
-            fd,
+            fd: request.fd,
             offset: 0,
-            stride,
+            stride: request.stride,
         }];
-        self.import_dmabuf_planes(
-            gl,
-            buffer_id,
-            &single_plane,
-            width,
-            height,
-            drm_fourcc,
-            modifier,
-            captured_at,
-        )
+        self.import_dmabuf_planes(gl, &request.meta, &single_plane)
     }
 
-    /// Imports a `1..=4` plane Linux DMA-BUF directly into an OpenGL texture.
-    ///
-    /// When `buffer_id` is non-zero and already present in the cache with identical format
-    /// parameters, the cached `glow::Texture` is returned immediately without issuing any
-    /// kernel DRM ioctls or EGLImage allocations.
-    pub unsafe fn import_dmabuf_planes(
-        &mut self,
-        gl: &glow::Context,
-        buffer_id: u32,
-        planes: &[DmaBufPlaneAttribs],
-        width: u32,
-        height: u32,
-        drm_fourcc: u32,
-        modifier: u64,
-        captured_at: i64,
-    ) -> Option<glow::Texture> {
-        if planes.is_empty() || planes.len() > MAX_DMA_PLANES {
-            return None;
-        }
-        let n_planes = planes.len() as u32;
-        let primary_stride = planes[0].stride;
-        let primary_fd = planes[0].fd;
-
+    unsafe fn prepare_cache_for_import(&mut self, gl: &glow::Context, meta: &DmaBufImportMeta) {
         drain_orphaned_dma_textures(gl);
         let removed_ids = take_pending_removed_buffer_ids();
         if !removed_ids.is_empty() {
             self.evict_buffers(gl, &removed_ids);
         }
-
-        // If stream resolution changed, invalidate and delete all cached textures
-        if self.last_size != (0, 0) && self.last_size != (width, height) {
+        let size = (meta.format.width, meta.format.height);
+        if self.last_size != (0, 0) && self.last_size != size {
             for entry in self.cached_buffers.drain(..) {
                 gl.delete_texture(entry.texture);
             }
             self.current_texture = None;
         }
-        self.last_size = (width, height);
-        self.last_captured_at = captured_at;
+        self.last_size = size;
+        self.last_captured_at = meta.captured_at;
+    }
 
-        // Check cache for existing imported buffer
-        if buffer_id > 0 {
-            if let Some(entry) = self.cached_buffers.iter().find(|e| {
-                e.buffer_id == buffer_id
-                    && e.width == width
-                    && e.height == height
+    fn find_cached_texture(
+        &self,
+        meta: &DmaBufImportMeta,
+        planes: &[DmaBufPlaneAttribs],
+    ) -> Option<glow::Texture> {
+        if meta.buffer_id == 0 {
+            return None;
+        }
+        let primary_stride = planes[0].stride;
+        let n_planes = planes.len() as u32;
+        self.cached_buffers
+            .iter()
+            .find(|e| {
+                e.buffer_id == meta.buffer_id
+                    && e.width == meta.format.width
+                    && e.height == meta.format.height
                     && e.stride == primary_stride
                     && e.n_planes == n_planes
-                    && e.drm_fourcc == drm_fourcc
-                    && e.modifier == modifier
-            }) {
-                let tex = entry.texture;
-                self.current_texture = Some(tex);
-                return Some(tex);
-            }
-        }
+                    && e.drm_fourcc == meta.format.drm_fourcc
+                    && e.modifier == meta.format.modifier
+            })
+            .map(|e| e.texture)
+    }
 
-        let attribs = build_dmabuf_egl_attribs(
-            width,
-            height,
-            drm_fourcc,
-            modifier,
-            planes,
-            self.has_modifiers_ext,
-        );
-
+    unsafe fn create_dmabuf_egl_image(
+        &self,
+        meta: &DmaBufImportMeta,
+        planes: &[DmaBufPlaneAttribs],
+    ) -> Option<EglImageGuard> {
+        let attribs = build_dmabuf_egl_attribs(&meta.format, planes, self.has_modifiers_ext);
         let image = (self.egl_create_image_khr)(
             self.egl_display,
-            null_mut(), // EGL_NO_CONTEXT
+            null_mut(),
             EGL_LINUX_DMA_BUF_EXT,
             null_mut(),
             attribs.as_ptr(),
         );
-
         if image.is_null() {
             tracing::warn!(
                 "eglCreateImageKHR failed for DMA-BUF buffer_id {} fd {} ({} planes, modifier 0x{:016x})",
-                buffer_id,
-                primary_fd,
-                n_planes,
-                modifier
+                meta.buffer_id,
+                planes[0].fd,
+                planes.len(),
+                meta.format.modifier
             );
             crate::gamescope::pipewire_dma::notify_active_import_failure(
                 "eglCreateImageKHR failed",
             );
             return None;
         }
-
-        // Ensure the EGLImageKHR is always destroyed even if GL texture creation fails.
-        let image_guard = EglImageGuard {
+        Some(EglImageGuard {
             display: self.egl_display,
             image,
             destroy_fn: self.egl_destroy_image_khr,
-        };
+        })
+    }
 
+    unsafe fn bind_image_to_new_texture(
+        &self,
+        gl: &glow::Context,
+        image: *mut c_void,
+    ) -> Option<glow::Texture> {
+        const TEX_PARAMS: [(u32, i32); 4] = [
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
+        ];
         let tex = match gl.create_texture() {
             Ok(t) => t,
             Err(err) => {
@@ -796,68 +887,88 @@ impl EglDmaBufImporter {
                 return None;
             }
         };
-
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        (self.gl_egl_image_target_texture2d_oes)(glow::TEXTURE_2D, image_guard.image);
-
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            glow::LINEAR as i32,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MAG_FILTER,
-            glow::LINEAR as i32,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_WRAP_S,
-            glow::CLAMP_TO_EDGE as i32,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_WRAP_T,
-            glow::CLAMP_TO_EDGE as i32,
-        );
+        (self.gl_egl_image_target_texture2d_oes)(glow::TEXTURE_2D, image);
+        for (pname, param) in TEX_PARAMS {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, pname, param);
+        }
         gl.bind_texture(glow::TEXTURE_2D, None);
+        Some(tex)
+    }
 
-        // Once bound to the GL texture target, the EGLImage wrapper is destroyed by image_guard.
+    unsafe fn store_imported_texture(
+        &mut self,
+        gl: &glow::Context,
+        meta: &DmaBufImportMeta,
+        planes: &[DmaBufPlaneAttribs],
+        texture: glow::Texture,
+    ) {
+        self.current_texture = Some(texture);
+        if meta.buffer_id == 0 {
+            return;
+        }
+        let entry = CachedDmaBuffer {
+            buffer_id: meta.buffer_id,
+            texture,
+            width: meta.format.width,
+            height: meta.format.height,
+            stride: planes[0].stride,
+            n_planes: planes.len() as u32,
+            drm_fourcc: meta.format.drm_fourcc,
+            modifier: meta.format.modifier,
+        };
+        for old_tex in self.insert_cached_buffer(entry) {
+            gl.delete_texture(old_tex);
+        }
+    }
+
+    /// Imports a `1..=4` plane Linux DMA-BUF directly into an OpenGL texture.
+    ///
+    /// When `meta.buffer_id` is non-zero and already present in the cache with identical format
+    /// parameters, the cached `glow::Texture` is returned immediately without issuing any
+    /// kernel DRM ioctls or EGLImage allocations.
+    ///
+    /// # Safety
+    /// The caller must ensure `gl` is the active OpenGL context and every file descriptor in
+    /// `planes` is a valid Linux DMA-BUF descriptor consistent with `meta.format`.
+    pub unsafe fn import_dmabuf_planes(
+        &mut self,
+        gl: &glow::Context,
+        meta: &DmaBufImportMeta,
+        planes: &[DmaBufPlaneAttribs],
+    ) -> Option<glow::Texture> {
+        if planes.is_empty() || planes.len() > MAX_DMA_PLANES {
+            return None;
+        }
+        self.prepare_cache_for_import(gl, meta);
+        if let Some(tex) = self.find_cached_texture(meta, planes) {
+            self.current_texture = Some(tex);
+            return Some(tex);
+        }
+
+        let image_guard = self.create_dmabuf_egl_image(meta, planes)?;
+        let tex = self.bind_image_to_new_texture(gl, image_guard.image)?;
         drop(image_guard);
 
         tracing::info!(
             "Imported new DMA-BUF texture to pool (buffer_id: {}, fd: {}, {} planes, {}x{}, fourcc: 0x{:08x}, modifier: 0x{:016x})",
-            buffer_id,
-            primary_fd,
-            n_planes,
-            width,
-            height,
-            drm_fourcc,
-            modifier
+            meta.buffer_id,
+            planes[0].fd,
+            planes.len(),
+            meta.format.width,
+            meta.format.height,
+            meta.format.drm_fourcc,
+            meta.format.modifier
         );
-
-        self.current_texture = Some(tex);
-        if buffer_id > 0 {
-            let displaced = self.insert_cached_buffer(CachedDmaBuffer {
-                buffer_id,
-                texture: tex,
-                width,
-                height,
-                stride: primary_stride,
-                n_planes,
-                drm_fourcc,
-                modifier,
-            });
-            for old_tex in displaced {
-                gl.delete_texture(old_tex);
-            }
-        }
-
+        self.store_imported_texture(gl, meta, planes, tex);
         crate::gamescope::pipewire_dma::notify_active_import_success();
         Some(tex)
     }
 
     /// Deletes all cached OpenGL textures.
+    ///
+    /// # Safety
+    /// The caller must ensure `gl` is the active OpenGL context owning this importer's textures.
     pub unsafe fn destroy(&mut self, gl: &glow::Context) {
         for entry in self.cached_buffers.drain(..) {
             gl.delete_texture(entry.texture);
@@ -1030,14 +1141,13 @@ mod tests {
         }];
 
         // Without modifiers extension: linear omits MODIFIER_LO/HI
-        let attribs_legacy = build_dmabuf_egl_attribs(
-            1920,
-            1080,
-            DRM_FORMAT_XRGB8888,
-            DRM_FORMAT_MOD_LINEAR,
-            &plane0,
-            false,
-        );
+        let format_1080p_linear = DmaBufFormatSpec {
+            width: 1920,
+            height: 1080,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+        };
+        let attribs_legacy = build_dmabuf_egl_attribs(&format_1080p_linear, &plane0, false);
         assert_eq!(
             attribs_legacy,
             vec![
@@ -1058,14 +1168,7 @@ mod tests {
         );
 
         // With modifiers extension: linear explicitly passes MODIFIER_LO=0, MODIFIER_HI=0
-        let attribs_linear_ext = build_dmabuf_egl_attribs(
-            1920,
-            1080,
-            DRM_FORMAT_XRGB8888,
-            DRM_FORMAT_MOD_LINEAR,
-            &plane0,
-            true,
-        );
+        let attribs_linear_ext = build_dmabuf_egl_attribs(&format_1080p_linear, &plane0, true);
         assert_eq!(
             attribs_linear_ext,
             vec![
@@ -1092,10 +1195,12 @@ mod tests {
         // Single-plane tiled modifier (e.g. Intel X-tiled 0x0100000000000001)
         let tiled_mod: u64 = 0x0100_0000_0000_0001;
         let attribs_tiled = build_dmabuf_egl_attribs(
-            2560,
-            1440,
-            DRM_FORMAT_ARGB8888,
-            tiled_mod,
+            &DmaBufFormatSpec {
+                width: 2560,
+                height: 1440,
+                drm_fourcc: DRM_FORMAT_ARGB8888,
+                modifier: tiled_mod,
+            },
             &[DmaBufPlaneAttribs {
                 fd: 15,
                 offset: 4096,
@@ -1128,10 +1233,10 @@ mod tests {
 
         // DRM_FORMAT_MOD_INVALID never emits MODIFIER_LO/HI even when extension is present
         let attribs_invalid_mod = build_dmabuf_egl_attribs(
-            1920,
-            1080,
-            DRM_FORMAT_XRGB8888,
-            DRM_FORMAT_MOD_INVALID,
+            &DmaBufFormatSpec {
+                modifier: DRM_FORMAT_MOD_INVALID,
+                ..format_1080p_linear
+            },
             &plane0,
             true,
         );
@@ -1157,10 +1262,12 @@ mod tests {
             },
         ];
         let dcc_attribs = build_dmabuf_egl_attribs(
-            1280,
-            800,
-            DRM_FORMAT_XRGB8888,
-            amd_dcc_mod,
+            &DmaBufFormatSpec {
+                width: 1280,
+                height: 800,
+                drm_fourcc: DRM_FORMAT_XRGB8888,
+                modifier: amd_dcc_mod,
+            },
             &dcc_planes,
             true,
         );
@@ -1218,8 +1325,16 @@ mod tests {
                 stride: 64,
             },
         ];
-        let ccs_attribs =
-            build_dmabuf_egl_attribs(1920, 1080, DRM_FORMAT_ABGR8888, ccs_mod, &ccs_planes, true);
+        let ccs_attribs = build_dmabuf_egl_attribs(
+            &DmaBufFormatSpec {
+                width: 1920,
+                height: 1080,
+                drm_fourcc: DRM_FORMAT_ABGR8888,
+                modifier: ccs_mod,
+            },
+            &ccs_planes,
+            true,
+        );
         assert_eq!(
             ccs_attribs,
             vec![
@@ -1291,11 +1406,11 @@ mod tests {
 
         assert!(has_egl_extension(
             "EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers",
-            "EGL_EXT_image_dma_buf_import_modifiers"
+            EglExtension::DmaBufImportModifiers
         ));
         assert!(!has_egl_extension(
             "EGL_EXT_image_dma_buf_import",
-            "EGL_EXT_image_dma_buf_import_modifiers"
+            EglExtension::DmaBufImportModifiers
         ));
 
         // Headless test environment has no current EGL display -> returns empty Vec gracefully

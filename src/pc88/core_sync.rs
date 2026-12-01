@@ -105,93 +105,207 @@ pub fn split_combined_pc88_rom(pc88_rom_bytes: &[u8], dest_dir: &Path) -> Result
     Ok(())
 }
 
-fn seed_pc88_roms(quasi88_dir: &Path, games_dir: Option<&str>) {
-    let mut split_bundle_done = false;
-    let mut candidate_dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(&home);
-        candidate_dirs.push(home_path.join(".config/retroarch/system/quasi88"));
-        candidate_dirs.push(home_path.join(".config/retroarch/system"));
-        candidate_dirs.push(home_path.join(".quasi88/rom"));
-        candidate_dirs.push(home_path.join(".quasi88"));
-        candidate_dirs.push(home_path.join("Games/PC88/ROM"));
-        candidate_dirs.push(home_path.join("Games/PC88/bios"));
-    }
+const MIN_CORE_SO_BYTES: u64 = 200_000;
 
-    let mut game_roots = Vec::new();
-    if let Some(gdir) = games_dir {
-        let trimmed = gdir.trim();
-        if !trimmed.is_empty() {
-            game_roots.push(PathBuf::from(trimmed));
-        }
-    }
+fn collect_game_roots(games_dir: Option<&str>) -> Vec<PathBuf> {
+    let mut game_roots: Vec<PathBuf> = games_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
     if let Ok(home) = std::env::var("HOME") {
         let default_gamelist = PathBuf::from(home).join("Games/PC88/GameList");
         if default_gamelist.is_dir() && !game_roots.contains(&default_gamelist) {
             game_roots.push(default_gamelist);
         }
     }
+    game_roots
+}
 
-    for root in &game_roots {
-        candidate_dirs.push(root.clone());
-        candidate_dirs.push(root.join("R/rom_88fa"));
-        candidate_dirs.push(root.join("R/rom_88ma2"));
-        candidate_dirs.push(root.join("R/rom_98dop"));
-        candidate_dirs.push(root.join("K/kanji_88"));
-        candidate_dirs.push(root.join("M/mc"));
-        candidate_dirs.push(root.join("R/rythm_98"));
+const ROM_HOME_SUBDIRS: &[&str] = &[
+    ".config/retroarch/system/quasi88",
+    ".config/retroarch/system",
+    ".quasi88/rom",
+    ".quasi88",
+    "Games/PC88/ROM",
+    "Games/PC88/bios",
+];
+
+const ROM_GAME_ROOT_SUBDIRS: &[&str] = &[
+    "",
+    "R/rom_88fa",
+    "R/rom_88ma2",
+    "R/rom_98dop",
+    "K/kanji_88",
+    "M/mc",
+    "R/rythm_98",
+];
+
+fn collect_rom_candidate_dirs(games_dir: Option<&str>) -> Vec<PathBuf> {
+    let home_dirs = std::env::var("HOME").into_iter().flat_map(|home| {
+        let home_path = PathBuf::from(home);
+        ROM_HOME_SUBDIRS
+            .iter()
+            .map(move |sub| home_path.join(sub))
+            .collect::<Vec<_>>()
+    });
+    let game_dirs = collect_game_roots(games_dir).into_iter().flat_map(|root| {
+        ROM_GAME_ROOT_SUBDIRS
+            .iter()
+            .map(move |sub| {
+                if sub.is_empty() {
+                    root.clone()
+                } else {
+                    root.join(sub)
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    home_dirs.chain(game_dirs).collect()
+}
+
+fn canonical_rom_dest_name(upper: &str) -> Option<&str> {
+    match upper {
+        "N88.ROM" | "N88_0.ROM" | "N88_1.ROM" | "N88_2.ROM" | "N88_3.ROM" | "N88EXT0.ROM"
+        | "N88EXT1.ROM" | "N88EXT2.ROM" | "N88EXT3.ROM" | "N80.ROM" | "N88N.ROM" | "DISK.ROM"
+        | "N88SUB.ROM" | "KANJI1.ROM" | "N88KNJ1.ROM" | "KANJI2.ROM" | "N88KNJ2.ROM"
+        | "JISYO.ROM" | "N88JISHO.ROM" | "FONT.ROM" | "FONT2.ROM" | "FONT3.ROM" => Some(upper),
+        s if s.starts_with("2608_") && s.ends_with(".WAV") => Some(upper),
+        _ => None,
+    }
+}
+
+fn try_split_pc88_bundle(path: &Path, quasi88_dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    bytes.len() >= 0x1C000 && split_combined_pc88_rom(&bytes, quasi88_dir).is_ok()
+}
+
+fn seed_rom_file(path: &Path, quasi88_dir: &Path, split_bundle_done: &mut bool) {
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let upper = fname.to_ascii_uppercase();
+    if upper == "PC88.ROM" {
+        if !*split_bundle_done && try_split_pc88_bundle(path, quasi88_dir) {
+            *split_bundle_done = true;
+        }
+        return;
     }
 
-    for src_dir in candidate_dirs {
-        if !src_dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&src_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let upper = fname.to_ascii_uppercase();
-
-            // Combined 112KB PC88.ROM bundle
-            if upper == "PC88.ROM" {
-                if !split_bundle_done {
-                    if let Ok(bytes) = fs::read(&path) {
-                        if bytes.len() >= 0x1C000
-                            && split_combined_pc88_rom(&bytes, quasi88_dir).is_ok()
-                        {
-                            split_bundle_done = true;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // Individual ROMs and rhythm samples
-            let canonical_dest = match upper.as_str() {
-                "N88.ROM" | "N88_0.ROM" | "N88_1.ROM" | "N88_2.ROM" | "N88_3.ROM"
-                | "N88EXT0.ROM" | "N88EXT1.ROM" | "N88EXT2.ROM" | "N88EXT3.ROM" | "N80.ROM"
-                | "N88N.ROM" | "DISK.ROM" | "N88SUB.ROM" | "KANJI1.ROM" | "N88KNJ1.ROM"
-                | "KANJI2.ROM" | "N88KNJ2.ROM" | "JISYO.ROM" | "N88JISHO.ROM" | "FONT.ROM"
-                | "FONT2.ROM" | "FONT3.ROM" => Some(upper),
-                s if s.starts_with("2608_") && s.ends_with(".WAV") => Some(upper),
-                _ => None,
-            };
-
-            if let Some(dest_name) = canonical_dest {
-                let dest = quasi88_dir.join(dest_name);
-                if !dest.exists() {
-                    let _ = fs::copy(&path, &dest);
-                }
-            }
-        }
+    let Some(dest_name) = canonical_rom_dest_name(&upper) else {
+        return;
+    };
+    let dest = quasi88_dir.join(dest_name);
+    if !dest.exists() {
+        let _ = fs::copy(path, &dest);
     }
+}
+
+fn seed_roms_from_dir(src_dir: &Path, quasi88_dir: &Path, split_bundle_done: &mut bool) {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    for path in entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+    {
+        seed_rom_file(&path, quasi88_dir, split_bundle_done);
+    }
+}
+
+fn seed_pc88_roms(quasi88_dir: &Path, games_dir: Option<&str>) {
+    let mut split_bundle_done = false;
+    for src_dir in collect_rom_candidate_dirs(games_dir)
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+    {
+        seed_roms_from_dir(&src_dir, quasi88_dir, &mut split_bundle_done);
+    }
+}
+
+fn is_valid_core_binary(path: &Path) -> bool {
+    path.is_file() && fs::metadata(path).is_ok_and(|meta| meta.len() > MIN_CORE_SO_BYTES)
+}
+
+fn local_quasi88_core_candidates() -> Vec<PathBuf> {
+    const HOME_CORES: &[&str] = &[
+        ".config/retroarch/cores/quasi88_libretro.so",
+        ".var/app/org.libretro.RetroArch/config/retroarch/cores/quasi88_libretro.so",
+    ];
+    const SYSTEM_CORES: &[&str] = &[
+        "/usr/lib/libretro/quasi88_libretro.so",
+        "/usr/lib64/libretro/quasi88_libretro.so",
+        "/usr/lib/x86_64-linux-gnu/libretro/quasi88_libretro.so",
+    ];
+
+    let home_candidates = std::env::var("HOME").into_iter().flat_map(|home| {
+        let hp = PathBuf::from(home);
+        HOME_CORES
+            .iter()
+            .map(move |rel| hp.join(rel))
+            .collect::<Vec<_>>()
+    });
+    let sys_candidates = SYSTEM_CORES.iter().map(PathBuf::from);
+    home_candidates.chain(sys_candidates).collect()
+}
+
+fn try_copy_local_core(target_so: &Path) -> Result<bool> {
+    let Some(candidate) = local_quasi88_core_candidates()
+        .into_iter()
+        .find(|cand| is_valid_core_binary(cand))
+    else {
+        return Ok(false);
+    };
+    fs::copy(&candidate, target_so)?;
+    Ok(true)
+}
+
+fn emit_sync_progress(event_tx: Option<&Sender<Pc88Event>>, message: &str) {
+    if let Some(tx) = event_tx {
+        let _ = tx.send(Pc88Event::SyncProgress(message.to_string()));
+    }
+}
+
+fn download_quasi88_archive() -> Result<Vec<u8>> {
+    let response = ureq::get(QUASI88_LIBRETRO_URL)
+        .timeout(std::time::Duration::from_secs(60))
+        .call()
+        .context("Failed to download quasi88_libretro.so.zip from Libretro buildbot")?;
+
+    let mut zip_bytes = Vec::with_capacity(1_500_000);
+    response
+        .into_reader()
+        .take(25 * 1024 * 1024)
+        .read_to_end(&mut zip_bytes)
+        .context("Failed to read quasi88_libretro.so.zip payload")?;
+    Ok(zip_bytes)
+}
+
+fn extract_quasi88_from_zip(zip_bytes: &[u8], cores_dir: &Path, target_so: &Path) -> Result<()> {
+    let cursor = std::io::Cursor::new(zip_bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).context("Failed to open quasi88_libretro.so.zip archive")?;
+
+    let tmp_so = cores_dir.join("quasi88_libretro.so.tmp");
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if !entry.name().ends_with("quasi88_libretro.so") {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut buf)?;
+        fs::write(&tmp_so, &buf)
+            .with_context(|| format!("Failed to write {}", tmp_so.display()))?;
+        fs::rename(&tmp_so, target_so)
+            .with_context(|| format!("Failed to move {} into place", target_so.display()))?;
+        return Ok(());
+    }
+
+    anyhow::bail!("quasi88_libretro.so was not found inside downloaded archive")
 }
 
 /// Ensures `quasi88_libretro.so` is present in `~/.local/share/michadame/pc88/cores/`,
@@ -206,92 +320,22 @@ pub fn ensure_quasi88_core(event_tx: Option<&Sender<Pc88Event>>) -> Result<PathB
     })?;
 
     let target_so = cores_dir.join("quasi88_libretro.so");
-    if target_so.is_file() {
-        if let Ok(meta) = fs::metadata(&target_so) {
-            if meta.len() > 200_000 {
-                return Ok(target_so);
-            }
-        }
+    if is_valid_core_binary(&target_so) || try_copy_local_core(&target_so)? {
+        return Ok(target_so);
     }
 
-    // Check existing local RetroArch / system cores first
-    let mut local_candidates = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        let hp = PathBuf::from(home);
-        local_candidates.push(hp.join(".config/retroarch/cores/quasi88_libretro.so"));
-        local_candidates.push(
-            hp.join(".var/app/org.libretro.RetroArch/config/retroarch/cores/quasi88_libretro.so"),
-        );
-    }
-    local_candidates.push(PathBuf::from("/usr/lib/libretro/quasi88_libretro.so"));
-    local_candidates.push(PathBuf::from("/usr/lib64/libretro/quasi88_libretro.so"));
-    local_candidates.push(PathBuf::from(
-        "/usr/lib/x86_64-linux-gnu/libretro/quasi88_libretro.so",
-    ));
-
-    for cand in local_candidates {
-        if cand.is_file() {
-            if let Ok(meta) = fs::metadata(&cand) {
-                if meta.len() > 200_000 {
-                    fs::copy(&cand, &target_so)?;
-                    return Ok(target_so);
-                }
-            }
-        }
-    }
-
-    if let Some(tx) = event_tx {
-        let _ = tx.send(Pc88Event::SyncProgress(
-            "Downloading NEC PC-88 core (quasi88_libretro.so) from Libretro buildbot..."
-                .to_string(),
-        ));
-    }
+    emit_sync_progress(
+        event_tx,
+        "Downloading NEC PC-88 core (quasi88_libretro.so) from Libretro buildbot...",
+    );
     tracing::info!(
         "Downloading Quasi88 Libretro core from {}",
         QUASI88_LIBRETRO_URL
     );
 
-    let response = ureq::get(QUASI88_LIBRETRO_URL)
-        .timeout(std::time::Duration::from_secs(60))
-        .call()
-        .context("Failed to download quasi88_libretro.so.zip from Libretro buildbot")?;
-
-    let mut zip_bytes = Vec::with_capacity(1_500_000);
-    response
-        .into_reader()
-        .take(25 * 1024 * 1024)
-        .read_to_end(&mut zip_bytes)
-        .context("Failed to read quasi88_libretro.so.zip payload")?;
-
-    if let Some(tx) = event_tx {
-        let _ = tx.send(Pc88Event::SyncProgress(
-            "Extracting quasi88_libretro.so...".to_string(),
-        ));
-    }
-
-    let cursor = std::io::Cursor::new(&zip_bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).context("Failed to open quasi88_libretro.so.zip archive")?;
-
-    let mut extracted = false;
-    let tmp_so = cores_dir.join("quasi88_libretro.so.tmp");
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        if entry.name().ends_with("quasi88_libretro.so") {
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut buf)?;
-            fs::write(&tmp_so, &buf)
-                .with_context(|| format!("Failed to write {}", tmp_so.display()))?;
-            fs::rename(&tmp_so, &target_so)
-                .with_context(|| format!("Failed to move {} into place", target_so.display()))?;
-            extracted = true;
-            break;
-        }
-    }
-
-    if !extracted {
-        anyhow::bail!("quasi88_libretro.so was not found inside downloaded archive");
-    }
+    let zip_bytes = download_quasi88_archive()?;
+    emit_sync_progress(event_tx, "Extracting quasi88_libretro.so...");
+    extract_quasi88_from_zip(&zip_bytes, &cores_dir, &target_so)?;
 
     tracing::info!("Quasi88 Libretro core installed at {}", target_so.display());
     Ok(target_so)

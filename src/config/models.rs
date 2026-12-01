@@ -88,7 +88,6 @@ impl Default for TwitchConfig {
             niconico_size_pct: 0.06,
             niconico_duration_secs: 7.0,
             niconico_max_comments: 0,
-
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             video_encoder: StreamingVideoEncoder::SoftwareX264,
@@ -96,7 +95,6 @@ impl Default for TwitchConfig {
             audio_encoder: StreamingAudioEncoder::Aac,
             ingest_server: "rtmps://live.twitch.tv:443/app/".into(),
             stream_key: String::new(),
-
             alerts_enabled: false,
             alerts_duration_secs: 5.0,
             alert_follows: true,
@@ -104,12 +102,9 @@ impl Default for TwitchConfig {
             alert_bits: true,
             alert_raids: true,
             alert_min_bits: 1,
-
             share_mined_words_to_chat: false,
-
             preroll_enabled: false,
             preroll_video_path: String::new(),
-
             outro_enabled: false,
             outro_video_path: String::new(),
         }
@@ -322,12 +317,33 @@ impl Default for VoiceChangerPreset {
     }
 }
 
-fn sanitize_vc_f32(v: f32, default: f32, min: f32, max: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(min, max)
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DefaultValue(pub f32);
+
+pub(super) fn sanitize_f32(
+    value: f32,
+    default: DefaultValue,
+    range: std::ops::RangeInclusive<f32>,
+) -> f32 {
+    let (min, max) = (*range.start(), *range.end());
+    let fallback = if default.0.is_finite() {
+        default.0.clamp(min, max)
     } else {
-        default
+        min
+    };
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
     }
+}
+
+pub(super) fn sanitize_opt_f32(
+    value: Option<f32>,
+    default: DefaultValue,
+    range: std::ops::RangeInclusive<f32>,
+) -> f32 {
+    sanitize_f32(value.unwrap_or(default.0), default, range)
 }
 
 fn snap_vc_chunk_ms(ms: u32) -> u32 {
@@ -401,15 +417,27 @@ impl VoiceChangerPreset {
             model_kind: self.model_kind,
             builtin_model: self.builtin_model,
             custom_model_path: self.custom_model_path.trim().to_string(),
-            pitch_shift_semitones: sanitize_vc_f32(self.pitch_shift_semitones, 12.0, -24.0, 24.0),
-            formant_shift_semitones: sanitize_vc_f32(self.formant_shift_semitones, 0.3, -4.0, 4.0),
-            protect: sanitize_vc_f32(self.protect, 0.33, 0.0, 0.5),
-            silence_threshold_db: sanitize_vc_f32(self.silence_threshold_db, -52.0, -70.0, -20.0),
+            pitch_shift_semitones: sanitize_f32(
+                self.pitch_shift_semitones,
+                DefaultValue(12.0),
+                -24.0..=24.0,
+            ),
+            formant_shift_semitones: sanitize_f32(
+                self.formant_shift_semitones,
+                DefaultValue(0.3),
+                -4.0..=4.0,
+            ),
+            protect: sanitize_f32(self.protect, DefaultValue(0.33), 0.0..=0.5),
+            silence_threshold_db: sanitize_f32(
+                self.silence_threshold_db,
+                DefaultValue(-52.0),
+                -70.0..=-20.0,
+            ),
             pre_denoise: self.pre_denoise,
             chunk_ms: snap_vc_chunk_ms(self.chunk_ms),
             extra_context_ms: extra.clamp(160, 800),
-            output_gain_db: sanitize_vc_f32(self.output_gain_db, 0.0, -18.0, 18.0),
-            dry_wet: sanitize_vc_f32(self.dry_wet, 1.0, 0.0, 1.0),
+            output_gain_db: sanitize_f32(self.output_gain_db, DefaultValue(0.0), -18.0..=18.0),
+            dry_wet: sanitize_f32(self.dry_wet, DefaultValue(1.0), 0.0..=1.0),
         }
     }
 
@@ -571,24 +599,13 @@ impl Default for MicConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct WebcamCutout {
     pub left: u32,
     pub right: u32,
     pub top: u32,
     pub bottom: u32,
-}
-
-impl Default for WebcamCutout {
-    fn default() -> Self {
-        Self {
-            left: 0,
-            right: 0,
-            top: 0,
-            bottom: 0,
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -788,6 +805,15 @@ impl VtuberProfile {
             ..Self::default_framed()
         }
     }
+
+    fn with_tracking_from(mut self, src: &Self) -> Self {
+        self.model_path = src.model_path.clone();
+        self.tracking_device = src.tracking_device.clone();
+        self.tracking_format_fourcc = src.tracking_format_fourcc.clone();
+        self.tracking_resolution = src.tracking_resolution;
+        self.tracking_framerate = src.tracking_framerate;
+        self
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -910,40 +936,36 @@ impl VtuberConfig {
         self.cutout_layout = p.cutout_layout.clone();
     }
 
+    fn seed_default_profiles(&mut self) {
+        let current = self.snapshot_profile();
+        self.profiles
+            .insert(self.active_profile.clone(), current.clone());
+        self.profiles
+            .entry(VTUBER_PROFILE_FRAMED.to_string())
+            .or_insert_with(|| VtuberProfile::default_framed().with_tracking_from(&current));
+        self.profiles
+            .entry(VTUBER_PROFILE_CUTOUT.to_string())
+            .or_insert_with(|| VtuberProfile::default_cutout().with_tracking_from(&current));
+    }
+
+    fn fallback_profile_name(&self) -> String {
+        if self.profiles.contains_key(VTUBER_PROFILE_FRAMED) {
+            VTUBER_PROFILE_FRAMED.to_string()
+        } else {
+            self.profiles.keys().next().unwrap().clone()
+        }
+    }
+
     pub fn ensure_profiles(&mut self) {
         if self.active_profile.trim().is_empty() {
             self.active_profile = VTUBER_PROFILE_FRAMED.to_string();
         }
         if self.profiles.is_empty() {
-            let current = self.snapshot_profile();
-            self.profiles
-                .insert(self.active_profile.clone(), current.clone());
-            if !self.profiles.contains_key(VTUBER_PROFILE_FRAMED) {
-                let mut framed = VtuberProfile::default_framed();
-                framed.model_path = current.model_path.clone();
-                framed.tracking_device = current.tracking_device.clone();
-                framed.tracking_format_fourcc = current.tracking_format_fourcc.clone();
-                framed.tracking_resolution = current.tracking_resolution;
-                framed.tracking_framerate = current.tracking_framerate;
-                self.profiles
-                    .insert(VTUBER_PROFILE_FRAMED.to_string(), framed);
-            }
-            if !self.profiles.contains_key(VTUBER_PROFILE_CUTOUT) {
-                let mut cutout = VtuberProfile::default_cutout();
-                cutout.model_path = current.model_path;
-                cutout.tracking_device = current.tracking_device;
-                cutout.tracking_format_fourcc = current.tracking_format_fourcc;
-                cutout.tracking_resolution = current.tracking_resolution;
-                cutout.tracking_framerate = current.tracking_framerate;
-                self.profiles
-                    .insert(VTUBER_PROFILE_CUTOUT.to_string(), cutout);
-            }
-        } else if !self.profiles.contains_key(&self.active_profile) {
-            let fallback = if self.profiles.contains_key(VTUBER_PROFILE_FRAMED) {
-                VTUBER_PROFILE_FRAMED.to_string()
-            } else {
-                self.profiles.keys().next().unwrap().clone()
-            };
+            self.seed_default_profiles();
+            return;
+        }
+        if !self.profiles.contains_key(&self.active_profile) {
+            let fallback = self.fallback_profile_name();
             self.active_profile = fallback.clone();
             if let Some(p) = self.profiles.get(&fallback).cloned() {
                 self.apply_profile(&p);
@@ -1275,7 +1297,7 @@ pub fn default_ps5_profile() -> Profile {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct LegacyConfig {
     #[serde(default)]
@@ -1431,139 +1453,6 @@ pub struct LegacyConfig {
     pub audio_reactive: crate::app::models::AudioReactiveConfig,
 }
 
-impl Default for LegacyConfig {
-    fn default() -> Self {
-        Self {
-            replay: Default::default(),
-            video_device: None,
-            usb_device: None,
-            video_resolution: None,
-            video_framerate: None,
-            video_hwdec: None,
-            reset_usb_on_startup: None,
-            has_shown_first_run_warning: None,
-            active_profile: default_active_profile(),
-            active_halo_preset: default_active_halo_preset(),
-            active_beam_preset: default_active_beam_preset(),
-            profiles: BTreeMap::new(),
-            halo_presets: BTreeMap::new(),
-            beam_presets: BTreeMap::new(),
-            audio_source: None,
-            video_format_fourcc: None,
-            crt_filter: None,
-            selected_crt_filter: None,
-            scaler_filter: None,
-            color_range: None,
-            pixelate_filter_enabled: None,
-            audio_buffer_size: None,
-            audio_sample_rate: None,
-            audio_sample_format: None,
-            master_volume: None,
-            crt_hard_scan: None,
-            crt_warp_x: None,
-            crt_warp_y: None,
-            crt_shadow_mask: None,
-            crt_brightboost: None,
-            crt_hard_bloom_pix: None,
-            crt_hard_bloom_scan: None,
-            crt_bloom_amount: None,
-            crt_shape: None,
-            crt_hard_pix: None,
-            use_magenta_background: None,
-            retro_pc_frame: None,
-            retro_pc_frame_dark_mode: None,
-            retro_pc_ambient_glow: None,
-            retro_software_mouse: None,
-            lights_off_night_mode: None,
-            realistic_light_switch: None,
-            night_mode_glow_intensity: None,
-            crt_glass_enabled: None,
-            crt_glass_intensity: None,
-            crt_glass_glossiness: None,
-            crt_glass_ceiling_light_enabled: None,
-            crt_glass_photographer_enabled: None,
-            crt_glass_photographer_intensity: None,
-            crt_glass_flash_enabled: None,
-            crt_glass_flash_intensity: None,
-            horizontal_stretch: None,
-            median_filter_enabled: None,
-            median_mix: None,
-            deinterlace_filter_enabled: None,
-            deinterlace_mode: None,
-            deinterlace_blend: None,
-            deinterlace_motion_threshold: None,
-            deinterlace_line_spacing: None,
-            deinterlace_spatial_mix: None,
-            vibrance: None,
-            brightness: None,
-            gamma: None,
-            overscan_x: None,
-            overscan_y: None,
-            underscan_x: None,
-            underscan_y: None,
-            halo_brightboost: None,
-            halo_brightboost1: None,
-            halo_beam_min: None,
-            halo_beam_max: None,
-            halo_beam_size: None,
-            halo_h_sharp: None,
-            halo_glow: None,
-            halo_bloom: None,
-            halo_halation: None,
-            halo_shadow_mask: None,
-            halo_masksize: None,
-            halo_maskstr: None,
-            halo_mcut: None,
-            halo_slotmask: None,
-            halo_slotmask1: None,
-            halo_double_slot: None,
-            halo_smoothmask: None,
-            halo_zoom: None,
-            halo_intensity: None,
-            halo_corner_size: None,
-            halo_curvature: None,
-            ocr_backend: None,
-            ocr_sticky_distance: None,
-            ocr_hide_overlay: None,
-            ocr_timeout_seconds: None,
-            ocr_constant_scanning: None,
-            ocr_scan_interval_secs: None,
-            ocr_max_dropoff_secs: None,
-            ocr_jitter_tolerance: None,
-            default_halo: None,
-            default_beam: None,
-            cathode_interference_enabled: None,
-            cathode_intensity: None,
-            cathode_frequency: None,
-            cathode_randomization: None,
-            cathode_electricity_glow: None,
-            cathode_flicker_depth: None,
-            cathode_interference: None,
-            cathode_lightbulb_effect: None,
-            default_cathode_interference: None,
-            bank_current_tag: None,
-            bank_compact_mode: None,
-            ui_scale: None,
-            popup_under_crt: None,
-            retro_pc_system: crate::pc88::RetroPcSystem::default(),
-            gamescope_launcher_script: None,
-            selected_steam_game: None,
-            video_profile: None,
-            gamescope_profile: None,
-            pc98_profile: None,
-            pc88_profile: None,
-            ps5_profile: None,
-            pc98: crate::pc98::Pc98Config::default(),
-            pc88: crate::pc88::Pc88Config::default(),
-            ps5: crate::ps5::Ps5Config::default(),
-            twitch: TwitchConfig::default(),
-            mic: MicConfig::default(),
-            webcam: WebcamConfig::default(),
-            audio_reactive: crate::app::models::AudioReactiveConfig::default(),
-        }
-    }
-}
-
 pub fn default_active_profile() -> String {
     "Default".to_string()
 }
@@ -1657,11 +1546,9 @@ pub struct MichadameConfig {
     pub profiles: BTreeMap<String, Profile>,
 }
 
-impl Default for MichadameConfig {
-    fn default() -> Self {
-        let mut profiles = BTreeMap::new();
-        profiles.insert("Default".to_string(), Profile::default());
-        Self {
+macro_rules! blank_michadame_config {
+    () => {
+        MichadameConfig {
             replay: Default::default(),
             video_device: None,
             usb_device: None,
@@ -1675,17 +1562,17 @@ impl Default for MichadameConfig {
             audio_sample_rate: None,
             audio_sample_format: None,
             master_volume: None,
-            active_profile: "Default".to_string(),
-            active_halo_preset: default_active_halo_preset(),
-            active_beam_preset: default_active_beam_preset(),
-            ocr_backend: Some(crate::ocr::OcrBackend::default()),
-            ocr_sticky_distance: Some(0.6),
-            ocr_hide_overlay: Some(false),
-            ocr_timeout_seconds: Some(45),
-            ocr_constant_scanning: Some(false),
-            ocr_scan_interval_secs: Some(crate::ocr::models::DEFAULT_SCAN_INTERVAL_SECS),
-            ocr_max_dropoff_secs: Some(crate::ocr::models::DEFAULT_MAX_DROPOFF_SECS),
-            ocr_jitter_tolerance: Some(crate::ocr::models::DEFAULT_JITTER_TOLERANCE),
+            active_profile: String::new(),
+            active_halo_preset: String::new(),
+            active_beam_preset: String::new(),
+            ocr_backend: None,
+            ocr_sticky_distance: None,
+            ocr_hide_overlay: None,
+            ocr_timeout_seconds: None,
+            ocr_constant_scanning: None,
+            ocr_scan_interval_secs: None,
+            ocr_max_dropoff_secs: None,
+            ocr_jitter_tolerance: None,
             default_halo: None,
             default_beam: None,
             default_cathode_interference: None,
@@ -1698,7 +1585,7 @@ impl Default for MichadameConfig {
             bank_current_tag: None,
             bank_compact_mode: None,
             ui_scale: None,
-            popup_under_crt: Some(false),
+            popup_under_crt: None,
             retro_pc_system: crate::pc88::RetroPcSystem::default(),
             gamescope_launcher_script: None,
             selected_steam_game: None,
@@ -1708,9 +1595,42 @@ impl Default for MichadameConfig {
             pc88_profile: None,
             ps5_profile: None,
             audio_reactive: crate::app::models::AudioReactiveConfig::default(),
-            halo_presets: default_halo_presets(),
-            beam_presets: default_beam_presets(),
-            profiles,
+            halo_presets: BTreeMap::new(),
+            beam_presets: BTreeMap::new(),
+            profiles: BTreeMap::new(),
         }
+    };
+}
+
+impl MichadameConfig {
+    pub(super) fn blank() -> Self {
+        blank_michadame_config!()
+    }
+}
+
+fn apply_default_ocr_fields(cfg: &mut MichadameConfig) {
+    cfg.ocr_backend = Some(crate::ocr::OcrBackend::default());
+    cfg.ocr_sticky_distance = Some(0.6);
+    cfg.ocr_hide_overlay = Some(false);
+    cfg.ocr_timeout_seconds = Some(45);
+    cfg.ocr_constant_scanning = Some(false);
+    cfg.ocr_scan_interval_secs = Some(crate::ocr::models::DEFAULT_SCAN_INTERVAL_SECS);
+    cfg.ocr_max_dropoff_secs = Some(crate::ocr::models::DEFAULT_MAX_DROPOFF_SECS);
+    cfg.ocr_jitter_tolerance = Some(crate::ocr::models::DEFAULT_JITTER_TOLERANCE);
+}
+
+impl Default for MichadameConfig {
+    fn default() -> Self {
+        let mut cfg = Self::blank();
+        cfg.profiles
+            .insert("Default".to_string(), Profile::default());
+        cfg.active_profile = default_active_profile();
+        cfg.active_halo_preset = default_active_halo_preset();
+        cfg.active_beam_preset = default_active_beam_preset();
+        cfg.halo_presets = default_halo_presets();
+        cfg.beam_presets = default_beam_presets();
+        cfg.popup_under_crt = Some(false);
+        apply_default_ocr_fields(&mut cfg);
+        cfg
     }
 }

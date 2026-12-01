@@ -88,204 +88,240 @@ impl VtuberState {
         cfg: &VtuberConfig,
         repaint_ctx: Option<egui::Context>,
     ) {
-        // 1. VRM Model Asset
-        match cfg.model_path.as_deref().filter(|p| !p.trim().is_empty()) {
-            None => {
-                if self.active_model_path.is_some() || self.loading_model_path.is_some() {
-                    self.active_model_path = None;
-                    self.loading_model_path = None;
-                    self.avatar_title = None;
-                    self.model_error = None;
-                    self.vrm_load_rx = None;
-                    if let Ok(mut gpu) = self.gpu.lock() {
-                        gpu.queue_clear_vrm();
-                    }
-                }
-            }
-            Some(path_str) => {
-                let already_active = self.active_model_path.as_deref() == Some(path_str);
-                let already_loading = self.loading_model_path.as_deref() == Some(path_str);
-                if !already_active && !already_loading {
-                    self.loading_model_path = Some(path_str.to_string());
-                    self.model_error = None;
-                    let (tx, rx) = crossbeam_channel::bounded(1);
-                    self.vrm_load_rx = Some(rx);
-                    let owned_path = path_str.to_string();
-                    let ctx_clone = repaint_ctx.clone();
-                    let _ = thread::Builder::new()
-                        .name("vtuber-vrm-loader".to_string())
-                        .spawn(move || {
-                            let res = load_vrm_from_path(Path::new(&owned_path))
-                                .map_err(|e| format!("{e:#}"));
-                            let _ = tx.send((owned_path, res));
-                            if let Some(ctx) = ctx_clone {
-                                ctx.request_repaint();
-                            }
-                        });
-                }
-            }
-        }
+        self.sync_vrm_model_asset(cfg, repaint_ctx.clone());
+        self.sync_background_asset(cfg, repaint_ctx);
+    }
 
-        // 2. Custom Static Background Image
+    fn sync_vrm_model_asset(&mut self, cfg: &VtuberConfig, repaint_ctx: Option<egui::Context>) {
+        match cfg.model_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            None => self.clear_vrm_model_asset(),
+            Some(path_str) => self.spawn_vrm_model_loader(path_str, repaint_ctx),
+        }
+    }
+
+    fn clear_vrm_model_asset(&mut self) {
+        if self.active_model_path.is_none() && self.loading_model_path.is_none() {
+            return;
+        }
+        self.active_model_path = None;
+        self.loading_model_path = None;
+        self.avatar_title = None;
+        self.model_error = None;
+        self.vrm_load_rx = None;
+        if let Ok(mut gpu) = self.gpu.lock() {
+            gpu.queue_clear_vrm();
+        }
+    }
+
+    fn spawn_vrm_model_loader(&mut self, path_str: &str, repaint_ctx: Option<egui::Context>) {
+        let already_active = self.active_model_path.as_deref() == Some(path_str);
+        let already_loading = self.loading_model_path.as_deref() == Some(path_str);
+        if already_active || already_loading {
+            return;
+        }
+        self.loading_model_path = Some(path_str.to_string());
+        self.model_error = None;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.vrm_load_rx = Some(rx);
+        let owned_path = path_str.to_string();
+        let _ = thread::Builder::new()
+            .name("vtuber-vrm-loader".to_string())
+            .spawn(move || {
+                let res = load_vrm_from_path(Path::new(&owned_path)).map_err(|e| format!("{e:#}"));
+                let _ = tx.send((owned_path, res));
+                request_repaint_if_some(repaint_ctx.as_ref());
+            });
+    }
+
+    fn sync_background_asset(&mut self, cfg: &VtuberConfig, repaint_ctx: Option<egui::Context>) {
         match cfg
             .background_image_path
             .as_deref()
             .filter(|p| !p.trim().is_empty())
         {
-            None => {
-                if self.active_bg_path.is_some() || self.loading_bg_path.is_some() {
-                    self.active_bg_path = None;
-                    self.loading_bg_path = None;
-                    self.bg_error = None;
-                    self.bg_load_rx = None;
-                    if let Ok(mut gpu) = self.gpu.lock() {
-                        gpu.queue_clear_bg();
-                    }
-                }
-            }
-            Some(bg_str) => {
-                let already_active = self.active_bg_path.as_deref() == Some(bg_str);
-                let already_loading = self.loading_bg_path.as_deref() == Some(bg_str);
-                if !already_active && !already_loading {
-                    self.loading_bg_path = Some(bg_str.to_string());
-                    self.bg_error = None;
-                    let (tx, rx) = crossbeam_channel::bounded(1);
-                    self.bg_load_rx = Some(rx);
-                    let owned_bg = bg_str.to_string();
-                    let ctx_clone = repaint_ctx;
-                    let _ = thread::Builder::new()
-                        .name("vtuber-bg-loader".to_string())
-                        .spawn(move || {
-                            let res = decode_background_image_file(Path::new(&owned_bg));
-                            let _ = tx.send((owned_bg, res));
-                            if let Some(ctx) = ctx_clone {
-                                ctx.request_repaint();
-                            }
-                        });
-                }
-            }
+            None => self.clear_background_asset(),
+            Some(bg_str) => self.spawn_background_loader(bg_str, repaint_ctx),
         }
+    }
+
+    fn clear_background_asset(&mut self) {
+        if self.active_bg_path.is_none() && self.loading_bg_path.is_none() {
+            return;
+        }
+        self.active_bg_path = None;
+        self.loading_bg_path = None;
+        self.bg_error = None;
+        self.bg_load_rx = None;
+        if let Ok(mut gpu) = self.gpu.lock() {
+            gpu.queue_clear_bg();
+        }
+    }
+
+    fn spawn_background_loader(&mut self, bg_str: &str, repaint_ctx: Option<egui::Context>) {
+        let already_active = self.active_bg_path.as_deref() == Some(bg_str);
+        let already_loading = self.loading_bg_path.as_deref() == Some(bg_str);
+        if already_active || already_loading {
+            return;
+        }
+        self.loading_bg_path = Some(bg_str.to_string());
+        self.bg_error = None;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.bg_load_rx = Some(rx);
+        let owned_bg = bg_str.to_string();
+        let _ = thread::Builder::new()
+            .name("vtuber-bg-loader".to_string())
+            .spawn(move || {
+                let res = decode_background_image_file(Path::new(&owned_bg));
+                let _ = tx.send((owned_bg, res));
+                request_repaint_if_some(repaint_ctx.as_ref());
+            });
     }
 
     /// Polls background asset loaders and ONNX tracker download events on the UI thread.
     pub fn poll_background_tasks(&mut self, cfg: &VtuberConfig) -> Vec<VtuberNotification> {
         let mut notes = Vec::new();
-
-        if let Some(rx) = &self.vrm_load_rx {
-            if let Ok((loaded_path, res)) = rx.try_recv() {
-                self.vrm_load_rx = None;
-                if self.loading_model_path.as_deref() == Some(loaded_path.as_str()) {
-                    self.loading_model_path = None;
-                }
-                if cfg.model_path.as_deref() == Some(loaded_path.as_str()) {
-                    match res {
-                        Ok(asset) => {
-                            let title = asset.title.clone();
-                            let spec = if asset.is_vrm0 { "VRM 0.x" } else { "VRM 1.0" };
-                            self.avatar_title = Some(title.clone());
-                            self.active_model_path = Some(loaded_path);
-                            self.model_error = None;
-                            if let Ok(mut gpu) = self.gpu.lock() {
-                                gpu.queue_vrm_upload(asset);
-                            }
-                            notes.push(VtuberNotification::Success(format!(
-                                "Loaded VTuber avatar: {title} ({spec})"
-                            )));
-                        }
-                        Err(err) => {
-                            self.active_model_path = Some(loaded_path);
-                            self.avatar_title = None;
-                            self.model_error = Some(err.clone());
-                            if let Ok(mut gpu) = self.gpu.lock() {
-                                gpu.queue_clear_vrm();
-                            }
-                            notes.push(VtuberNotification::Error(format!(
-                                "Failed to load VRM avatar: {err}"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(rx) = &self.bg_load_rx {
-            if let Ok((loaded_bg, res)) = rx.try_recv() {
-                self.bg_load_rx = None;
-                if self.loading_bg_path.as_deref() == Some(loaded_bg.as_str()) {
-                    self.loading_bg_path = None;
-                }
-                if cfg.background_image_path.as_deref() == Some(loaded_bg.as_str()) {
-                    match res {
-                        Ok(tex) => {
-                            self.active_bg_path = Some(loaded_bg);
-                            self.bg_error = None;
-                            if let Ok(mut gpu) = self.gpu.lock() {
-                                gpu.queue_bg_upload(tex);
-                            }
-                            notes.push(VtuberNotification::Info(
-                                "Loaded VTuber background image.".to_string(),
-                            ));
-                        }
-                        Err(err) => {
-                            self.active_bg_path = Some(loaded_bg);
-                            self.bg_error = Some(err.clone());
-                            if let Ok(mut gpu) = self.gpu.lock() {
-                                gpu.queue_clear_bg();
-                            }
-                            notes.push(VtuberNotification::Error(format!(
-                                "Failed to load VTuber background image: {err}"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Ok(mut gpu) = self.gpu.lock() {
-            if let Some(gpu_err) = gpu.take_gpu_error() {
-                self.model_error = Some(gpu_err.clone());
-                notes.push(VtuberNotification::Error(format!(
-                    "VTuber GPU upload error: {gpu_err}"
-                )));
-            }
-        }
-
-        let mut clear_sync_rx = false;
-        if let Some(rx) = &self.sync_event_rx {
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    VtuberModelSyncEvent::Progress { message, progress } => {
-                        self.sync_progress = Some((message, progress));
-                    }
-                    VtuberModelSyncEvent::Finished(Ok(_)) => {
-                        self.sync_in_progress = false;
-                        self.sync_progress = None;
-                        self.sync_error = None;
-                        clear_sync_rx = true;
-                        if let Some(tracker) = &self.tracker_handle {
-                            tracker.reload_models.store(true, Ordering::Relaxed);
-                        }
-                        notes.push(VtuberNotification::Success(
-                            "VTuber neural face tracker installed and active.".to_string(),
-                        ));
-                    }
-                    VtuberModelSyncEvent::Finished(Err(err)) => {
-                        self.sync_in_progress = false;
-                        self.sync_progress = None;
-                        self.sync_error = Some(err.clone());
-                        clear_sync_rx = true;
-                        notes.push(VtuberNotification::Error(format!(
-                            "VTuber tracker download failed: {err}"
-                        )));
-                    }
-                }
-            }
-        }
-        if clear_sync_rx {
-            self.sync_event_rx = None;
-        }
-
+        notes.extend(self.poll_vrm_load(cfg));
+        notes.extend(self.poll_bg_load(cfg));
+        notes.extend(self.poll_gpu_error());
+        notes.extend(self.poll_model_sync_events());
         notes
+    }
+
+    fn poll_vrm_load(&mut self, cfg: &VtuberConfig) -> Option<VtuberNotification> {
+        let (loaded_path, res) = self.vrm_load_rx.as_ref()?.try_recv().ok()?;
+        self.vrm_load_rx = None;
+        if self.loading_model_path.as_deref() == Some(loaded_path.as_str()) {
+            self.loading_model_path = None;
+        }
+        if cfg.model_path.as_deref() != Some(loaded_path.as_str()) {
+            return None;
+        }
+        Some(self.apply_vrm_load_result(loaded_path, res))
+    }
+
+    fn apply_vrm_load_result(
+        &mut self,
+        loaded_path: String,
+        res: Result<LoadedVrmAsset, String>,
+    ) -> VtuberNotification {
+        match res {
+            Ok(asset) => {
+                let title = asset.title.clone();
+                let spec = if asset.is_vrm0 { "VRM 0.x" } else { "VRM 1.0" };
+                self.avatar_title = Some(title.clone());
+                self.active_model_path = Some(loaded_path);
+                self.model_error = None;
+                if let Ok(mut gpu) = self.gpu.lock() {
+                    gpu.queue_vrm_upload(asset);
+                }
+                VtuberNotification::Success(format!("Loaded VTuber avatar: {title} ({spec})"))
+            }
+            Err(err) => {
+                self.active_model_path = Some(loaded_path);
+                self.avatar_title = None;
+                self.model_error = Some(err.clone());
+                if let Ok(mut gpu) = self.gpu.lock() {
+                    gpu.queue_clear_vrm();
+                }
+                VtuberNotification::Error(format!("Failed to load VRM avatar: {err}"))
+            }
+        }
+    }
+
+    fn poll_bg_load(&mut self, cfg: &VtuberConfig) -> Option<VtuberNotification> {
+        let (loaded_bg, res) = self.bg_load_rx.as_ref()?.try_recv().ok()?;
+        self.bg_load_rx = None;
+        if self.loading_bg_path.as_deref() == Some(loaded_bg.as_str()) {
+            self.loading_bg_path = None;
+        }
+        if cfg.background_image_path.as_deref() != Some(loaded_bg.as_str()) {
+            return None;
+        }
+        Some(self.apply_bg_load_result(loaded_bg, res))
+    }
+
+    fn apply_bg_load_result(
+        &mut self,
+        loaded_bg: String,
+        res: Result<DecodedRgbaTexture, String>,
+    ) -> VtuberNotification {
+        match res {
+            Ok(tex) => {
+                self.active_bg_path = Some(loaded_bg);
+                self.bg_error = None;
+                if let Ok(mut gpu) = self.gpu.lock() {
+                    gpu.queue_bg_upload(tex);
+                }
+                VtuberNotification::Info("Loaded VTuber background image.".to_string())
+            }
+            Err(err) => {
+                self.active_bg_path = Some(loaded_bg);
+                self.bg_error = Some(err.clone());
+                if let Ok(mut gpu) = self.gpu.lock() {
+                    gpu.queue_clear_bg();
+                }
+                VtuberNotification::Error(format!("Failed to load VTuber background image: {err}"))
+            }
+        }
+    }
+
+    fn poll_gpu_error(&mut self) -> Option<VtuberNotification> {
+        let gpu_err = self.gpu.lock().ok()?.take_gpu_error()?;
+        self.model_error = Some(gpu_err.clone());
+        Some(VtuberNotification::Error(format!(
+            "VTuber GPU upload error: {gpu_err}"
+        )))
+    }
+
+    fn poll_model_sync_events(&mut self) -> Vec<VtuberNotification> {
+        let Some(rx) = self.sync_event_rx.take() else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        let mut finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Some(note) = self.handle_model_sync_event(ev, &mut finished) {
+                notes.push(note);
+            }
+        }
+        if !finished {
+            self.sync_event_rx = Some(rx);
+        }
+        notes
+    }
+
+    fn handle_model_sync_event(
+        &mut self,
+        ev: VtuberModelSyncEvent,
+        finished: &mut bool,
+    ) -> Option<VtuberNotification> {
+        match ev {
+            VtuberModelSyncEvent::Progress { message, progress } => {
+                self.sync_progress = Some((message, progress));
+                None
+            }
+            VtuberModelSyncEvent::Finished(Ok(_)) => {
+                self.sync_in_progress = false;
+                self.sync_progress = None;
+                self.sync_error = None;
+                *finished = true;
+                if let Some(tracker) = &self.tracker_handle {
+                    tracker.reload_models.store(true, Ordering::Relaxed);
+                }
+                Some(VtuberNotification::Success(
+                    "VTuber neural face tracker installed and active.".to_string(),
+                ))
+            }
+            VtuberModelSyncEvent::Finished(Err(err)) => {
+                self.sync_in_progress = false;
+                self.sync_progress = None;
+                self.sync_error = Some(err.clone());
+                *finished = true;
+                Some(VtuberNotification::Error(format!(
+                    "VTuber tracker download failed: {err}"
+                )))
+            }
+        }
     }
 
     pub fn start_model_download(&mut self, repaint_ctx: Option<egui::Context>) {
@@ -380,6 +416,12 @@ impl VtuberState {
             .clamp(1.0 / 500.0, 0.1);
         self.last_render_time_secs = Some(now_secs);
         dt
+    }
+}
+
+fn request_repaint_if_some(ctx: Option<&egui::Context>) {
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
     }
 }
 
