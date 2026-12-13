@@ -383,18 +383,18 @@ fn write_particle_expressions_tx(
     tx.commit()
 }
 
+pub(super) fn compare_verbatim_priority(a: &TermEntry, b: &TermEntry) -> std::cmp::Ordering {
+    b.inflection_reasons
+        .is_empty()
+        .cmp(&a.inflection_reasons.is_empty())
+}
+
 fn compare_term_entries(a: &TermEntry, b: &TermEntry) -> std::cmp::Ordering {
-    match (
-        a.inflection_reasons.is_empty(),
-        b.inflection_reasons.is_empty(),
-    ) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => b
-            .score
+    compare_verbatim_priority(a, b).then_with(|| {
+        b.score
             .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal),
-    }
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
 }
 
 fn candidate_matches_row(candidate: &DeinflectionCandidate, target: &EntryMatchTarget) -> bool {

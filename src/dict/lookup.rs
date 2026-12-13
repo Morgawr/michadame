@@ -492,6 +492,7 @@ fn enrich_and_sort_by_freq(
     let mut tagged: Vec<_> = groups.into_iter().zip(entries).collect();
     tagged.sort_by(|(ga, a), (gb, b)| {
         ga.cmp(gb)
+            .then_with(|| super::database::compare_verbatim_priority(a, b))
             .then_with(|| compare_entries_by_freq(a, b))
             .then_with(|| {
                 b.score
@@ -2906,5 +2907,56 @@ mod tests {
             ),
             Some((0, 2))
         );
+    }
+
+    #[test]
+    fn test_verbatim_entry_prioritized_over_more_frequent_deinflection() {
+        let dir = tempdir().unwrap();
+        let db = DictDatabase::open_or_create(dir.path().join("verbatim_dict.db")).unwrap();
+        db.conn
+            .execute_batch(
+                "
+                INSERT INTO terms VALUES ('追う', 'おう', 'v5u vt', 'v5', 500.0, '[\"to chase\"]', 1, '');
+                INSERT INTO terms VALUES ('追って', 'おって', 'adv', '', 100.0, '[\"later on\"]', 2, '');
+                INSERT INTO terms VALUES ('敢える', 'あえる', 'v1', 'v1', 300.0, '[\"to dare\"]', 3, '');
+                INSERT INTO terms VALUES ('敢えて', 'あえて', 'adv', '', 50.0, '[\"daringly\"]', 4, '');
+                ",
+            )
+            .unwrap();
+
+        let freq_db =
+            super::super::frequency::FreqDatabase::open_or_create(dir.path().join("freq.db"))
+                .unwrap();
+        freq_db
+            .conn
+            .execute_batch(
+                "
+                INSERT INTO frequencies (term, reading, rank, display_value) VALUES
+                ('追う', 'おう', 764, '764'),
+                ('追って', 'おって', 9374, '9374'),
+                ('敢える', 'あえる', 1200, '1200');
+                ",
+            )
+            .unwrap();
+
+        let ctx = LookupContext {
+            freq_db: Some(&freq_db),
+            ..dict_ctx(Some(&db))
+        };
+
+        let (start, end, entries) =
+            scan_text_at_char("皆へは、追って私から説明します", 4, &ctx).unwrap();
+        assert_eq!((start, end), (4, 7));
+        assert_eq!(entries[0].term, "追って");
+        assert!(entries[0].inflection_reasons.is_empty());
+        assert_eq!(entries[1].term, "追う");
+        assert_eq!(entries[1].inflection_reasons, vec!["te"]);
+
+        // Verbatim match must still win even when it has no frequency rank
+        let (_, _, unranked_entries) = scan_text_at_char("敢えて", 0, &ctx).unwrap();
+        assert_eq!(unranked_entries[0].term, "敢えて");
+        assert!(unranked_entries[0].inflection_reasons.is_empty());
+        assert_eq!(unranked_entries[1].term, "敢える");
+        assert_eq!(unranked_entries[1].inflection_reasons, vec!["te"]);
     }
 }
